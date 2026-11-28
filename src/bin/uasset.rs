@@ -2285,6 +2285,71 @@ fn render_utrace_dashboard_text_output(output: &UtraceDashboardOutput) -> String
         )
         .unwrap();
     }
+    let csv_captures = &output.dashboard.csv.captures;
+    if !csv_captures.is_empty() {
+        writeln!(
+            rendered,
+            "csv captures: begun={} ended={} unmatched_ends={} retained={}",
+            csv_captures.begin_count,
+            csv_captures.end_count,
+            csv_captures.unmatched_ends,
+            csv_captures.entries.len()
+        )
+        .unwrap();
+    }
+    for capture in csv_captures.entries.iter().take(10) {
+        writeln!(
+            rendered,
+            "csv capture {:?}: begin={:?} end={:?} render_thread={:?} rhi_thread={:?} counts={:?}",
+            capture.file_name.as_deref().unwrap_or(""),
+            capture.begin_cycle,
+            capture.end.and_then(|end| end.cycle),
+            capture.render_thread_id,
+            capture.rhi_thread_id,
+            capture.enable_counts
+        )
+        .unwrap();
+    }
+    let csv_metadata = &output.dashboard.csv.metadata;
+    if !csv_metadata.is_empty() {
+        writeln!(
+            rendered,
+            "csv metadata: count={} retained={}",
+            csv_metadata.count,
+            csv_metadata.entries.len()
+        )
+        .unwrap();
+    }
+    for entry in csv_metadata.entries.iter().take(10) {
+        writeln!(
+            rendered,
+            "csv metadata {:?}: {:?}",
+            entry.key.as_deref().unwrap_or(""),
+            entry.value.as_deref().unwrap_or("")
+        )
+        .unwrap();
+    }
+    let csv_events = &output.dashboard.csv.events;
+    if !csv_events.is_empty() {
+        writeln!(
+            rendered,
+            "csv events: count={} retained={}",
+            csv_events.count,
+            csv_events.entries.len()
+        )
+        .unwrap();
+    }
+    for event in csv_events.entries.iter().take(10) {
+        writeln!(
+            rendered,
+            "csv event {:?}: cycle={:?} category_index={:?} category={:?}",
+            event.text.as_deref().unwrap_or(""),
+            event.cycle,
+            event.category_index,
+            event.category.as_deref()
+        )
+        .unwrap();
+    }
     writeln!(
         rendered,
         "loading: classes={} packages={} requests_begun={} requests_completed={} request_cycles={} async_starts={} async_suspends={} async_resumes={}",
@@ -2359,6 +2424,49 @@ fn render_utrace_dashboard_text_output(output: &UtraceDashboardOutput) -> String
         rendered,
         "trace timing: threads={}",
         output.dashboard.trace_timing.thread_count
+    )
+    .unwrap();
+    let trace_stats = &output.dashboard.trace_stats;
+    writeln!(
+        rendered,
+        "trace bandwidth: events={} bytes_sent={:?} bytes_emitted={:?} peak_delta_sent={:?} peak_delta_emitted={:?} first_cycle={:?} last_cycle={:?} truncated={}",
+        trace_stats.bandwidth.events,
+        trace_stats.bandwidth.total_bytes_sent,
+        trace_stats.bandwidth.total_bytes_emitted,
+        trace_stats.bandwidth.peak_delta_bytes_sent,
+        trace_stats.bandwidth.peak_delta_bytes_emitted,
+        trace_stats.bandwidth.first_cycle,
+        trace_stats.bandwidth.last_cycle,
+        trace_stats.bandwidth.truncated_events
+    )
+    .unwrap();
+    writeln!(
+        rendered,
+        "trace memory: samples={} memory_used={:?} block_pool_allocated={:?} block_pool_usage={:?} truncated={}",
+        trace_stats.memory.samples,
+        trace_stats
+            .memory
+            .memory_used
+            .map(|range| (range.min, range.max, range.latest)),
+        trace_stats
+            .memory
+            .block_pool_allocated
+            .map(|range| (range.min, range.max, range.latest)),
+        trace_stats
+            .memory
+            .block_pool_usage
+            .map(|range| (range.min, range.max, range.latest)),
+        trace_stats.memory.truncated_events
+    )
+    .unwrap();
+    writeln!(
+        rendered,
+        "render command lists: created={} immediate={:?} first_timestamp={:?} last_timestamp={:?} truncated={}",
+        trace_stats.render_command_lists.created,
+        trace_stats.render_command_lists.immediate,
+        trace_stats.render_command_lists.first_timestamp,
+        trace_stats.render_command_lists.last_timestamp,
+        trace_stats.render_command_lists.truncated_events
     )
     .unwrap();
     writeln!(
