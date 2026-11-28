@@ -8,6 +8,32 @@ browser WebAssembly binding. Common bounded byte-reading and archive error
 behavior comes from the pinned UE Shed dependency in
 [`ue-shed`](https://github.com/ue-shed/ue-shed).
 
+## Install
+
+The command-line tool is `uasset`.
+
+- **Prebuilt:** download the archive for your platform from
+  [Releases](https://github.com/ue-shed/utrace/releases) (Windows x64, Linux
+  x64 and arm64, macOS arm64 and x64) and check it against `SHA256SUMS`.
+- **From source** (Rust 1.85 or later):
+
+  ```text
+  cargo install --git https://github.com/ue-shed/utrace --tag v0.4.0 --bin uasset --features utrace-parallel,utrace-symbols
+  ```
+
+To use the library from Rust, depend on a tag. The crate is not on crates.io
+because it depends on `uasset-parser` from git:
+
+```toml
+utrace-parser = { git = "https://github.com/ue-shed/utrace", tag = "v0.4.0" }
+```
+
+From JavaScript, use the npm package
+[`@ue-shed/utrace-parser-wasm`](#browser-webassembly-package).
+
+A version tag (`v*`) runs `.github/workflows/release.yml`, which builds the
+binaries and attaches them to a draft release for a person to publish.
+
 ## Rust crate
 
 The library exposes the UTrace API from `src/utrace.rs` and its focused helper
