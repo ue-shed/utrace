@@ -618,6 +618,75 @@ fn bundle_cli_writes_three_consistent_files() {
 
 #[cfg(feature = "utrace")]
 #[test]
+fn bundle_cli_writes_the_index_and_names_it() {
+    let input = temp_fixture_path("utrace");
+    let directory = temp_fixture_path("bundle-index");
+    std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    let result = binary()
+        .args([
+            "utrace",
+            "bundle",
+            input.to_str().unwrap(),
+            "-o",
+            directory.to_str().unwrap(),
+            "--index",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let manifest = std::fs::read(directory.join("bundle.json"));
+    let index = std::fs::read(directory.join("index.utidx"));
+    let index_info = binary()
+        .args([
+            "utrace",
+            "index",
+            "info",
+            directory.join("index.utidx").to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let stdin = binary()
+        .args([
+            "utrace",
+            "bundle",
+            "-",
+            "-o",
+            directory.to_str().unwrap(),
+            "--index",
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_dir_all(&directory);
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&manifest.unwrap()).unwrap();
+    let index = index.unwrap();
+    assert_eq!(manifest["files"]["index"]["path"], "index.utidx");
+    assert_eq!(manifest["files"]["index"]["bytes"], index.len());
+    assert_eq!(manifest["files"]["index"]["format_version"], 2);
+    // The index describes the same capture the bundle names.
+    let info: Value = serde_json::from_slice(&index_info.stdout).unwrap();
+    assert_eq!(
+        format!(
+            "fnv1a64:{:016x}",
+            info["result"]["source"]["fingerprint"].as_u64().unwrap()
+        ),
+        manifest["source"]["fingerprint"]
+    );
+    assert_eq!(stdin.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&stdin.stderr).contains("--index needs a capture file"));
+}
+
+#[cfg(feature = "utrace")]
+#[test]
 fn bundle_cli_reports_usage_range_and_io_errors() {
     let input = temp_fixture_path("utrace");
     std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();

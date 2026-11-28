@@ -7,7 +7,6 @@
 
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
-use std::time::Instant;
 
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -50,6 +49,35 @@ pub struct SourceCheck {
     pub mode: SourceCheckMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// Phase timer for [`ReadProfile`]. `std::time::Instant` panics on
+/// `wasm32-unknown-unknown`, where the browser measures time itself, so the
+/// profile reads zero there.
+#[derive(Clone, Copy)]
+pub(crate) struct Stopwatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+}
+
+impl Stopwatch {
+    pub(crate) fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            started: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn elapsed_ms(self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.started.elapsed().as_secs_f64() * 1_000.0
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0.0
+        }
+    }
 }
 
 /// Wall time a reader spent in each phase, cumulative since open.
@@ -182,11 +210,11 @@ impl<S: RangeSource> TraceIndex<S> {
 
     pub(crate) fn charge(
         &self,
-        started: Instant,
+        started: Stopwatch,
         phase: impl FnOnce(&mut ReadProfile) -> &mut f64,
     ) {
         let mut profile = self.profile.get();
-        *phase(&mut profile) += started.elapsed().as_secs_f64() * 1_000.0;
+        *phase(&mut profile) += started.elapsed_ms();
         self.profile.set(profile);
     }
 
@@ -194,7 +222,7 @@ impl<S: RangeSource> TraceIndex<S> {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let fetched = self.source.read_ranges(ranges);
         self.charge(started, |profile| &mut profile.fetch_ms);
         let fetched = fetched?;
@@ -219,7 +247,7 @@ impl<S: RangeSource> TraceIndex<S> {
     ) -> Result<Vec<Vec<u8>>, IndexError> {
         let ranges = blobs.iter().map(BlobRef::range).collect::<Vec<_>>();
         let stored = self.fetch(&ranges)?;
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let raw = blobs
             .iter()
             .zip(stored)
@@ -309,7 +337,7 @@ impl<S: RangeSource> TraceIndex<S> {
             .map(|entry| (entry.offset, entry.stored_len as usize))
             .collect::<Vec<_>>();
         let mut stored = self.fetch(&ranges)?.into_iter();
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let sections = entries
             .into_iter()
             .map(|entry| {
@@ -343,7 +371,7 @@ impl<S: RangeSource> TraceIndex<S> {
         if self.catalog.get().is_none() || self.directory.get().is_none() {
             let fetched =
                 self.read_sections(&[SectionKind::SpecCatalog, SectionKind::PageDirectory])?;
-            let started = Instant::now();
+            let started = Stopwatch::start();
             let mut fetched = fetched.into_iter();
             let specs = Self::require(SectionKind::SpecCatalog, fetched.next().flatten())?;
             let directory = Self::require(SectionKind::PageDirectory, fetched.next().flatten())?;
@@ -431,7 +459,7 @@ impl<S: RangeSource> TraceIndex<S> {
             .map(|entry| entry.blob.range())
             .collect::<Vec<_>>();
         let stored = self.fetch(&ranges)?;
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let mut pages = Vec::with_capacity(entries.len());
         for (entry, bytes) in entries.iter().zip(stored) {
             let body = inflate_blob(&entry.blob, bytes, "page")?;
@@ -678,7 +706,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 .collect::<Vec<_>>(),
             "metadata block",
         )?;
-        let started = Instant::now();
+        let started = Stopwatch::start();
         let mut names = FxHashMap::default();
         for (index, bytes) in wanted.iter().zip(raw) {
             let block = blocks[*index];

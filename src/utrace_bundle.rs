@@ -37,6 +37,7 @@ pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "bundle.json";
 pub const DIGEST_FILE: &str = "digest.json";
 pub const SLICE_FILE: &str = "slice.utrace";
+pub const INDEX_FILE: &str = "index.utidx";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleOptions {
@@ -135,6 +136,19 @@ pub struct SourceInfo {
 pub struct BundleFiles {
     pub digest: DigestFile,
     pub slice: SliceFile,
+    /// The whole-capture index, when the bundle was written with one. A
+    /// viewer reads it by byte ranges, so it carries no fingerprint of its
+    /// own; its manifest records the source fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<IndexFile>,
+}
+
+/// A `.utidx` index of the whole source beside the bundle.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IndexFile {
+    pub path: &'static str,
+    pub bytes: u64,
+    pub format_version: u32,
 }
 
 /// Sizes and fingerprints describe the plain (uncompressed) file.
@@ -239,6 +253,7 @@ pub fn build_bundle(source: &[u8], options: &BundleOptions) -> Result<RunBundle,
                 fingerprint: fingerprint(&slice.bytes),
                 packet_compression: report.packet_compression,
             },
+            index: None,
         },
         slice: SliceSummary {
             kept_windows: report.windows.clone(),

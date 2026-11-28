@@ -27,6 +27,7 @@ pub(crate) const COUNTER: u16 = 21;
 pub(crate) const MYSTERY: u16 = 22;
 pub(crate) const METADATA_SPEC: u16 = 23;
 pub(crate) const METADATA: u16 = 24;
+pub(crate) const THREAD_INFO: u16 = 25;
 
 pub(crate) const U8: u8 = 0x00;
 pub(crate) const U16: u8 = 0x01;
@@ -123,6 +124,7 @@ pub(crate) struct TraceBuilder {
     important: Vec<u8>,
     threads: BTreeMap<u16, Vec<u8>>,
     serial: u32,
+    thread_info_declared: bool,
 }
 
 impl TraceBuilder {
@@ -292,6 +294,32 @@ impl TraceBuilder {
         let mut fixed = metadata_id.to_le_bytes().to_vec();
         fixed.extend_from_slice(&spec_id.to_le_bytes());
         self.normal(thread, METADATA, false, &fixed, Some((2, &[0x40])));
+        self
+    }
+
+    /// Name a thread with a `$Trace.ThreadInfo` event (declared on first use,
+    /// so traces that name no thread are unchanged).
+    pub(crate) fn thread_name(&mut self, thread: u16, name: &str) -> &mut Self {
+        if !self.thread_info_declared {
+            self.thread_info_declared = true;
+            self.declarations.extend(declaration(
+                THREAD_INFO,
+                IMPORTANT | AUX | NO_SYNC,
+                "$Trace",
+                "ThreadInfo",
+                &[
+                    ("ThreadId", 0, 4, U32),
+                    ("SystemId", 4, 4, U32),
+                    ("SortHint", 8, 4, U32),
+                    ("Name", 12, 0, ANSI),
+                ],
+            ));
+        }
+        let mut data = u32::from(thread).to_le_bytes().to_vec();
+        data.extend_from_slice(&u32::from(thread).to_le_bytes());
+        data.extend_from_slice(&0_u32.to_le_bytes());
+        data.extend(aux_block(3, name.as_bytes()));
+        self.important.extend(important_event(THREAD_INFO, &data));
         self
     }
 

@@ -1,0 +1,149 @@
+{
+  "schema": "utrace-run-bundle",
+  "schema_version": 1,
+  "tool": {
+    "name": "utrace-parser",
+    "version": "0.3.0"
+  },
+  "source": {
+    "file_name": "synthetic-run.utrace",
+    "bytes": 308969,
+    "fingerprint": "fnv1a64:b2fea862ad1bb5b4"
+  },
+  "cycle_frequency": 10000000,
+  "range": {
+    "start_cycle": 1000001000,
+    "end_cycle": 1025723380,
+    "duration_ms": 2572.238,
+    "start": {
+      "source": "first_game_frame_begin",
+      "cycle": 1000001000
+    },
+    "end": {
+      "source": "last_game_frame_end",
+      "cycle": 1025723380
+    }
+  },
+  "windows": [
+    {
+      "start_cycle": 1000484060,
+      "end_cycle": 1000811080,
+      "window": "1000484060:1000811080",
+      "duration_ms": 32.702,
+      "frames": [
+        3
+      ],
+      "includes_following_frame": true,
+      "reasons": [
+        {
+          "kind": "regime_representative",
+          "regime": 0,
+          "frame": 3,
+          "frame_ms": 16.3,
+          "regime_median_ms": 16.3
+        }
+      ]
+    },
+    {
+      "start_cycle": 1006481800,
+      "end_cycle": 1007141820,
+      "window": "1006481800:1007141820",
+      "duration_ms": 66.002,
+      "frames": [
+        40
+      ],
+      "includes_following_frame": true,
+      "reasons": [
+        {
+          "kind": "near_p95",
+          "frame": 40,
+          "frame_ms": 33.0,
+          "p95_ms": 33.0
+        }
+      ]
+    },
+    {
+      "start_cycle": 1019622800,
+      "end_cycle": 1021183820,
+      "window": "1019622800:1021183820",
+      "duration_ms": 156.102,
+      "frames": [
+        90
+      ],
+      "includes_following_frame": true,
+      "reasons": [
+        {
+          "kind": "worst_frame",
+          "frame": 90,
+          "frame_ms": 140.0
+        }
+      ]
+    }
+  ],
+  "files": {
+    "digest": {
+      "path": "digest.json",
+      "bytes": 14579,
+      "fingerprint": "fnv1a64:ebcb79c6050b0beb",
+      "schema": "utrace-digest",
+      "schema_version": 2
+    },
+    "slice": {
+      "path": "slice.utrace",
+      "bytes": 16338,
+      "fingerprint": "fnv1a64:fef32b4091034b81",
+      "packet_compression": "none"
+    },
+    "index": {
+      "path": "../synthetic-run.utidx",
+      "bytes": 250224,
+      "format_version": 2
+    }
+  },
+  "slice": {
+    "kept_windows": [
+      {
+        "start_cycle": 1000484060,
+        "end_cycle": 1000811080
+      },
+      {
+        "start_cycle": 1006481800,
+        "end_cycle": 1007141820
+      },
+      {
+        "start_cycle": 1019622800,
+        "end_cycle": 1021183820
+      }
+    ],
+    "kept_ms": 254.806,
+    "events_kept": 24,
+    "events_dropped": 456,
+    "cpu": {
+      "scopes_kept": 3009,
+      "scopes_dropped": 57142,
+      "open_scopes_kept": 0,
+      "open_scopes_dropped": 0,
+      "unmatched_leaves_dropped": 0,
+      "records_in": 120302,
+      "records_kept": 6018,
+      "batches_in": 240,
+      "batches_out": 12,
+      "coroutine_threads_kept_whole": 0,
+      "source_rebases": 0,
+      "rebased_scopes_not_preserved": 0,
+      "reencode_mismatches": 0,
+      "metadata_records_kept": 0,
+      "metadata_records_dropped": 0,
+      "metadata_records_moved_to_front": 0,
+      "metadata_ids_redefined": 0,
+      "metadata_scopes_unresolved_in_source": 0
+    },
+    "transport_events_dropped": 0,
+    "unwrapped_scope_events_kept": 0,
+    "gpu_zero_timestamps_dropped": 0,
+    "fallback_event_types": [],
+    "not_preserved": [
+      "provider totals (scope counts, counter histories, log counts, metadata-stack save/restore context) describe only the kept windows"
+    ]
+  }
+}

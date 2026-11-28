@@ -8,6 +8,7 @@ use crate::utrace_progress::{
     DashboardBootstrap, DashboardPatch, DecodeProgress, PROGRESS_PROTOCOL_VERSION,
 };
 use crate::utrace_session::MAX_INPUT_BYTES;
+use crate::wasm_common::{TimelineQueryInput, TimerStatsQueryInput, UTRACE_SCHEMA_VERSION, json};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -23,7 +24,6 @@ extern "C" {
 const MAX_UASSET_BYTES: usize = 256 * 1024 * 1024;
 #[cfg(feature = "wasm-uasset")]
 const UASSET_SCHEMA_VERSION: u32 = 6;
-const UTRACE_SCHEMA_VERSION: u32 = 2;
 const FINISH_PROFILE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Serialize)]
@@ -203,15 +203,6 @@ struct DashboardInput {
     gpu_timeline_limit: Option<usize>,
 }
 
-#[derive(serde::Deserialize, Default)]
-struct TimelineQueryInput {
-    start_cycle: Option<u64>,
-    end_cycle: Option<u64>,
-    thread: Option<u16>,
-    search: Option<String>,
-    limit: Option<usize>,
-}
-
 #[cfg(feature = "wasm-uasset")]
 fn bounded_uasset(bytes: &[u8]) -> Result<(), JsValue> {
     if bytes.len() > MAX_UASSET_BYTES {
@@ -221,10 +212,6 @@ fn bounded_uasset(bytes: &[u8]) -> Result<(), JsValue> {
         )));
     }
     Ok(())
-}
-
-fn json(value: &impl Serialize) -> Result<String, JsValue> {
-    serde_json::to_string(value).map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 fn dashboard_options(options_json: &str) -> Result<crate::utrace::DashboardOptions, JsValue> {
@@ -237,17 +224,6 @@ fn dashboard_options(options_json: &str) -> Result<crate::utrace::DashboardOptio
         gpu_timeline_frame: input.gpu_frame,
         gpu_timeline_limit: input.gpu_timeline_limit,
     })
-}
-
-#[derive(serde::Deserialize, Default)]
-struct TimerStatsQueryInput {
-    #[serde(default)]
-    group_by: crate::utrace_timer_stats::TimerGrouping,
-    start_cycle: Option<u64>,
-    end_cycle: Option<u64>,
-    thread: Option<u16>,
-    search: Option<String>,
-    limit: Option<usize>,
 }
 
 #[derive(serde::Deserialize)]

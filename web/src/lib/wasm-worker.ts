@@ -7,6 +7,14 @@ import {
   type UtraceSpanName,
 } from "./perf-span-types";
 import { finishPhaseSpanName, parseWasmFinishProfile } from "./wasm-finish-profile";
+import {
+  closeIndexSession,
+  openIndexSession,
+  runIndexRequest,
+  type IndexRequestIo,
+  type IndexSourceInput,
+  type WasmIndexSessionConstructor,
+} from "./utrace-index/worker-host";
 
 type WasmParseCommand = {
   kind: "uasset-inspect" | "utrace-inventory" | "utrace-dashboard" | "utrace-dashboard-bundle";
@@ -26,7 +34,14 @@ type WasmProgressCommand =
   | { kind: "utrace-progress-release"; session_id: number }
   | { kind: "utrace-progress-cancel"; session_id: number };
 
-export type WasmCommand = WasmParseCommand | WasmProgressCommand | { kind: "utrace-prepare" };
+type WasmIndexCommand =
+  | { kind: "utrace-index-open"; session_id: number; source: IndexSourceInput }
+  | { kind: "utrace-index-run"; session_id: number; request: string; max_bytes?: number }
+  | { kind: "utrace-index-close"; session_id: number }
+  /** Abort the request with this message id. */
+  | { kind: "utrace-index-abort"; target: number };
+
+export type WasmCommand = WasmParseCommand | WasmProgressCommand | WasmIndexCommand | { kind: "utrace-prepare" };
 
 type WasmRequest = WasmCommand & { id: number };
 
@@ -42,6 +57,11 @@ export type WorkerTiming = {
   parse_ms: number;
   /** Measured in the page so it uses one clock for send and receive. */
   worker_round_trip_ms?: number;
+  /** Index requests: what the request read. */
+  index_io?: IndexRequestIo;
+  /** Index open: the index size in bytes and where it is read from. */
+  index_size?: number;
+  index_label?: string;
   spans: RemoteUtraceSpan[];
 };
 
@@ -65,6 +85,31 @@ type WasmModule = {
   };
 };
 
+type IndexWasmModule = {
+  default: () => Promise<void>;
+  UtraceIndexSession: WasmIndexSessionConstructor;
+};
+
+let indexModulePromise: Promise<IndexWasmModule> | null = null;
+
+/** The index reader module, loaded on the first index request only. */
+function indexWasm(spans: RemoteUtraceSpan[]): Promise<IndexWasmModule> {
+  if (!indexModulePromise) {
+    const started = performance.now();
+    indexModulePromise = (import("../generated/wasm-index/utrace_index_wasm.js") as Promise<IndexWasmModule>)
+      .then(async (loaded) => {
+        await loaded.default();
+        spans.push(remoteSpan({ name: UTRACE_SPAN.wasmInitialize, domain: "worker", started, attributes: { "wasm.module": "index" } }));
+        return loaded;
+      })
+      .catch((error: unknown) => {
+        indexModulePromise = null;
+        throw error;
+      });
+  }
+  return indexModulePromise;
+}
+
 let modulePromise: Promise<WasmModule> | null = null;
 let wasmInitializationPromise: Promise<void> | null = null;
 let threadPoolPromise: Promise<void> | null = null;
@@ -72,6 +117,8 @@ const wasmThreads = self.crossOriginIsolated && typeof SharedArrayBuffer !== "un
 const progressiveSessions = new Map<number, InstanceType<WasmModule["ProgressiveUtraceSession"]>>();
 const progressiveReaders = new Map<number, ReadableStreamDefaultReader<Uint8Array>>();
 const MAX_RETAINED_UTRACE_SESSIONS = 2;
+/** Index requests in flight, by message id, so the page can abort them. */
+const indexAborts = new Map<number, AbortController>();
 
 function releaseProgressiveSession(id: number): void {
   void progressiveReaders.get(id)?.cancel().catch(() => undefined);
@@ -128,9 +175,48 @@ async function wasm(spans: RemoteUtraceSpan[]): Promise<WasmModule> {
 
 self.onmessage = async (event: MessageEvent<WasmRequest>) => {
   const request = event.data;
+  if (request.kind === "utrace-index-abort") {
+    indexAborts.get(request.target)?.abort(new DOMException("index request aborted", "AbortError"));
+    return;
+  }
   const started = performance.now();
   const spans: RemoteUtraceSpan[] = [];
   try {
+    if (request.kind === "utrace-index-open" || request.kind === "utrace-index-run") {
+      const controller = new AbortController();
+      indexAborts.set(request.id, controller);
+      try {
+        const loaded = await indexWasm(spans);
+        const afterInit = performance.now();
+        if (request.kind === "utrace-index-open") {
+          const opened = await openIndexSession(loaded.UtraceIndexSession, request.session_id, request.source, controller.signal);
+          spans.push(requestSpan(request, started));
+          self.postMessage({
+            id: request.id, ok: true, json: opened.manifest, sent_at: performance.now(),
+            timing: {
+              worker_startup_ms: afterInit - started, wasm_threads: false, wasm_copy_ms: 0,
+              parse_ms: performance.now() - afterInit, index_io: opened.io,
+              index_size: opened.size, index_label: opened.label, spans,
+            },
+          } satisfies WasmResponse);
+        } else {
+          const result = await runIndexRequest(request.session_id, request.request, controller.signal, request.max_bytes);
+          spans.push(requestSpan(request, started));
+          self.postMessage({
+            id: request.id, ok: true, json: result.json, sent_at: performance.now(),
+            timing: { wasm_copy_ms: 0, parse_ms: performance.now() - afterInit, index_io: result.io, spans },
+          } satisfies WasmResponse);
+        }
+      } finally {
+        indexAborts.delete(request.id);
+      }
+      return;
+    }
+    if (request.kind === "utrace-index-close") {
+      closeIndexSession(request.session_id);
+      self.postMessage({ id: request.id, ok: true, json: "[]", timing: { wasm_copy_ms: 0, parse_ms: 0, spans }, sent_at: performance.now() } satisfies WasmResponse);
+      return;
+    }
     const loaded = await wasm(spans);
     const afterInit = performance.now();
     if (request.kind === "utrace-prepare") {
