@@ -1,0 +1,164 @@
+name: Release binaries
+
+# Builds the `uasset` CLI for each platform. On a version tag, or when run by
+# hand with a tag, it attaches the archives and SHA256SUMS to that tag's GitHub
+# release, creating a draft release from CHANGELOG.md if none exists yet. A
+# person publishes the draft.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and attach binaries to (for example v0.4.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FEATURES: utrace-parallel,utrace-symbols
+  # Empty on pull requests: build only, attach nothing.
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+  # The commit to build. A manual run names the tag as refs/tags/<tag>, because
+  # checkout prefers a branch over a tag with the same short name; a tag push
+  # and a pull request build their event commit.
+  SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, exe: uasset.exe, run: true }
+          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: uasset, run: true }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, exe: uasset, run: true }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, exe: uasset, run: true }
+          # Cross-built on Apple silicon, so it is not run here.
+          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, exe: uasset, run: false }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
+          if [ -n "$RELEASE_TAG" ] && [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "Cargo.toml version $version does not match tag $RELEASE_TAG" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: cargo build --release --locked --bin uasset --features "$FEATURES" --target ${{ matrix.target }}
+
+      - name: Check the binary runs
+        if: matrix.run
+        run: |
+          reported=$("target/${{ matrix.target }}/release/${{ matrix.exe }}" --version)
+          echo "$reported"
+          [ "$reported" = "uasset ${{ steps.version.outputs.version }}" ]
+
+      - name: Package
+        id: package
+        run: |
+          name="uasset-${{ steps.version.outputs.version }}-${{ matrix.name }}"
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" LICENSE dist/stage/
+          cd dist/stage
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "../$name.zip" ${{ matrix.exe }} LICENSE > /dev/null
+            echo "file=dist/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "../$name.tar.gz" ${{ matrix.exe }} LICENSE
+            echo "file=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ steps.package.outputs.file }}
+          if-no-files-found: error
+
+  release:
+    name: Attach to release
+    needs: build
+    if: github.event_name != 'pull_request'
+    # One upload job per tag at a time, so two runs never race on its assets.
+    concurrency:
+      group: release-assets-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create a draft release if there is none
+        run: |
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            version="${RELEASE_TAG#v}"
+            # The changelog section for this version, with hard-wrapped lines joined.
+            tr -d '\r' < CHANGELOG.md \
+              | awk -v heading="## $version " 'index($0, heading) == 1 {found = 1; next} /^## / {found = 0} found' \
+              | awk 'NF && text && !/^[-#]/ {sub(/^ +/, ""); line = line " " $0; next}
+                     {if (started) print line; line = $0; started = 1; text = (NF > 0)}
+                     END {if (started) print line}' > notes.md
+            if [ ! -s notes.md ]; then echo "No CHANGELOG.md section for $version" >&2; exit 1; fi
+            gh release create "$RELEASE_TAG" --draft --verify-tag --title "utrace-parser $version" --notes-file notes.md
+          fi
+
+      # An archive the release already has is never replaced, so a rerun or a
+      # backfill of an older release keeps the published bytes: it uploads only
+      # the missing archives and checksums whatever the release then holds.
+      - name: Upload missing archives
+        run: |
+          # A failed upload can leave an empty placeholder asset ("starter"
+          # state); remove those so their archives are uploaded again.
+          gh release view "$RELEASE_TAG" --json assets -q '.assets[] | select(.state != "uploaded") | .name' \
+            | while read -r name; do
+                [ -n "$name" ] && gh release delete-asset "$RELEASE_TAG" "$name" --yes
+              done
+          existing=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[] | select(.state == "uploaded") | .name')
+          for file in dist/uasset-*; do
+            name=$(basename "$file")
+            if grep -qxF "$name" <<< "$existing"; then
+              echo "keeping the published $name"
+              rm "$file"
+              gh release download "$RELEASE_TAG" --pattern "$name" --dir dist
+            else
+              gh release upload "$RELEASE_TAG" "$file"
+            fi
+          done
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum uasset-* > SHA256SUMS && cat SHA256SUMS
+
+      - name: Upload checksums
+        run: gh release upload "$RELEASE_TAG" dist/SHA256SUMS --clobber
