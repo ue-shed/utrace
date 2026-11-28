@@ -1871,3 +1871,72 @@ fn platform_file_utrace_fixture_exercises_file_activity() {
             .is_empty()
     );
 }
+
+#[test]
+#[ignore = "requires a real .utrace fixture; set UTRACE_FIXTURE or UTRACE_FIXTURE_DIR"]
+fn real_utrace_digest_scope_totals_match_the_dashboard() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use utrace_parser::utrace_digest::{DigestOptions, RangeBoundRequest, digest};
+
+    let bytes = std::fs::read(fixture()).unwrap();
+    let dashboard = utrace_parser::utrace::dashboard(&bytes).unwrap();
+    let whole = digest(
+        &bytes,
+        &DigestOptions {
+            start: Some(RangeBoundRequest::Cycle(0)),
+            end: Some(RangeBoundRequest::Cycle(u64::MAX)),
+            top_rows: usize::MAX / 2,
+            ..DigestOptions::default()
+        },
+    )
+    .unwrap();
+    let frequency = whole.capture.cycle_frequency as f64;
+
+    // (calls, inclusive ms, rows) by scope name, summed over threads.
+    let mut digest_rows = BTreeMap::<&str, (u64, f64, usize)>::new();
+    for thread in &whole.threads {
+        assert!(thread.range.remainder.is_none(), "every row is emitted");
+        for row in &thread.range.rows {
+            let entry = digest_rows.entry(row.name.as_str()).or_default();
+            entry.0 += row.calls;
+            entry.1 += row.incl_ms;
+            entry.2 += 1;
+        }
+    }
+    let total_calls = digest_rows.values().map(|row| row.0).sum::<u64>();
+    assert_eq!(total_calls, dashboard.cpu.batches.intervals);
+
+    // Metadata scopes resolve differently (the digest resolves late
+    // registrations), so compare plain scope specs only.
+    let metadata_names = dashboard
+        .cpu
+        .metadata
+        .spec_summaries
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut dashboard_rows = BTreeMap::<&str, (u64, u64)>::new();
+    for scope in &dashboard.cpu.scopes {
+        let entry = dashboard_rows.entry(scope.name.as_str()).or_default();
+        entry.0 += scope.count;
+        entry.1 += scope.total_cycles;
+    }
+    let mut recursive = 0;
+    for (name, (count, cycles)) in dashboard_rows {
+        if metadata_names.contains(name) {
+            continue;
+        }
+        let (calls, inclusive_ms, rows) = digest_rows[name];
+        assert_eq!(calls, count, "{name}");
+        // The dashboard sums every recursive occurrence; the digest counts
+        // only the outermost one. Allow per-row microsecond rounding.
+        let dashboard_ms = cycles as f64 * 1_000.0 / frequency;
+        let tolerance = 0.0005 * rows as f64 + 1e-6;
+        assert!(inclusive_ms <= dashboard_ms + tolerance, "{name}");
+        if inclusive_ms + tolerance < dashboard_ms {
+            recursive += 1;
+        }
+    }
+    eprintln!("scopes with recursive inclusive time: {recursive}");
+}

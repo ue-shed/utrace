@@ -117,6 +117,8 @@ enum UtraceCommand {
     Coverage(CoverageOptions),
     Html(UtraceHtmlOptions),
     Timeline(TimelineCommand),
+    Digest(DigestCommand),
+    Slice(SliceCommandOptions),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -222,9 +224,15 @@ impl Command {
             Some("html") => Ok(Self::Utrace(UtraceCommand::Html(Self::parse_utrace_html(
                 arguments.collect(),
             )?))),
+            Some("digest") => Ok(Self::Utrace(UtraceCommand::Digest(parse_utrace_digest(
+                arguments.collect(),
+            )?))),
             Some("timeline") => Ok(Self::Utrace(UtraceCommand::Timeline(
                 Self::parse_utrace_timeline(arguments.collect())?,
             ))),
+            Some("slice") => Ok(Self::Utrace(UtraceCommand::Slice(parse_utrace_slice(
+                arguments.collect(),
+            )?))),
             Some(command) => Err(format!("unknown utrace command {command:?}")),
             None => Err("utrace command is not valid UTF-8".to_owned()),
         }
@@ -889,9 +897,12 @@ fn run_utrace(command: UtraceCommand) -> u8 {
         UtraceCommand::Html(options) => html_utrace(&options),
         UtraceCommand::Timeline(TimelineCommand::Index(options)) => timeline_index_utrace(&options),
         UtraceCommand::Timeline(TimelineCommand::Query(options)) => timeline_query_utrace(&options),
+        UtraceCommand::Digest(DigestCommand::Run(options)) => digest_utrace(&options),
+        UtraceCommand::Digest(DigestCommand::Help) => write_stdout(UTRACE_DIGEST_HELP.as_bytes()),
         UtraceCommand::Timeline(TimelineCommand::Help) => {
             write_stdout(UTRACE_TIMELINE_HELP.as_bytes())
         }
+        UtraceCommand::Slice(options) => slice_utrace(&options),
     }
 }
 
@@ -2894,6 +2905,191 @@ fn exit_code_for_package_error(error: &PackageError) -> u8 {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum DigestCommand {
+    Run(DigestCliOptions),
+    Help,
+}
+
+#[derive(Debug, PartialEq)]
+struct DigestCliOptions {
+    input: Input,
+    format: OutputFormat,
+    digest: utrace_parser::utrace_digest::DigestOptions,
+}
+
+// The only float option, `tree_min_share`, is validated into 0..=1, never NaN.
+impl Eq for DigestCliOptions {}
+impl Eq for DigestCommand {}
+
+const UTRACE_DIGEST_HELP: &str = "\
+Usage: uasset utrace digest <path|-> [options]
+
+Summarize a capture into a small, comparable digest (JSON is the product).
+
+Range (default: first to last completed Game frame):
+  --start-cycle <n>       Explicit half-open range start cycle.
+  --end-cycle <n>         Explicit half-open range end cycle.
+  --from-bookmark <text>  Start at the first bookmark whose message contains <text>.
+  --to-bookmark <text>    End at the first later bookmark containing <text>.
+
+Options:
+  --format text|json      Output format (default text).
+  --top <n>               Rows per thread table: top n by self plus top n by inclusive (default 10).
+  --tree-min-share <f>    Prune call-tree nodes below this share of traced time (default 0.01).
+  --max-regimes <n>       Cap on frame-time regimes (default 6, at most 16).
+";
+
+fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String> {
+    use utrace_parser::utrace_digest::RangeBoundRequest;
+    if matches!(
+        arguments.first().and_then(|argument| argument.to_str()),
+        Some("-h" | "--help")
+    ) {
+        return Ok(DigestCommand::Help);
+    }
+    let mut format = OutputFormat::Text;
+    let mut input = None;
+    let mut digest = utrace_parser::utrace_digest::DigestOptions::default();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let text = argument
+            .to_str()
+            .ok_or_else(|| "digest arguments must be valid UTF-8".to_owned())?;
+        let (flag, inline) = match text.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(OsString::from(value))),
+            _ => (text, None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| arguments.next())
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        let (slot, bound) = match flag {
+            "--start-cycle" => (
+                &mut digest.start,
+                RangeBoundRequest::Cycle(parse_u64_arg(&value()?, flag)?),
+            ),
+            "--from-bookmark" => (
+                &mut digest.start,
+                RangeBoundRequest::Bookmark(os_text(&value()?, flag)?),
+            ),
+            "--end-cycle" => (
+                &mut digest.end,
+                RangeBoundRequest::Cycle(parse_u64_arg(&value()?, flag)?),
+            ),
+            "--to-bookmark" => (
+                &mut digest.end,
+                RangeBoundRequest::Bookmark(os_text(&value()?, flag)?),
+            ),
+            "--format" => {
+                format = parse_format(&value()?)?;
+                continue;
+            }
+            "--top" => {
+                digest.top_rows = parse_usize_arg(&value()?, flag)?.max(1);
+                continue;
+            }
+            "--max-regimes" => {
+                digest.max_regimes = parse_usize_arg(&value()?, flag)?;
+                continue;
+            }
+            "--tree-min-share" => {
+                let raw = os_text(&value()?, flag)?;
+                digest.tree_min_share = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|share| (0.0..=1.0).contains(share))
+                    .ok_or_else(|| format!("{flag} requires a number in 0..=1, got {raw:?}"))?;
+                continue;
+            }
+            "-h" | "--help" => return Err("use `uasset utrace digest --help`".to_owned()),
+            _ if text.starts_with('-') && text != "-" => {
+                return Err(format!("unknown digest option {text:?}"));
+            }
+            _ if input.is_some() => return Err("digest accepts exactly one input".to_owned()),
+            "-" => {
+                input = Some(Input::Stdin);
+                continue;
+            }
+            _ => {
+                input = Some(Input::File(PathBuf::from(text)));
+                continue;
+            }
+        };
+        if slot.replace(bound).is_some() {
+            return Err(format!(
+                "{flag} conflicts with another bound for the same range edge"
+            ));
+        }
+    }
+    Ok(DigestCommand::Run(DigestCliOptions {
+        input: input.ok_or_else(|| "digest requires a file path or `-`".to_owned())?,
+        format,
+        digest,
+    }))
+}
+
+fn os_text(value: &std::ffi::OsStr, flag: &str) -> Result<String, String> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{flag} value is not valid UTF-8"))
+}
+
+#[cfg(feature = "utrace")]
+fn digest_utrace(options: &DigestCliOptions) -> u8 {
+    use utrace_parser::utrace_digest::DigestError;
+    let input_name = options.input.display_name();
+    let bytes = match read_input(&options.input) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput::io(input_name, error.to_string()),
+            );
+            return EXIT_IO;
+        }
+    };
+    let digest = match utrace_parser::utrace_digest::digest(&bytes, &options.digest) {
+        Ok(digest) => digest,
+        Err(DigestError::Trace(error)) => {
+            let exit_code = exit_code_for_trace_error(&error);
+            write_utrace_error(options.format, UtraceErrorOutput::trace(input_name, &error));
+            return exit_code;
+        }
+        Err(error) => {
+            let (kind, exit_code) = match error {
+                DigestError::Range(_) => ("range", EXIT_USAGE),
+                _ => ("unsupported_format", EXIT_UNSUPPORTED),
+            };
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput {
+                    kind,
+                    ..UtraceErrorOutput::io(input_name, error.to_string())
+                },
+            );
+            return exit_code;
+        }
+    };
+    let rendered = match options.format {
+        OutputFormat::Text => Ok(utrace_parser::utrace_digest::render_text(&digest).into_bytes()),
+        OutputFormat::Json => serde_json::to_vec(&digest).map(|mut rendered| {
+            rendered.push(b'\n');
+            rendered
+        }),
+    };
+    match rendered {
+        Ok(rendered) => write_stdout(&rendered),
+        Err(error) => {
+            eprintln!("uasset: failed to serialize utrace digest: {error}");
+            EXIT_INTERNAL
+        }
+    }
+}
+
 #[cfg(feature = "utrace")]
 fn exit_code_for_trace_error(error: &TraceError) -> u8 {
     match error.kind() {
@@ -4224,6 +4420,8 @@ Usage:
   uasset utrace html <path|-> [--output <file>]
   uasset utrace timeline index <path|-> --output <path> [--max-intervals <n>] [--format text|json]
   uasset utrace timeline query <index> [--start-cycle <n>] [--end-cycle <n>] [--thread <id>] [--search <text>] [--limit <n>] [--format text|json]
+  uasset utrace digest <path|-> [--format text|json] [--start-cycle <n>|--from-bookmark <text>] [--end-cycle <n>|--to-bookmark <text>] [--top <n>] [--tree-min-share <f>] [--max-regimes <n>]
+  uasset utrace slice <path|-> --output <file> --window <start_cycle>:<end_cycle>... [--packet-compression none|lz4] [--format text|json]
   uasset help
   uasset version
 
@@ -4280,6 +4478,320 @@ Query options:
   --limit <n>                 Max returned intervals (default: 500; max: 10000).
   --format <text|json>        Output format (default: text).
 ";
+
+// ---- `utrace slice` -------------------------------------------------------
+
+#[derive(Debug, Eq, PartialEq)]
+struct SliceCommandOptions {
+    input: Input,
+    output: PathBuf,
+    format: OutputFormat,
+    /// Half-open `[start, end)` cycle windows, in command-line order.
+    windows: Vec<(u64, u64)>,
+    lz4_packets: bool,
+}
+
+fn parse_slice_window(value: &str) -> Result<(u64, u64), String> {
+    let (start, end) = value
+        .split_once(':')
+        .ok_or_else(|| format!("--window requires <start_cycle>:<end_cycle>, got {value:?}"))?;
+    let parse = |text: &str| {
+        text.parse::<u64>()
+            .map_err(|_| format!("--window cycles must be unsigned integers, got {value:?}"))
+    };
+    let (start, end) = (parse(start)?, parse(end)?);
+    if start >= end {
+        return Err(format!("--window {value:?} must have start < end"));
+    }
+    Ok((start, end))
+}
+
+fn parse_packet_compression(value: &str) -> Result<bool, String> {
+    match value {
+        "none" => Ok(false),
+        "lz4" => Ok(true),
+        _ => Err(format!(
+            "--packet-compression must be none or lz4, got {value:?}"
+        )),
+    }
+}
+
+fn parse_utrace_slice(arguments: Vec<OsString>) -> Result<SliceCommandOptions, String> {
+    let mut input = None;
+    let mut output = None;
+    let mut format = OutputFormat::Text;
+    let mut windows = Vec::new();
+    let mut lz4_packets = false;
+    let value_after = |index: usize, message: &str| {
+        arguments
+            .get(index)
+            .and_then(|value| value.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| message.to_owned())
+    };
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        match argument.to_str() {
+            Some("--output") | Some("-o") => {
+                index += 1;
+                output = Some(PathBuf::from(value_after(
+                    index,
+                    "--output requires a file path",
+                )?));
+            }
+            Some(value) if value.starts_with("--output=") => {
+                output = Some(PathBuf::from(&value["--output=".len()..]));
+            }
+            Some("--window") => {
+                index += 1;
+                windows.push(parse_slice_window(&value_after(
+                    index,
+                    "--window requires <start_cycle>:<end_cycle>",
+                )?)?);
+            }
+            Some(value) if value.starts_with("--window=") => {
+                windows.push(parse_slice_window(&value["--window=".len()..])?);
+            }
+            Some("--packet-compression") => {
+                index += 1;
+                lz4_packets = parse_packet_compression(&value_after(
+                    index,
+                    "--packet-compression requires none or lz4",
+                )?)?;
+            }
+            Some(value) if value.starts_with("--packet-compression=") => {
+                lz4_packets = parse_packet_compression(&value["--packet-compression=".len()..])?;
+            }
+            Some("--format") => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--format requires text or json".to_owned())?;
+                format = parse_format(value)?;
+            }
+            Some(value) if value.starts_with("--format=") => {
+                format = parse_format(OsString::from(&value["--format=".len()..]).as_os_str())?;
+            }
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("unknown slice option {value:?}"));
+            }
+            _ if input.is_some() => {
+                return Err("slice accepts exactly one trace input".to_owned());
+            }
+            Some("-") => input = Some(Input::Stdin),
+            _ => input = Some(Input::File(PathBuf::from(argument))),
+        }
+        index += 1;
+    }
+    if windows.is_empty() {
+        return Err("slice requires at least one --window <start_cycle>:<end_cycle>".to_owned());
+    }
+    Ok(SliceCommandOptions {
+        input: input.ok_or_else(|| "slice requires a trace input".to_owned())?,
+        output: output.ok_or_else(|| "slice requires --output <file>".to_owned())?,
+        format,
+        windows,
+        lz4_packets,
+    })
+}
+
+#[cfg(feature = "utrace")]
+#[derive(Serialize)]
+struct UtraceSliceOutput<'a> {
+    schema_version: u32,
+    status: &'static str,
+    path: String,
+    output_path: String,
+    report: &'a utrace_parser::utrace_slice::SliceReport,
+}
+
+#[cfg(feature = "utrace")]
+fn slice_utrace(options: &SliceCommandOptions) -> u8 {
+    use utrace_parser::utrace_slice::{PacketCompression, SliceError, SliceOptions, SliceWindow};
+
+    let input_name = options.input.display_name();
+    let bytes = match read_input(&options.input) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput::io(input_name, error.to_string()),
+            );
+            return EXIT_IO;
+        }
+    };
+    let slice_options = SliceOptions {
+        windows: options
+            .windows
+            .iter()
+            .map(|&(start_cycle, end_cycle)| SliceWindow {
+                start_cycle,
+                end_cycle,
+            })
+            .collect(),
+        packet_compression: if options.lz4_packets {
+            PacketCompression::Lz4
+        } else {
+            PacketCompression::None
+        },
+    };
+    let slice = match utrace_parser::utrace_slice::slice_trace(&bytes, &slice_options) {
+        Ok(slice) => slice,
+        Err(SliceError::Trace(error)) => {
+            let exit_code = exit_code_for_trace_error(&error);
+            write_utrace_error(options.format, UtraceErrorOutput::trace(input_name, &error));
+            return exit_code;
+        }
+        Err(error) => {
+            eprintln!("uasset: {error}");
+            return EXIT_USAGE;
+        }
+    };
+    drop(bytes);
+    let output_path = options.output.to_string_lossy().into_owned();
+    if let Err(error) = fs::write(&options.output, &slice.bytes) {
+        write_utrace_error(
+            options.format,
+            UtraceErrorOutput::io(output_path, error.to_string()),
+        );
+        return EXIT_IO;
+    }
+    let output = UtraceSliceOutput {
+        schema_version: UTRACE_SCHEMA_VERSION,
+        status: "ok",
+        path: input_name,
+        output_path,
+        report: &slice.report,
+    };
+    let rendered = match options.format {
+        OutputFormat::Text => render_utrace_slice_text_output(&output).into_bytes(),
+        OutputFormat::Json => match serde_json::to_vec(&output) {
+            Ok(mut rendered) => {
+                rendered.push(b'\n');
+                rendered
+            }
+            Err(error) => {
+                eprintln!("uasset: failed to serialize utrace slice output: {error}");
+                return EXIT_INTERNAL;
+            }
+        },
+    };
+    write_stdout(&rendered)
+}
+
+#[cfg(not(feature = "utrace"))]
+fn slice_utrace(_options: &SliceCommandOptions) -> u8 {
+    eprintln!("uasset: utrace support was not enabled at build time");
+    EXIT_UNSUPPORTED
+}
+
+#[cfg(feature = "utrace")]
+fn render_utrace_slice_text_output(output: &UtraceSliceOutput<'_>) -> String {
+    let report = output.report;
+    let mut rendered = String::new();
+    let ratio = report.output_bytes as f64 / report.input_bytes.max(1) as f64;
+    let _ = writeln!(rendered, "UTrace slice: {}", output.path);
+    let _ = writeln!(rendered, "output: {}", output.output_path);
+    let _ = writeln!(
+        rendered,
+        "bytes: {} -> {} ({:.2}% of input, packets {:?})",
+        report.input_bytes,
+        report.output_bytes,
+        ratio * 100.0,
+        report.packet_compression
+    );
+    for window in &report.windows {
+        let _ = writeln!(
+            rendered,
+            "window: {}:{}",
+            window.start_cycle, window.end_cycle
+        );
+    }
+    let bytes = &report.output_breakdown;
+    let _ = writeln!(
+        rendered,
+        "breakdown: header {} definitions {} cpu {} gpu {} other {} framing {} lz4-saved {}",
+        bytes.header,
+        bytes.definitions,
+        bytes.cpu,
+        bytes.gpu,
+        bytes.other,
+        bytes.packet_framing,
+        bytes.compression_savings
+    );
+    let _ = writeln!(
+        rendered,
+        "events: kept {} dropped {}",
+        report.events_kept, report.events_dropped
+    );
+    let cpu = &report.cpu;
+    let _ = writeln!(
+        rendered,
+        "cpu scopes: kept {} dropped {} open-kept {} open-dropped {} unmatched-leaves {}",
+        cpu.scopes_kept,
+        cpu.scopes_dropped,
+        cpu.open_scopes_kept,
+        cpu.open_scopes_dropped,
+        cpu.unmatched_leaves_dropped
+    );
+    let _ = writeln!(
+        rendered,
+        "cpu records: {} -> {}; batches {} -> {}; metadata kept {} dropped {} (moved to front {})",
+        cpu.records_in,
+        cpu.records_kept,
+        cpu.batches_in,
+        cpu.batches_out,
+        cpu.metadata_records_kept,
+        cpu.metadata_records_dropped,
+        cpu.metadata_records_moved_to_front
+    );
+    for pair in &report.pairs {
+        let activity = pair.kept
+            + pair.dropped
+            + pair.open_kept
+            + pair.open_dropped
+            + pair.unmatched_ends_dropped;
+        if activity == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            rendered,
+            "pairs {:?}: kept {} dropped {} open-kept {} open-dropped {} unmatched-ends {}",
+            pair.family,
+            pair.kept,
+            pair.dropped,
+            pair.open_kept,
+            pair.open_dropped,
+            pair.unmatched_ends_dropped
+        );
+    }
+    let _ = writeln!(rendered, "event types (by input bytes):");
+    for event in &report.event_types {
+        let _ = writeln!(
+            rendered,
+            "  {}.{} [{:?}] kept {} dropped {} bytes {} -> {}",
+            event.logger,
+            event.event,
+            event.class,
+            event.kept,
+            event.dropped,
+            event.input_bytes,
+            event.output_bytes
+        );
+    }
+    if !report.fallback_event_types.is_empty() {
+        let _ = writeln!(
+            rendered,
+            "fallback (kept whole): {}",
+            report.fallback_event_types.join(", ")
+        );
+    }
+    for note in &report.not_preserved {
+        let _ = writeln!(rendered, "note: {note}");
+    }
+    rendered
+}
 
 #[cfg(test)]
 mod tests {
@@ -4465,6 +4977,58 @@ mod tests {
             let output = asset_output_from_decoded(&package, decoded);
             assert_eq!(output.kind, expected_kind);
             assert_eq!(output.object_path, "/Game/Test.Asset");
+        }
+    }
+
+    #[test]
+    fn parses_utrace_slice_contract() {
+        let command = Command::parse(
+            [
+                "utrace",
+                "slice",
+                "full.utrace",
+                "--output=slice.utrace",
+                "--window",
+                "10:20",
+                "--window=30:40",
+                "--packet-compression",
+                "lz4",
+                "--format",
+                "json",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::Utrace(UtraceCommand::Slice(SliceCommandOptions {
+                input: Input::File(PathBuf::from("full.utrace")),
+                output: PathBuf::from("slice.utrace"),
+                format: OutputFormat::Json,
+                windows: vec![(10, 20), (30, 40)],
+                lz4_packets: true,
+            }))
+        );
+        for (arguments, message) in [
+            (
+                vec!["utrace", "slice", "a", "--output", "b"],
+                "at least one --window",
+            ),
+            (vec!["utrace", "slice", "a", "--window", "1:2"], "--output"),
+            (
+                vec!["utrace", "slice", "a", "-o", "b", "--window", "2:1"],
+                "start < end",
+            ),
+            (
+                vec!["utrace", "slice", "a", "-o", "b", "--window", "12"],
+                "<start_cycle>:<end_cycle>",
+            ),
+        ] {
+            let error =
+                Command::parse(arguments.into_iter().map(OsString::from).collect()).unwrap_err();
+            assert!(error.contains(message), "{error}");
         }
     }
 

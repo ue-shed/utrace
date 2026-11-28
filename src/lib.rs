@@ -10,6 +10,8 @@ pub(crate) mod utrace_callstacks;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_csv;
 #[cfg(feature = "utrace")]
+pub mod utrace_digest;
+#[cfg(feature = "utrace")]
 pub mod utrace_dispatch;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_format_args;
@@ -29,6 +31,8 @@ pub(crate) mod utrace_platform_file;
 pub mod utrace_progress;
 #[cfg(feature = "utrace")]
 mod utrace_session;
+#[cfg(feature = "utrace")]
+pub mod utrace_slice;
 #[cfg(any(test, all(feature = "utrace-wasm", target_arch = "wasm32")))]
 mod utrace_snapshot_cadence;
 #[cfg(feature = "utrace")]

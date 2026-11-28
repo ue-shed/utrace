@@ -41,7 +41,7 @@ use crate::utrace_timeline::{
 pub use crate::utrace_timeline::{
     CpuTimelineIndexInfo, CpuTimelineMemoryIndex, CpuTimelineQuery, CpuTimelineQueryResult,
     DEFAULT_MAX_INDEXED_INTERVALS, SourceFingerprint, SourceIdentity, TimelineIndexBuild,
-    TimelineIndexError, TimelineIndexRequest, query_cpu_timeline_index,
+    TimelineIndexError, TimelineIndexRequest, query_cpu_timeline_index, visit_cpu_timeline_index,
 };
 pub use crate::utrace_timer_stats::{
     CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow, TimerGrouping,
@@ -3103,7 +3103,7 @@ pub(super) fn decompress_lz4_into_stream(
     }
 }
 
-fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, TraceError> {
+pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, TraceError> {
     let mut summary = PacketSummary::default();
     let mut threads = BTreeMap::<u16, ThreadPacketSummary>::new();
     let mut streams = BTreeMap::<u16, Vec<u8>>::new();
@@ -3190,7 +3190,7 @@ fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, TraceError> {
     })
 }
 
-fn read_event_registry(
+pub(crate) fn read_event_registry(
     header: &TraceHeader,
     streams: &BTreeMap<u16, Vec<u8>>,
 ) -> Result<Vec<EventTypeInfo>, TraceError> {
@@ -3312,8 +3312,8 @@ struct RawFieldInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct DecodedImportantEvents {
-    prologue: Option<TracePrologue>,
+pub(crate) struct DecodedImportantEvents {
+    pub(crate) prologue: Option<TracePrologue>,
     thread_info: Vec<TraceThreadInfo>,
     thread_groups: ThreadGroupDashboard,
 }
@@ -3758,6 +3758,37 @@ pub fn build_cpu_timeline_index_with_source_identity(
     index.finish(output, source_identity, cycle_frequency)
 }
 
+/// Run the CPU-only provider pass over already decoded streams, forwarding the
+/// scope catalog and every paired enter/leave event to caller-owned sinks.
+/// Used by the digest, which aggregates while streaming instead of retaining
+/// intervals. Returns the same CPU aggregate the dashboard reports, so callers
+/// can surface decode anomalies (unmatched ends, unterminated scopes).
+pub(crate) fn stream_cpu_scope_events(
+    header: &TraceHeader,
+    decoded: &DecodedStreams,
+    events: &[EventTypeInfo],
+    catalog: &mut dyn CpuTimelineCatalogSink,
+    scope_events: &mut dyn CpuMonotonicTimelineSink,
+) -> Result<CpuDashboard, TraceError> {
+    let decoded_importants = read_known_important_events(header, &decoded.streams, events, None)?;
+    let provider_events = read_dashboard_events(
+        header,
+        &decoded.streams,
+        events,
+        &decoded_importants,
+        decoded.summary.sync_count,
+        DashboardDecodeOptions::cpu_timeline_only(decoded.serial_dispatch_hint),
+        DashboardDecodeHooks {
+            cpu: None,
+            gpu: None,
+            monotonic_cpu: Some(catalog),
+            monotonic_events: Some(scope_events),
+            phase_complete: None,
+        },
+    )?;
+    Ok(provider_events.cpu)
+}
+
 /// Internal projection mode for consumers that require only CPU scope data.
 /// Keeping this at the dashboard-pass boundary ensures unrelated providers do
 /// not see or allocate for their events during sidecar construction.
@@ -3820,7 +3851,7 @@ fn trace_error_to_timeline_index_error(error: TraceError) -> TimelineIndexError 
     TimelineIndexError::Malformed(error.to_string())
 }
 
-fn read_known_important_events(
+pub(crate) fn read_known_important_events(
     header: &TraceHeader,
     streams: &BTreeMap<u16, Vec<u8>>,
     events: &[EventTypeInfo],
@@ -3954,9 +3985,9 @@ enum DashboardEventKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FixedFieldLayout {
-    offset: u16,
-    size: u16,
+pub(crate) struct FixedFieldLayout {
+    pub(crate) offset: u16,
+    pub(crate) size: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4003,7 +4034,7 @@ enum GpuNormalEventRoute {
     },
 }
 
-fn fixed_field_layout(event: &EventTypeInfo, name: &str) -> Option<FixedFieldLayout> {
+pub(crate) fn fixed_field_layout(event: &EventTypeInfo, name: &str) -> Option<FixedFieldLayout> {
     event
         .fields
         .iter()
@@ -7805,9 +7836,9 @@ fn decode_thread_group_begin(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct BookmarkSpec {
-    bookmark_point: u64,
-    format_string: String,
+pub(crate) struct BookmarkSpec {
+    pub(crate) bookmark_point: u64,
+    pub(crate) format_string: String,
     file: Option<String>,
     line: Option<i32>,
 }
@@ -7852,7 +7883,7 @@ struct RegionState {
     totals: BTreeMap<(String, Option<String>), RegionTotal>,
 }
 
-fn decode_bookmark_spec(
+pub(crate) fn decode_bookmark_spec(
     event: &EventTypeInfo,
     data: &[u8],
     base_offset: u64,
@@ -8119,18 +8150,18 @@ fn region_dashboard(state: RegionState) -> RegionDashboard {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct LogCategoryRec {
-    name: String,
+pub(crate) struct LogCategoryRec {
+    pub(crate) name: String,
     default_verbosity: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct LogMessageSpecRec {
-    category_pointer: u64,
+pub(crate) struct LogMessageSpecRec {
+    pub(crate) category_pointer: u64,
     line: Option<i32>,
-    verbosity: u8,
+    pub(crate) verbosity: u8,
     file: Option<String>,
-    format_string: String,
+    pub(crate) format_string: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -8143,7 +8174,7 @@ struct LogMessageState {
     last_cycle: Option<u64>,
 }
 
-fn decode_log_category(
+pub(crate) fn decode_log_category(
     event: &EventTypeInfo,
     data: &[u8],
     base_offset: u64,
@@ -8157,7 +8188,7 @@ fn decode_log_category(
     Ok((pointer, category))
 }
 
-fn decode_log_message_spec(
+pub(crate) fn decode_log_message_spec(
     event: &EventTypeInfo,
     data: &[u8],
     base_offset: u64,
@@ -8529,7 +8560,7 @@ fn render_log_sample(format_string: &str, args: &[String]) -> Option<String> {
     Some(rendered)
 }
 
-fn decode_session(
+pub(crate) fn decode_session(
     event: &EventTypeInfo,
     data: &[u8],
     base_offset: u64,
@@ -8674,7 +8705,7 @@ fn format_guid_bytes(bytes: &[u8]) -> String {
     )
 }
 
-fn log_verbosity(raw: u8) -> LogVerbosity {
+pub(crate) fn log_verbosity(raw: u8) -> LogVerbosity {
     match raw & 0x0f {
         0 => LogVerbosity::NoLogging,
         1 => LogVerbosity::Fatal,
@@ -8908,13 +8939,15 @@ fn unmodeled_trace_dashboard(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RawEvent<'a> {
-    uid: u16,
-    offset: u64,
-    data: &'a [u8],
+pub(crate) struct RawEvent<'a> {
+    pub(crate) uid: u16,
+    pub(crate) offset: u64,
+    pub(crate) data: &'a [u8],
 }
 
-fn read_protocol5_important_events(stream: &[u8]) -> Result<Vec<RawEvent<'_>>, TraceError> {
+pub(crate) fn read_protocol5_important_events(
+    stream: &[u8],
+) -> Result<Vec<RawEvent<'_>>, TraceError> {
     let mut reader = Reader::new(stream);
     let mut events = Vec::new();
     while reader.remaining() > 0 {
@@ -10579,7 +10612,7 @@ pub(crate) fn read_u32_field(
     ))
 }
 
-fn read_u32_field_with_layout(
+pub(crate) fn read_u32_field_with_layout(
     event: &EventTypeInfo,
     data: &[u8],
     name: &str,
@@ -10658,7 +10691,7 @@ pub(crate) fn read_u64_field(
     ))
 }
 
-fn read_u64_field_with_layout(
+pub(crate) fn read_u64_field_with_layout(
     event: &EventTypeInfo,
     data: &[u8],
     name: &str,
@@ -10672,7 +10705,7 @@ fn read_u64_field_with_layout(
     ))
 }
 
-fn read_pointer_field(
+pub(crate) fn read_pointer_field(
     event: &EventTypeInfo,
     data: &[u8],
     name: &str,
@@ -11015,7 +11048,7 @@ fn aux_bytes_len(event: &EventTypeInfo, aux: &BTreeMap<u8, Vec<u8>>, name: &str)
     aux.get(&(index as u8)).map_or(0, Vec::len)
 }
 
-fn read_aux_bytes<'a>(
+pub(crate) fn read_aux_bytes<'a>(
     event: &EventTypeInfo,
     data: &'a [u8],
     name: &str,
@@ -11076,23 +11109,23 @@ fn decode_ansi_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| char::from(*byte)).collect()
 }
 
-struct VarintReader<'a> {
+pub(crate) struct VarintReader<'a> {
     bytes: &'a [u8],
     cursor: usize,
 }
 
 impl<'a> VarintReader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, cursor: 0 }
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.cursor >= self.bytes.len()
     }
 
     #[inline]
-    fn read_u64(&mut self) -> Result<u64, TraceError> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, TraceError> {
         let start = self.cursor;
         let mut value = 0_u64;
         for shift in (0..=63).step_by(7) {
