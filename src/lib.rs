@@ -10,6 +10,8 @@ pub(crate) mod utrace_callstacks;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_csv;
 #[cfg(feature = "utrace")]
+pub(crate) mod utrace_csv_capture;
+#[cfg(feature = "utrace")]
 pub mod utrace_dispatch;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_format_args;
