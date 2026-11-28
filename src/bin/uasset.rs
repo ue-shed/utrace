@@ -2361,6 +2361,49 @@ fn render_utrace_dashboard_text_output(output: &UtraceDashboardOutput) -> String
         output.dashboard.trace_timing.thread_count
     )
     .unwrap();
+    let trace_stats = &output.dashboard.trace_stats;
+    writeln!(
+        rendered,
+        "trace bandwidth: events={} bytes_sent={:?} bytes_emitted={:?} peak_delta_sent={:?} peak_delta_emitted={:?} first_cycle={:?} last_cycle={:?} truncated={}",
+        trace_stats.bandwidth.events,
+        trace_stats.bandwidth.total_bytes_sent,
+        trace_stats.bandwidth.total_bytes_emitted,
+        trace_stats.bandwidth.peak_delta_bytes_sent,
+        trace_stats.bandwidth.peak_delta_bytes_emitted,
+        trace_stats.bandwidth.first_cycle,
+        trace_stats.bandwidth.last_cycle,
+        trace_stats.bandwidth.truncated_events
+    )
+    .unwrap();
+    writeln!(
+        rendered,
+        "trace memory: samples={} memory_used={:?} block_pool_allocated={:?} block_pool_usage={:?} truncated={}",
+        trace_stats.memory.samples,
+        trace_stats
+            .memory
+            .memory_used
+            .map(|range| (range.min, range.max, range.latest)),
+        trace_stats
+            .memory
+            .block_pool_allocated
+            .map(|range| (range.min, range.max, range.latest)),
+        trace_stats
+            .memory
+            .block_pool_usage
+            .map(|range| (range.min, range.max, range.latest)),
+        trace_stats.memory.truncated_events
+    )
+    .unwrap();
+    writeln!(
+        rendered,
+        "render command lists: created={} immediate={:?} first_timestamp={:?} last_timestamp={:?} truncated={}",
+        trace_stats.render_command_lists.created,
+        trace_stats.render_command_lists.immediate,
+        trace_stats.render_command_lists.first_timestamp,
+        trace_stats.render_command_lists.last_timestamp,
+        trace_stats.render_command_lists.truncated_events
+    )
+    .unwrap();
     writeln!(
         rendered,
         "cpu end threads: {}",

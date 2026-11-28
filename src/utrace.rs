@@ -97,6 +97,7 @@ pub struct TraceDashboard {
     pub io_store: IoStoreDashboard,
     pub platform_file: PlatformFileDashboard,
     pub trace_timing: TraceTimingDashboard,
+    pub trace_stats: crate::utrace_trace_stats::TraceStatsDashboard,
     pub memory: MemoryDashboard,
     pub callstacks: CallstackDashboard,
     pub modules: ModuleDashboard,
@@ -2114,6 +2115,24 @@ pub const EVENT_COVERAGE: &[EventCoverage] = &[
         note: "Per-thread base timestamp catalog.",
     },
     EventCoverage {
+        logger: "$Trace",
+        event: "BandwidthStats",
+        status: DecodeStatus::Partial,
+        note: "TraceLog bandwidth: event count, total and peak bytes sent/emitted, first/last cycle; per-sample deltas kept only as up to 128 strided sample points.",
+    },
+    EventCoverage {
+        logger: "$Trace",
+        event: "MemoryStats",
+        status: DecodeStatus::Partial,
+        note: "TraceLog memory: sample count, first/last cycle, min/max/latest of each size field and BlockPoolUsage; per-sample values kept only as up to 128 strided sample points.",
+    },
+    EventCoverage {
+        logger: "RenderTrace",
+        event: "CommandListCreatedMessage",
+        status: DecodeStatus::Partial,
+        note: "Command lists created, immediate count, first/last timestamp; CmdListID is not retained.",
+    },
+    EventCoverage {
         logger: "CpuProfiler",
         event: "EventSpec",
         status: DecodeStatus::Decoded,
@@ -3314,6 +3333,7 @@ struct DecodedDashboardEvents {
     io_store: IoStoreDashboard,
     platform_file: PlatformFileDashboard,
     trace_timing: TraceTimingDashboard,
+    trace_stats: crate::utrace_trace_stats::TraceStatsDashboard,
     memory: MemoryDashboard,
     callstacks: CallstackDashboard,
     modules: ModuleDashboard,
@@ -3630,6 +3650,7 @@ fn dashboard_from_decoded_with_timeline_builder(
         io_store: dashboard.io_store,
         platform_file: dashboard.platform_file,
         trace_timing: dashboard.trace_timing,
+        trace_stats: dashboard.trace_stats,
         memory: dashboard.memory,
         callstacks: dashboard.callstacks,
         modules: dashboard.modules,
@@ -3884,6 +3905,7 @@ enum DashboardEventKind {
     IoStore,
     PlatformFile,
     TraceThreadTiming,
+    TraceStats(crate::utrace_trace_stats::TraceStatsRoute),
     MemoryScope,
     MemoryCallstackSpec,
     MemoryAlloc,
@@ -4035,6 +4057,15 @@ fn derive_dashboard_event_kind(event: &EventTypeInfo) -> DashboardEventKind {
         ("IoStore", _) => DashboardEventKind::IoStore,
         ("PlatformFile", _) => DashboardEventKind::PlatformFile,
         ("$Trace", "ThreadTiming") => DashboardEventKind::TraceThreadTiming,
+        ("$Trace", "BandwidthStats") => DashboardEventKind::TraceStats(
+            crate::utrace_trace_stats::TraceStatsRoute::bandwidth(event),
+        ),
+        ("$Trace", "MemoryStats") => DashboardEventKind::TraceStats(
+            crate::utrace_trace_stats::TraceStatsRoute::memory(event),
+        ),
+        ("RenderTrace", "CommandListCreatedMessage") => DashboardEventKind::TraceStats(
+            crate::utrace_trace_stats::TraceStatsRoute::command_list_created(event),
+        ),
         ("Memory", "MemoryScope") => DashboardEventKind::MemoryScope,
         ("Memory", "CallstackSpec") => DashboardEventKind::MemoryCallstackSpec,
         (
@@ -4148,6 +4179,7 @@ fn read_dashboard_events(
     let mut io_store = IoStoreState::default();
     let mut platform_file = PlatformFileProvider::default();
     let mut trace_thread_timing = BTreeMap::<u16, TraceThreadTimingSummary>::new();
+    let mut trace_stats = crate::utrace_trace_stats::TraceStatsProvider::default();
     let mut cpu_end_threads = Vec::<CpuEndThreadSummary>::new();
     let mut memory = MemoryProvider::default();
     let mut callstacks = CallstackProvider::default();
@@ -4677,6 +4709,9 @@ fn read_dashboard_events(
                     let timing = decode_trace_thread_timing(event, raw_event.data, 0, thread_id)?;
                     trace_thread_timing.insert(timing.thread_id, timing);
                 }
+                DashboardEventKind::TraceStats(route) => {
+                    trace_stats.record(route, raw_event.data);
+                }
                 DashboardEventKind::CpuProfilerEndThread => {
                     cpu_end_threads.push(decode_cpu_end_thread(
                         event,
@@ -4891,6 +4926,7 @@ fn read_dashboard_events(
     decoded.io_store = io_store.dashboard();
     decoded.platform_file = platform_file.dashboard();
     decoded.trace_timing = trace_timing_dashboard(trace_thread_timing);
+    decoded.trace_stats = trace_stats.dashboard();
     decoded.memory = memory.dashboard();
     decoded.metadata_stack = metadata_stack.dashboard();
     decoded.slate = slate_dashboard(slate_widgets);
@@ -14157,6 +14193,31 @@ mod tests {
                 num_primitives: None,
             })
         );
+    }
+
+    #[test]
+    fn trace_stats_events_route_to_trace_stats_provider() {
+        use crate::utrace_trace_stats::TraceStatsRoute;
+        for (logger, name, route) in [
+            (
+                "$Trace",
+                "BandwidthStats",
+                TraceStatsRoute::bandwidth as fn(&EventTypeInfo) -> TraceStatsRoute,
+            ),
+            ("$Trace", "MemoryStats", TraceStatsRoute::memory),
+            (
+                "RenderTrace",
+                "CommandListCreatedMessage",
+                TraceStatsRoute::command_list_created,
+            ),
+        ] {
+            let event = test_event_type(9, logger, name, &[regular_field(0, 8, UINT64, "Cycle")]);
+            assert_eq!(decode_status_for(&event), DecodeStatus::Partial);
+            assert_eq!(
+                derive_dashboard_event_kind(&event),
+                DashboardEventKind::TraceStats(route(&event))
+            );
+        }
     }
 
     #[test]
