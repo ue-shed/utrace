@@ -305,6 +305,9 @@ fn timer_from_tag(tag: u64) -> Result<CpuTimerRef, PageDecodeError> {
     })
 }
 
+/// `(metadata id, spec id, rendered name offset and length)`.
+pub(crate) type MetadataRow = (u32, u32, Option<(u32, u32)>);
+
 /// Catalogs read back from an index, in the in-memory record layout.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoadedCatalog {
@@ -318,7 +321,7 @@ impl LoadedCatalog {
     /// checked against `strings` so lookups never index out of range.
     pub(crate) fn new(
         specs: Vec<(u32, u32, u32)>,
-        metadata: Vec<(u32, u32, Option<(u32, u32)>)>,
+        metadata: Vec<MetadataRow>,
         strings: Vec<u8>,
     ) -> Result<Self, PageDecodeError> {
         let check = |offset: u32, len: u32| {
@@ -472,7 +475,8 @@ pub(crate) struct WalkFrame {
     pub(crate) children: u64,
 }
 
-/// Callbacks for [`walk_pages`]. `ancestors` is outermost first.
+/// Callbacks for [`walk_pages`]. `ancestors` is outermost first. Every open
+/// scope is closed exactly once, whether or not it overlaps the walk range.
 pub(crate) trait ScopeVisitor {
     /// A new run of pages starts; drop any per-stack state.
     fn reset(&mut self) {}
@@ -547,9 +551,9 @@ pub(crate) fn walk_pages<E>(
                 if let Some(parent) = stack.last_mut() {
                     parent.children = parent.children.saturating_add(clipped(frame.begin, cycle));
                 }
-                if cycle >= start_cycle {
-                    visitor.close(&stack, &frame, cycle, true);
-                }
+                // Visitors filter by range themselves and may keep state
+                // parallel to the stack, so every close is reported.
+                visitor.close(&stack, &frame, cycle, true);
             }
             true
         });
@@ -564,9 +568,7 @@ pub(crate) fn walk_pages<E>(
                     .children
                     .saturating_add(clipped(frame.begin, end_cycle));
             }
-            if frame.begin <= end_cycle {
-                visitor.close(&stack, &frame, end_cycle, false);
-            }
+            visitor.close(&stack, &frame, end_cycle, false);
         }
     }
     Ok(())

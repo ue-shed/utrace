@@ -363,6 +363,7 @@ fn range_queries(
     if let Some(thread_id) = game_thread {
         let mut mismatches = 0;
         let mut compared = 0;
+        let mut detail = String::new();
         let mut tree_ranges = ranges
             .frames
             .iter()
@@ -402,16 +403,51 @@ fn range_queries(
                 .collect::<FxHashMap<_, _>>();
             if expected != actual {
                 mismatches += 1;
+                if detail.is_empty() {
+                    let mut keys = expected
+                        .keys()
+                        .chain(actual.keys())
+                        .copied()
+                        .collect::<Vec<_>>();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    detail = keys
+                        .into_iter()
+                        .filter(|key| expected.get(key) != actual.get(key))
+                        .take(3)
+                        .map(|key| {
+                            format!(
+                                "spec {key}: stats {:?} tree {:?}",
+                                expected.get(&key),
+                                actual.get(&key)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                }
             }
         }
         checks.record(
             "call tree per-timer totals = timer statistics (GameThread)",
             compared,
             mismatches,
-            String::new(),
+            detail,
         );
     }
     Ok(())
+}
+
+/// `(duration, begin, thread, depth, spec, nearest ancestors, terminated)`,
+/// ordered like index instance results.
+type OracleInstance = (u64, u64, u16, u32, u32, Vec<u32>, bool);
+
+#[derive(Clone, Copy)]
+struct ClosedScope {
+    thread: u16,
+    spec: u32,
+    begin: u64,
+    end: u64,
+    terminated: bool,
 }
 
 /// Independent scope instance and caller/callee computation from a second
@@ -423,7 +459,7 @@ struct StreamOracle {
     ranges: Vec<CycleRange>,
     max_ancestors: usize,
     stacks: FxHashMap<u16, Vec<(u32, u64, Vec<u64>)>>,
-    instances: Vec<Vec<(u64, u64, u16, u32, u32, Vec<u32>, bool)>>,
+    instances: Vec<Vec<OracleInstance>>,
     butterflies: Vec<OracleButterfly>,
 }
 
@@ -444,16 +480,14 @@ impl StreamOracle {
         }
     }
 
-    fn close(
-        &mut self,
-        thread: u16,
-        spec: u32,
-        begin: u64,
-        end: u64,
-        children: &[u64],
-        ancestors: &[u32],
-        terminated: bool,
-    ) {
+    fn close(&mut self, scope: ClosedScope, children: &[u64], ancestors: &[u32]) {
+        let ClosedScope {
+            thread,
+            spec,
+            begin,
+            end,
+            terminated,
+        } = scope;
         let target = self.targets.contains(&spec);
         let parent_target = ancestors
             .last()
@@ -528,7 +562,14 @@ impl CpuMonotonicTimelineSink for StreamOracle {
             }
         }
         let ancestors = stack.iter().map(|(spec, ..)| *spec).collect::<Vec<_>>();
-        self.close(thread_id, spec, begin, cycle, &children, &ancestors, true);
+        let scope = ClosedScope {
+            thread: thread_id,
+            spec,
+            begin,
+            end: cycle,
+            terminated: true,
+        };
+        self.close(scope, &children, &ancestors);
     }
 }
 
@@ -556,6 +597,40 @@ fn scope_queries(
             .get(ranges.frames.len() / 2)
             .map(|range| ("one game frame", *range)),
     );
+    // Ranges where the first scope actually occurs: 10 s around its median
+    // instance, and the game frame containing that instance.
+    if let Some(first) = options.scopes.first() {
+        let all = index.instances_bounded(
+            &InstanceQuery {
+                scope: ScopeSelector::Name(first.clone()),
+                range: None,
+                thread_id: None,
+                limit: usize::MAX,
+                max_ancestors: 0,
+            },
+            usize::MAX,
+        )?;
+        let mut begins = all
+            .instances
+            .iter()
+            .map(|instance| instance.begin_cycle)
+            .collect::<Vec<_>>();
+        begins.sort_unstable();
+        if let Some(&median) = begins.get(begins.len() / 2) {
+            let half = info.cycle_frequency.unwrap_or(1).saturating_mul(5);
+            labelled.push((
+                "10 s around the median instance",
+                CycleRange::new(median.saturating_sub(half), median.saturating_add(half)),
+            ));
+            if let Some(frame) = ranges
+                .frames
+                .iter()
+                .find(|frame| frame.start_cycle <= median && median < frame.end_cycle)
+            {
+                labelled.push(("game frame of the median instance", *frame));
+            }
+        }
+    }
     let check_ranges = labelled.iter().map(|(_, range)| *range).collect::<Vec<_>>();
     let catalog = index.catalog()?;
     let mut spec_ids = Vec::new();
@@ -613,7 +688,14 @@ fn scope_queries(
                         parent.2[index] += range.clip(begin, end_cycle.min(range.end_cycle));
                     }
                 }
-                oracle.close(thread, spec, begin, end_cycle, &children, &ancestors, false);
+                let scope = ClosedScope {
+                    thread,
+                    spec,
+                    begin,
+                    end: end_cycle,
+                    terminated: false,
+                };
+                oracle.close(scope, &children, &ancestors);
             }
         }
         for (position, range) in check_ranges.iter().enumerate() {

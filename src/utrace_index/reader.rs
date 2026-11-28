@@ -52,8 +52,15 @@ pub struct SourceCheck {
     pub path: Option<String>,
 }
 
+/// `(offset, length)` of a string in a section's text blob.
+type TextRef = (u32, u32);
+
+/// `(cycle, message)` rows and their text blob.
+type LoadedBookmarks = (Vec<(u64, TextRef)>, Vec<u8>);
+
 pub(crate) struct LoadedLogs {
-    points: Vec<(LogVerbosity, (u32, u32), (u32, u32))>,
+    /// `(verbosity, category, format)` per log point.
+    points: Vec<(LogVerbosity, TextRef, TextRef)>,
     messages: Vec<(u64, u32)>,
     text: Vec<u8>,
 }
@@ -68,7 +75,7 @@ pub struct TraceIndex<S> {
     directory: OnceCell<Vec<DirectoryEntry>>,
     postings: OnceCell<Vec<PostingsEntry>>,
     frames: OnceCell<Vec<FrameRecord>>,
-    bookmarks: OnceCell<(Vec<(u64, u32, u32)>, Vec<u8>)>,
+    bookmarks: OnceCell<LoadedBookmarks>,
     logs: OnceCell<LoadedLogs>,
 }
 
@@ -627,7 +634,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 let offset = reader.read_u32("Bookmark.TextOffset")?;
                 let len = reader.read_u32("Bookmark.TextLen")?;
                 check_text(text, offset, len, "Bookmark.Text")?;
-                rows.push((cycle, offset, len));
+                rows.push((cycle, (offset, len)));
             }
             let _ = self.bookmarks.set((rows, text.to_vec()));
         }
@@ -635,7 +642,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let limit = limit.clamp(1, MAX_ROW_LIMIT);
         let matching = rows
             .iter()
-            .filter(|(cycle, _, _)| {
+            .filter(|(cycle, _)| {
                 range.is_none_or(|range| *cycle >= range.start_cycle && *cycle < range.end_cycle)
             })
             .collect::<Vec<_>>();
@@ -646,7 +653,7 @@ impl<S: RangeSource> TraceIndex<S> {
             bookmarks: matching
                 .into_iter()
                 .take(limit)
-                .map(|&(cycle, offset, len)| BookmarkRow {
+                .map(|&(cycle, (offset, len))| BookmarkRow {
                     cycle,
                     message: text_of(text, offset, len),
                 })
