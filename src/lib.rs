@@ -10,6 +10,10 @@ pub(crate) mod utrace_callstacks;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_csv;
 #[cfg(feature = "utrace")]
+pub(crate) mod utrace_csv_capture;
+#[cfg(feature = "utrace")]
+pub(crate) mod utrace_declared_field;
+#[cfg(feature = "utrace")]
 pub mod utrace_digest;
 #[cfg(feature = "utrace")]
 pub mod utrace_dispatch;
@@ -47,6 +51,8 @@ mod utrace_test_trace;
 pub(crate) mod utrace_timeline;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_timer_stats;
+#[cfg(feature = "utrace")]
+pub mod utrace_trace_stats;
 #[cfg(all(feature = "utrace-wasm", target_arch = "wasm32"))]
 mod wasm;
 #[cfg(all(feature = "utrace-wasm-threads", target_arch = "wasm32"))]
