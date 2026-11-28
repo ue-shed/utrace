@@ -12,10 +12,11 @@
 //!
 //! Without overrides the windows are the longest game frame plus the frame
 //! after it, and two consecutive game frames from the middle of the capture.
-//! The test builds CPU timeline indexes for both files and compares every
-//! interval overlapping the windows (thread, spec, name, rendered name,
-//! metadata id, start and end cycle, with multiplicity), checks that the slice
-//! holds no interval outside the windows, and compares frame markers.
+//! The test builds CPU timeline indexes for both files and requires the
+//! intervals overlapping the windows to be identical (thread, spec, name,
+//! rendered name, metadata id, start and end cycle, with multiplicity), checks
+//! that the slice holds no interval outside the windows, and compares frame
+//! markers.
 #![cfg(feature = "utrace")]
 
 use std::collections::BTreeMap;
@@ -209,14 +210,12 @@ fn slice_keeps_every_window_interval_and_nothing_else() {
         }
     }
     let mut extra = 0_u64;
-    let mut extra_without_metadata = 0_u64;
     for (interval, count) in &sliced {
         let have = full.get(interval).copied().unwrap_or(0);
         if *count > have {
             extra += count - have;
-            if interval.4.is_none() {
-                extra_without_metadata += count - have;
-                println!("extra non-metadata interval in slice: {interval:?}");
+            if extra <= 5 {
+                println!("extra in slice: {interval:?}");
             }
         }
     }
@@ -270,11 +269,8 @@ fn slice_keeps_every_window_interval_and_nothing_else() {
     let _ = std::fs::remove_file(&slice_index);
 
     assert_eq!(missing, 0, "slice lost intervals that overlap a window");
-    assert_eq!(extra_without_metadata, 0);
-    assert_eq!(
-        extra, report.cpu.metadata_scopes_unresolved_in_source,
-        "only scopes the full-trace reader cannot name may be extra"
-    );
+    assert_eq!(extra, 0, "slice holds intervals the full trace lacks");
+    assert_eq!(full, sliced, "window intervals differ");
     assert_eq!(outside, 0, "slice holds intervals outside every window");
     assert_eq!(full_inside, slice_inside, "frame markers in windows differ");
     assert!(partners_real);

@@ -83,19 +83,6 @@ pub(super) struct ParallelCpuAggregate {
     pub thread_scope_totals: FxHashMap<u16, FxHashMap<u32, (u64, u64)>>,
 }
 
-struct StableMetadataCatalog<'a> {
-    records: &'a FxHashMap<u32, CpuMetadataRecord>,
-    introductions: &'a FxHashMap<u32, u32>,
-}
-
-impl CpuMetadataLookup for StableMetadataCatalog<'_> {
-    fn get_at(&self, metadata_id: u32, generation: u64) -> Option<&CpuMetadataRecord> {
-        (u64::from(self.introductions.get(&metadata_id).copied()?) <= generation)
-            .then(|| self.records.get(&metadata_id))
-            .flatten()
-    }
-}
-
 #[derive(Default)]
 struct ThreadCpuAggregate {
     thread_id: u16,
@@ -114,8 +101,9 @@ pub(super) struct ParallelCpuInputs<'a> {
     pub events_by_uid: &'a [Option<&'a EventTypeInfo>],
     pub event_kinds: &'a [DashboardEventKind],
     pub specs: &'a BTreeMap<u32, CpuScopeSpec>,
-    pub metadata: &'a FxHashMap<u32, CpuMetadataRecord>,
-    pub metadata_introductions: &'a FxHashMap<u32, u32>,
+    /// Complete catalog. Parallel replay requires every id to have a single
+    /// definition; the serial fallback follows redefinitions in dispatch order.
+    pub metadata: &'a CpuMetadataCatalog,
     pub batch_contexts: &'a FxHashMap<u16, Vec<BatchContext>>,
     pub known_scope_ids: Option<&'a [bool]>,
     pub cycle_frequency: Option<u64>,
@@ -133,15 +121,10 @@ pub(super) fn aggregate(inputs: ParallelCpuInputs<'_>) -> Result<ParallelCpuAggr
                 .map(|stream| (thread_id, stream.as_slice(), contexts.as_slice()))
         })
         .collect::<Vec<_>>();
-    let catalog = StableMetadataCatalog {
-        records: inputs.metadata,
-        introductions: inputs.metadata_introductions,
-    };
-
     let thread_results = work
         .par_iter()
         .map(|&(thread_id, stream, contexts)| {
-            aggregate_thread(thread_id, stream, contexts, &inputs, &catalog)
+            aggregate_thread(thread_id, stream, contexts, &inputs, inputs.metadata)
         })
         .collect::<Vec<_>>();
 
@@ -204,7 +187,7 @@ pub(super) fn aggregate_serial_fallback(
         frame_cycle_bounds: FxHashMap::default(),
         thread_scope_totals: FxHashMap::default(),
     };
-    let mut metadata = FxHashMap::<u32, CpuMetadataRecord>::default();
+    let mut metadata = DispatchedCpuMetadata::new(inputs.metadata);
     let mut metadata_cache = CpuMetadataCache::default();
     let mut metadata_generation = 0_u64;
     let mut thread_states = FxHashMap::<u16, CpuBatchThreadState>::default();
@@ -230,14 +213,12 @@ pub(super) fn aggregate_serial_fallback(
                 .unwrap_or(DashboardEventKind::Ignored)
             {
                 DashboardEventKind::CpuProfilerMetadata => {
-                    let record = decode_cpu_metadata_record(
+                    metadata.dispatch(
                         event,
                         raw_event.data,
                         metadata_specs,
                         Some(&mut metadata_cache),
-                        0,
                     )?;
-                    metadata.insert(record.metadata_id, record);
                     metadata_generation = metadata_generation.saturating_add(1);
                 }
                 DashboardEventKind::CpuProfilerEventBatchV3 => {
@@ -299,7 +280,7 @@ fn aggregate_thread(
     stream: &[u8],
     contexts: &[BatchContext],
     inputs: &ParallelCpuInputs<'_>,
-    metadata: &StableMetadataCatalog<'_>,
+    metadata: &CpuMetadataCatalog,
 ) -> Result<ThreadCpuAggregate, TraceError> {
     let mut aggregate = ThreadCpuAggregate {
         thread_id,
@@ -607,21 +588,15 @@ mod tests {
         )]
         .into_iter()
         .collect::<BTreeMap<_, _>>();
-        let metadata = [(
-            42_u32,
-            CpuMetadataRecord {
-                metadata_id: 42,
-                spec_id: 7,
-                details: Arc::new(CpuMetadataDetails {
-                    name: "Frame".to_owned(),
-                    rendered_name: Some("Frame 366401".to_owned()),
-                    ..CpuMetadataDetails::default()
-                }),
-            },
-        )]
-        .into_iter()
-        .collect::<FxHashMap<_, _>>();
-        let introductions = [(42_u32, 1_u32)].into_iter().collect::<FxHashMap<_, _>>();
+        let metadata = CpuMetadataCatalog::from_definitions([CpuMetadataRecord {
+            metadata_id: 42,
+            spec_id: 7,
+            details: Arc::new(CpuMetadataDetails {
+                name: "Frame".to_owned(),
+                rendered_name: Some("Frame 366401".to_owned()),
+                ..CpuMetadataDetails::default()
+            }),
+        }]);
         let batch_contexts = [(
             2_u16,
             vec![
@@ -649,7 +624,6 @@ mod tests {
             event_kinds: &event_kinds,
             specs: &specs,
             metadata: &metadata,
-            metadata_introductions: &introductions,
             batch_contexts: &batch_contexts,
             known_scope_ids: None,
             cycle_frequency: None,

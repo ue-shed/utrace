@@ -1428,7 +1428,7 @@ fn finish_report(
     }
     if cpu.metadata_scopes_unresolved_in_source > 0 {
         notes.push(format!(
-            "{} kept CPU metadata scopes are unnamed in the full trace because their metadata is dispatched after the scope begins; the slice defines metadata first, so they appear as intervals",
+            "{} kept CPU metadata scopes begin before their metadata record in the source's dispatch order; the slice defines metadata first",
             cpu.metadata_scopes_unresolved_in_source
         ));
     }
