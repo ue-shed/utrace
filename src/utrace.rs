@@ -10,6 +10,10 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::utrace_callstacks::{CallstackId, CallstackProvider, decode_callstack_spec};
+pub use crate::utrace_csv_capture::{
+    CsvCaptureDashboard, CsvCaptureEnd, CsvCaptureSummary, CsvEventDashboard, CsvEventEntry,
+    CsvMetadataDashboard, CsvMetadataEntry,
+};
 use crate::utrace_format_args::{format_arg_display_strings, render_format_message};
 use crate::utrace_framing::{
     decode_known_scope_cycle, normal_event_layouts, parse_protocol5_normal_event,
@@ -862,6 +866,12 @@ pub struct CsvDashboard {
     pub duration_samples: Vec<CsvDurationSample>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub value_samples: Vec<CsvValueSample>,
+    #[serde(skip_serializing_if = "CsvCaptureDashboard::is_empty")]
+    pub captures: CsvCaptureDashboard,
+    #[serde(skip_serializing_if = "CsvMetadataDashboard::is_empty")]
+    pub metadata: CsvMetadataDashboard,
+    #[serde(skip_serializing_if = "CsvEventDashboard::is_empty")]
+    pub events: CsvEventDashboard,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -2226,6 +2236,30 @@ pub const EVENT_COVERAGE: &[EventCoverage] = &[
         event: "CustomStatFloat",
         status: DecodeStatus::Partial,
         note: "CSV float custom-stat samples (bounded).",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "BeginCapture",
+        status: DecodeStatus::Partial,
+        note: "CSV capture start: cycle, render/RHI thread ids, enable-counts flag, and file name (≤4 KiB raw); ≤64 captures retained, all counted.",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "EndCapture",
+        status: DecodeStatus::Partial,
+        note: "CSV capture end cycle paired with the open capture; ends with no open capture counted.",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "Metadata",
+        status: DecodeStatus::Partial,
+        note: "CSV capture metadata key/value strings; all counted, ≤256 pairs and ≤64 KiB of text retained (≤4 KiB raw per string).",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "Event",
+        status: DecodeStatus::Partial,
+        note: "CSV event cycle, category (name resolved from RegisterCategory), and text; all counted, ≤512 events and ≤64 KiB of text retained (≤4 KiB raw per string).",
     },
     EventCoverage {
         logger: "TaskTrace",
@@ -3878,6 +3912,7 @@ enum DashboardEventKind {
     Counters,
     StatsEventBatch2,
     CsvProfilerStat,
+    CsvProfilerCapture(crate::utrace_csv_capture::CsvCaptureRoute),
     TaskTrace,
     LoggingLogMessage,
     LoadTime,
@@ -4028,6 +4063,12 @@ fn derive_dashboard_event_kind(event: &EventTypeInfo) -> DashboardEventKind {
         ("Stats", "EventBatch2") => DashboardEventKind::StatsEventBatch2,
         ("CsvProfiler", "BeginStat" | "EndStat" | "CustomStatInt" | "CustomStatFloat") => {
             DashboardEventKind::CsvProfilerStat
+        }
+        ("CsvProfiler", "BeginCapture" | "EndCapture" | "Metadata" | "Event") => {
+            crate::utrace_csv_capture::CsvCaptureRoute::resolve(event).map_or(
+                DashboardEventKind::Ignored,
+                DashboardEventKind::CsvProfilerCapture,
+            )
         }
         ("TaskTrace", _) => DashboardEventKind::TaskTrace,
         ("Logging", "LogMessage") => DashboardEventKind::LoggingLogMessage,
@@ -4202,6 +4243,15 @@ fn read_dashboard_events(
                     event,
                     raw_event.data,
                     thread_id,
+                )?;
+                continue;
+            }
+            if let DashboardEventKind::CsvProfilerCapture(route) = kind {
+                csv_samples.record_capture_event(
+                    route,
+                    raw_event.data,
+                    thread_id,
+                    raw_event.offset + 4,
                 )?;
                 continue;
             }
@@ -4633,6 +4683,9 @@ fn read_dashboard_events(
                 }
                 DashboardEventKind::CsvProfilerStat => {
                     csv_samples.record_event(event, raw_event.data, thread_id, &csv_stats, 0)?;
+                }
+                DashboardEventKind::CsvProfilerCapture(route) => {
+                    csv_samples.record_capture_event(route, raw_event.data, thread_id, 0)?;
                 }
                 DashboardEventKind::TaskTrace => {
                     tasks.record_event(event, raw_event.data, thread_id, 0)?;
@@ -6586,6 +6639,9 @@ fn csv_dashboard(
         stat_defs,
         duration_samples: Vec::new(),
         value_samples: Vec::new(),
+        captures: CsvCaptureDashboard::default(),
+        metadata: CsvMetadataDashboard::default(),
+        events: CsvEventDashboard::default(),
     }
 }
 
@@ -10768,7 +10824,7 @@ pub(crate) fn parse_protocol5_aux(
     Ok(aux)
 }
 
-struct Protocol5AuxFields<'a> {
+pub(crate) struct Protocol5AuxFields<'a> {
     data: &'a [u8],
     cursor: usize,
     base_offset: u64,
@@ -10776,7 +10832,7 @@ struct Protocol5AuxFields<'a> {
 }
 
 impl<'a> Protocol5AuxFields<'a> {
-    const fn new(data: &'a [u8], event_data_size: usize, base_offset: u64) -> Self {
+    pub(crate) const fn new(data: &'a [u8], event_data_size: usize, base_offset: u64) -> Self {
         Self {
             data,
             cursor: event_data_size,
@@ -10785,7 +10841,7 @@ impl<'a> Protocol5AuxFields<'a> {
         }
     }
 
-    fn next_field(&mut self) -> Result<Option<(u8, &'a [u8])>, TraceError> {
+    pub(crate) fn next_field(&mut self) -> Result<Option<(u8, &'a [u8])>, TraceError> {
         if self.finished || self.cursor >= self.data.len() {
             return Ok(None);
         }
