@@ -78,8 +78,8 @@ export function BookmarkList(props: {
         <h2>Bookmarks</h2>
         <span class="muted">
           {props.bookmarks.bookmark_count.toLocaleString()} in the capture
-          {props.bookmarks.truncated ? `, first ${props.bookmarks.bookmarks.length} listed` : ""} · click one to open
-          the frame it falls in
+          {props.bookmarks.truncated ? `, first ${props.bookmarks.bookmarks.length} listed` : ""} · times from the
+          analysis range start (negative: before it, while loading) · click one to open the frame it falls in
         </span>
       </div>
       <Show when={props.bookmarks.bookmarks.length} fallback={<p class="muted">No bookmarks.</p>}>
@@ -88,7 +88,9 @@ export function BookmarkList(props: {
             {(bookmark) => (
               <li>
                 <button type="button" class="run-bookmark" onClick={() => props.onOpen(bookmark.cycle)}>
-                  <span class="mono">{props.secondsAt(bookmark.cycle).toFixed(3)} s</span>
+                  <span class="mono" classList={{ "run-bookmark-before": props.secondsAt(bookmark.cycle) < 0 }}>
+                    {props.secondsAt(bookmark.cycle).toFixed(3)} s
+                  </span>
                   <span>{bookmark.message}</span>
                 </button>
               </li>

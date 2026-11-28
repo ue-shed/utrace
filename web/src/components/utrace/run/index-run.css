@@ -238,3 +238,23 @@
   text-align: right;
   font-family: var(--font-mono);
 }
+.run-summary .stat-action {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+.digest-clipped-mark {
+  fill: #e1aa4e;
+}
+.digest-scale-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 16px;
+  font-size: 11px;
+}
+.run-bookmark .mono.run-bookmark-before {
+  color: #6f7980;
+  font-style: italic;
+}

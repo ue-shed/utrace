@@ -62,10 +62,32 @@ export function DigestFrameChart(props: {
   const plotWidth = () => Math.max(40, width() - LEFT - RIGHT);
   const span = () => Math.max(1e-9, props.rangeSeconds);
   const x = (seconds: number) => LEFT + (seconds / span()) * plotWidth();
-  const yMax = createMemo(() => {
-    let max = 1;
-    for (const point of props.points) if (point.ms > max) max = point.ms;
-    return max * 1.08;
+  const [fullScale, setFullScale] = createSignal(false);
+  /**
+   * A loading hitch many times the p99 would flatten every other frame, so
+   * the scale stops near the slow tail; clipped frames are marked and the
+   * full scale is one click away.
+   */
+  const scale = createMemo(() => {
+    const values = props.points.map((point) => point.ms).sort((a, b) => a - b);
+    const max = Math.max(1, values[values.length - 1] ?? 1);
+    const at = (fraction: number) => values[Math.min(values.length - 1, Math.max(0, Math.ceil(fraction * values.length) - 1))] ?? max;
+    const cap = Math.max(at(0.99) * 1.15, at(0.95) * 1.5, at(0.5) * 3);
+    const capped = values.length > 20 && max > cap * 1.5;
+    return { max, cap, capped, above: capped ? values.filter((value) => value > cap).length : 0 };
+  });
+  const clipped = () => scale().capped && !fullScale();
+  const yMax = createMemo(() => (clipped() ? scale().cap : scale().max * 1.08));
+  const clippedMarks = createMemo(() => {
+    if (!clipped()) return [];
+    const seen = new Set<number>();
+    return props.points.filter((point) => {
+      if (point.ms <= yMax()) return false;
+      const column = Math.round(x(point.t) / 4);
+      if (seen.has(column)) return false;
+      seen.add(column);
+      return true;
+    });
   });
   const y = (ms: number) => BASE - (Math.min(ms, yMax()) / yMax()) * (BASE - TOP);
   // Each frame is a column from its begin to the next frame's begin; when
@@ -144,6 +166,23 @@ export function DigestFrameChart(props: {
   };
   return (
     <div class="digest-frame-chart">
+      <Show when={scale().capped}>
+        <div class="digest-scale-note" data-chart-scale>
+          <Show
+            when={clipped()}
+            fallback={<span class="muted">Full scale to {scale().max.toFixed(0)} ms.</span>}
+          >
+            <span class="muted">
+              Scale stops at {scale().cap.toFixed(0)} ms;{" "}
+              {scale().above === 1 ? "1 frame above it is" : `${scale().above} frames above it are`} marked ▼
+              (worst {scale().max.toFixed(0)} ms).
+            </span>
+          </Show>
+          <button type="button" class="btn compact ghost" onClick={() => setFullScale((value) => !value)}>
+            {clipped() ? "Show full scale" : "Fit the slow tail"}
+          </button>
+        </div>
+      </Show>
       <div class="digest-chart-readout" aria-live="polite">
         <Show
           when={hover()}
@@ -238,6 +277,16 @@ export function DigestFrameChart(props: {
           ms
         </text>
         <path d={area()} class="digest-frame-area" />
+        <For each={clippedMarks()}>
+          {(point) => (
+            <path
+              d={`M${(x(point.t) - 4).toFixed(1)},${TOP - 2}h8l-4,6z`}
+              class="digest-clipped-mark"
+            >
+              <title>{`Frame ${point.frame + 1}: ${point.ms.toFixed(1)} ms, above the scale`}</title>
+            </path>
+          )}
+        </For>
         <Show when={props.highlight}>
           {(band) => (
             <rect

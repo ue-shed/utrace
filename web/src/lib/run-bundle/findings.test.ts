@@ -32,6 +32,9 @@ describe("findings", () => {
     expect(renumberRegimes("Work holds 40% of GameThread self time in regime #0")).toBe(
       "Work holds 40% of GameThread self time in R1",
     );
+    expect(renumberRegimes("36 of 3523 frames in regime #0 take 2x; worst is frame 0 at 2378.6 ms")).toBe(
+      "36 of 3523 frames in R1 take 2x; worst is frame 1 at 2378.6 ms",
+    );
     expect(findingKindLabel("deep_recursion")).toBe("Deep recursion");
     expect(findingKindLabel("future_kind")).toBe("Future kind");
   });

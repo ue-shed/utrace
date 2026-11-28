@@ -49,8 +49,14 @@ export function regimeLabel(regime: number): string {
   return `R${regime + 1}`;
 }
 
+/**
+ * Digest statements count regimes and frames from 0; the run view counts
+ * both from 1 (R1, "frame 1"), as its window cards always have.
+ */
 export function renumberRegimes(text: string): string {
-  return text.replace(/\bregimes? #(\d+)/g, (_, index: string) => regimeLabel(Number(index)));
+  return text
+    .replace(/\bregimes? #(\d+)/g, (_, index: string) => regimeLabel(Number(index)))
+    .replace(/\bframe (\d+)\b/g, (_, index: string) => `frame ${Number(index) + 1}`);
 }
 
 function ms(value: number, digits?: number): string {

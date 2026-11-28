@@ -4,14 +4,22 @@ import { isAbort } from "../../lib/utrace-index/client";
 import type { EdgeRow, ScopeInstance, ScopeSelector } from "../../lib/utrace-index/types";
 import type { TimerRange } from "./TimerStatistics";
 
-/** The scope to inspect: by timer id, or by exact name (from a finding). */
-export type ScopeTarget = { specId: number; name?: string } | { specId?: undefined; name: string };
+/**
+ * The scope to inspect: by timer id, by exact name (from a finding), or every
+ * scope whose name contains some text (typed by the person).
+ */
+export type ScopeTarget =
+  | { specId: number; name?: string; contains?: undefined }
+  | { specId?: undefined; name: string; contains?: undefined }
+  | { specId?: undefined; name?: undefined; contains: string };
 
 const INSTANCE_LIMIT = 50;
 const EDGE_LIMIT = 40;
 
 function selector(target: ScopeTarget): ScopeSelector {
-  return target.specId != null ? { spec_id: target.specId } : { name: target.name };
+  if (target.specId != null) return { spec_id: target.specId };
+  if (target.name != null) return { name: target.name };
+  return { contains: target.contains };
 }
 
 /**
@@ -30,6 +38,7 @@ export function ScopeInspector(props: {
   onSelectScope: (target: ScopeTarget) => void;
 }) {
   const [wholeCapture, setWholeCapture] = createSignal(false);
+  const [search, setSearch] = createSignal("");
   const coversRange = () => !wholeCapture() && props.range != null;
   const request = createMemo(() => {
     const target = props.target;
@@ -75,13 +84,37 @@ export function ScopeInspector(props: {
   const title = () => {
     const names = current()?.instances.scope.names;
     if (names?.length) return names.length === 1 ? names[0] : `${names[0]} (+${names.length - 1} more)`;
-    return props.target?.name ?? (props.target ? `timer ${props.target.specId}` : "");
+    const target = props.target;
+    if (!target) return "";
+    return target.name ?? (target.contains != null ? `Scopes containing “${target.contains}”` : `timer ${target.specId}`);
   };
   const edgeTarget = (row: EdgeRow): ScopeTarget | undefined =>
     row.spec_id != null ? { specId: row.spec_id, name: row.name } : undefined;
 
+  const searchForm = (
+    <form
+      class="scope-inspector-search"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const text = search().trim();
+        if (text) props.onSelectScope({ contains: text });
+      }}
+    >
+      <input
+        type="search"
+        placeholder="Inspect a scope by name…"
+        aria-label="Scope name"
+        value={search()}
+        onInput={(event) => setSearch(event.currentTarget.value)}
+      />
+      <button type="submit" class="btn compact" disabled={!search().trim()}>
+        Inspect
+      </button>
+    </form>
+  );
   return (
     <div class="scope-inspector" data-scope-inspector aria-busy={answer.loading}>
+      {searchForm}
       <Show
         when={props.target}
         fallback={

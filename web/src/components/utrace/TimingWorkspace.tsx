@@ -168,6 +168,8 @@ export type WorkspaceIndex = {
   handle: IndexHandle;
   /** Every frame from the index frame table. */
   frames: FrameTimingSummary[];
+  /** The cycle "0 s" means, as in the run overview (its analysis range start). */
+  originCycle?: number;
 };
 
 /** Open this range, optionally with scopes to point at (a digest finding). */
@@ -1393,7 +1395,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
             )}
           </Show>
           {props.headerActions}
-          <Show when={!props.source}>
+          <Show when={!props.source && !props.index}>
             <a class="btn ghost compact" href="/utrace/compare">
               Compare captures ↗
             </a>
@@ -1644,7 +1646,8 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                 when={frames().length > 0 || !props.index}
                 fallback={
                   <span>
-                    {framesInSelection().toLocaleString()} frames in range
+                    {framesInSelection().toLocaleString()} frame
+                    {framesInSelection() === 1 ? "" : "s"} in range
                   </span>
                 }
               >
@@ -1810,8 +1813,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                   range={timerRange()}
                   cycleFrequency={cycleFrequency()}
                   originCycle={
-                    props.index?.handle.manifest.begin_cycle ??
-                    chartFrames()[0]?.begin_cycle
+                    props.index?.originCycle ?? chartFrames()[0]?.begin_cycle
                   }
                   threadNames={threadNames()}
                   onJump={jumpToInstance}
@@ -1897,9 +1899,11 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
               </span>
             )}
           </Show>
-          <span>
-            {(dash()?.cpu.scopes.length ?? 0).toLocaleString()} timers
-          </span>
+          <Show when={dash()}>
+            <span>
+              {(dash()?.cpu.scopes.length ?? 0).toLocaleString()} timers
+            </span>
+          </Show>
           <span>
             {triage().overBudget.length.toLocaleString()} frames over budget
           </span>

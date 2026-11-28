@@ -207,3 +207,19 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.scope-inspector-search {
+  display: flex;
+  gap: 6px;
+  max-width: 520px;
+}
+.scope-inspector-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #15191d;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}

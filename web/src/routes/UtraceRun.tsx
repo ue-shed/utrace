@@ -502,7 +502,11 @@ export default function UtraceRunPage() {
     const handle = indexHandle();
     const overview = indexOverview();
     return handle && overview
-      ? { handle, frames: frameSummaries(overview.frames, handle.manifest.cycle_frequency) }
+      ? {
+          handle,
+          frames: frameSummaries(overview.frames, handle.manifest.cycle_frequency),
+          originCycle: originCycle(),
+        }
       : undefined;
   });
 
@@ -796,6 +800,9 @@ function RunOverview(props: {
     };
   });
   const frameCount = () => props.digest?.frames.count ?? props.series.length;
+  const worstPoint = createMemo(() =>
+    props.series.reduce<FrameSeriesPoint | undefined>((worst, point) => (!worst || point.ms > worst.ms ? point : worst), undefined),
+  );
   const tabs = () => TABS.filter((item) => props.digest || !item.needsDigest);
   const currentTab = () => (props.digest || props.tab === "capture" ? props.tab : "capture");
   const sliceUsable = () => props.indexBacked || props.slice.status !== "error";
@@ -822,7 +829,21 @@ function RunOverview(props: {
         <div class="stat">
           <span class="stat-label">Worst frame</span>
           <span class="stat-value">{stats() ? `${stats()!.max_ms.toFixed(2)} ms` : "—"}</span>
-          <span class="stat-hint">best {stats() ? `${stats()!.min_ms.toFixed(2)} ms` : "—"}</span>
+          <Show
+            when={props.indexBacked && worstPoint()}
+            fallback={<span class="stat-hint">best {stats() ? `${stats()!.min_ms.toFixed(2)} ms` : "—"}</span>}
+          >
+            {(point) => (
+              <button
+                type="button"
+                class="btn compact stat-action"
+                data-open-worst-frame
+                onClick={() => props.onOpenFrame(point())}
+              >
+                Open it at {point().t.toFixed(2)} s ↗
+              </button>
+            )}
+          </Show>
         </div>
         <div class="stat">
           <span class="stat-label">Regimes</span>
