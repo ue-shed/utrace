@@ -138,74 +138,87 @@ pub(super) fn collect_cpu_metadata_catalog(
     serials: Option<&mut SerialDispatchPreparation>,
 ) -> Result<CpuMetadataCatalog, TraceError> {
     let mut catalog = CpuMetadataCatalog::default();
-    let metadata_uid = metadata_event.uid;
-    match serials {
-        Some(serials) => {
-            for (&thread_id, stream) in streams.range(2..) {
+    for data in metadata_event_payloads(streams, registry, metadata_event.uid, serials)? {
+        catalog.define(decode_cpu_metadata_record(
+            metadata_event,
+            data,
+            specs,
+            Some(cache),
+            0,
+        )?);
+    }
+    Ok(catalog)
+}
+
+/// Borrowed payloads of every metadata event, in thread-id then stream order,
+/// noting synced serials into `serials` when supplied. Threads are framed
+/// independently, in parallel when the feature allows; decoding stays serial
+/// so the bounded detail cache and definition order are deterministic.
+fn metadata_event_payloads<'a>(
+    streams: &'a BTreeMap<u16, Vec<u8>>,
+    registry: &BTreeMap<u16, &EventTypeInfo>,
+    metadata_uid: u16,
+    serials: Option<&mut SerialDispatchPreparation>,
+) -> Result<Vec<&'a [u8]>, TraceError> {
+    #[cfg(feature = "utrace-parallel")]
+    let per_thread = {
+        use rayon::prelude::*;
+        let serials = serials.as_deref();
+        streams
+            .range(2..)
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(&thread_id, stream)| {
+                let mut payloads = Vec::new();
+                let mut synced_events = 0_usize;
                 crate::utrace_dispatch::visit_normal_thread_events(
                     thread_id,
                     stream,
                     registry,
                     |event| {
-                        serials.note(event.serial.map(crate::utrace_dispatch::TraceSerial::raw));
+                        if let (Some(serials), Some(serial)) = (serials, event.serial) {
+                            serials.note_shared(serial.raw());
+                            synced_events = synced_events.saturating_add(1);
+                        }
                         if event.uid == metadata_uid {
-                            catalog.define(decode_cpu_metadata_record(
-                                metadata_event,
-                                event.data,
-                                specs,
-                                Some(cache),
-                                0,
-                            )?);
+                            payloads.push(event.data);
                         }
                         Ok(())
                     },
                 )?;
-            }
-        }
-        None => {
-            for data in metadata_event_payloads(streams, registry, metadata_uid)? {
-                catalog.define(decode_cpu_metadata_record(
-                    metadata_event,
-                    data,
-                    specs,
-                    Some(cache),
-                    0,
-                )?);
-            }
-        }
-    }
-    Ok(catalog)
-}
-
-/// Borrowed payloads of every metadata event, in thread-id then stream order.
-/// Threads are framed independently, in parallel when the feature allows.
-fn metadata_event_payloads<'a>(
-    streams: &'a BTreeMap<u16, Vec<u8>>,
-    registry: &BTreeMap<u16, &EventTypeInfo>,
-    metadata_uid: u16,
-) -> Result<Vec<&'a [u8]>, TraceError> {
-    let thread_payloads = |(&thread_id, stream): (&u16, &'a Vec<u8>)| {
-        let mut payloads = Vec::new();
-        crate::utrace_dispatch::visit_normal_thread_events(thread_id, stream, registry, |event| {
-            if event.uid == metadata_uid {
-                payloads.push(event.data);
-            }
-            Ok(())
-        })?;
-        Ok::<_, TraceError>(payloads)
-    };
-    #[cfg(feature = "utrace-parallel")]
-    let per_thread = {
-        use rayon::prelude::*;
-        streams
-            .range(2..)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(thread_payloads)
+                if let Some(serials) = serials {
+                    serials.count_shared(synced_events);
+                }
+                Ok::<_, TraceError>(payloads)
+            })
             .collect::<Vec<_>>()
     };
     #[cfg(not(feature = "utrace-parallel"))]
-    let per_thread = streams.range(2..).map(thread_payloads).collect::<Vec<_>>();
+    let per_thread = {
+        let mut serials = serials;
+        streams
+            .range(2..)
+            .map(|(&thread_id, stream)| {
+                let mut payloads = Vec::new();
+                crate::utrace_dispatch::visit_normal_thread_events(
+                    thread_id,
+                    stream,
+                    registry,
+                    |event| {
+                        if let Some(serials) = serials.as_deref_mut() {
+                            serials
+                                .note(event.serial.map(crate::utrace_dispatch::TraceSerial::raw));
+                        }
+                        if event.uid == metadata_uid {
+                            payloads.push(event.data);
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok::<_, TraceError>(payloads)
+            })
+            .collect::<Vec<_>>()
+    };
     let mut payloads = Vec::new();
     for thread in per_thread {
         payloads.extend(thread?);

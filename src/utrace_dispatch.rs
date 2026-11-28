@@ -29,6 +29,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use serde::Serialize;
 
@@ -95,16 +96,21 @@ pub(crate) struct SerialDispatchHint {
 /// Incrementally prepares the only capture-wide fact required before serial
 /// dispatch. Progressive sessions already frame every normal event, so keeping
 /// this fixed 2 MiB bitmap avoids framing the complete capture again at finish.
+///
+/// The bitmap is atomic so threads framed in parallel can share it; the
+/// exclusive `note` path uses plain loads and stores.
 pub(crate) struct SerialDispatchPreparation {
-    serial_bits: Vec<u64>,
-    synced_events: usize,
+    serial_bits: Vec<AtomicU64>,
+    synced_events: AtomicUsize,
 }
 
 impl SerialDispatchPreparation {
     pub(crate) fn new() -> Self {
         Self {
-            serial_bits: vec![0_u64; SERIAL_BITMAP_WORDS],
-            synced_events: 0,
+            serial_bits: (0..SERIAL_BITMAP_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            synced_events: AtomicUsize::new(0),
         }
     }
 
@@ -112,18 +118,45 @@ impl SerialDispatchPreparation {
         let Some(raw_serial) = raw_serial else {
             return;
         };
-        let raw = usize::try_from(raw_serial & SERIAL_MASK).unwrap();
-        self.serial_bits[raw / 64] |= 1_u64 << (raw % 64);
-        self.synced_events = self.synced_events.saturating_add(1);
+        let (word, bit) = serial_bit(raw_serial);
+        *self.serial_bits[word].get_mut() |= bit;
+        let synced_events = self.synced_events.get_mut();
+        *synced_events = synced_events.saturating_add(1);
+    }
+
+    /// Mark a serial while other threads frame their streams concurrently.
+    /// Callers count their synced events locally and report them once with
+    /// [`Self::count_shared`], keeping the shared counter uncontended.
+    #[cfg(feature = "utrace-parallel")]
+    pub(crate) fn note_shared(&self, raw_serial: u32) {
+        let (word, bit) = serial_bit(raw_serial);
+        self.serial_bits[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "utrace-parallel")]
+    pub(crate) fn count_shared(&self, synced_events: usize) {
+        self.synced_events
+            .fetch_add(synced_events, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn finish(self) -> Result<SerialDispatchHint, TraceError> {
-        ensure_single_serial_epoch(self.synced_events)?;
+        let synced_events = self.synced_events.into_inner();
+        ensure_single_serial_epoch(synced_events)?;
+        let serial_bits = self
+            .serial_bits
+            .into_iter()
+            .map(AtomicU64::into_inner)
+            .collect::<Vec<_>>();
         Ok(SerialDispatchHint {
-            origin: circular_run_start_bitmap(&self.serial_bits).map(TraceSerial),
-            synced_events: self.synced_events,
+            origin: circular_run_start_bitmap(&serial_bits).map(TraceSerial),
+            synced_events,
         })
     }
+}
+
+fn serial_bit(raw_serial: u32) -> (usize, u64) {
+    let raw = usize::try_from(raw_serial & SERIAL_MASK).unwrap();
+    (raw / 64, 1_u64 << (raw % 64))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -868,6 +901,30 @@ mod tests {
 
         assert_eq!(prepared, offline);
         assert_eq!(prepared_summary, offline_summary);
+    }
+
+    #[cfg(feature = "utrace-parallel")]
+    #[test]
+    fn shared_serial_preparation_matches_exclusive_notes() {
+        let serials = [SERIAL_MASK - 1, SERIAL_MASK, 0, 1, 5, 0x40_0000];
+        let mut exclusive = SerialDispatchPreparation::new();
+        for serial in serials {
+            exclusive.note(Some(serial));
+        }
+        exclusive.note(None);
+        let shared = SerialDispatchPreparation::new();
+        std::thread::scope(|scope| {
+            for chunk in serials.chunks(2) {
+                let shared = &shared;
+                scope.spawn(move || {
+                    for serial in chunk {
+                        shared.note_shared(*serial);
+                    }
+                    shared.count_shared(chunk.len());
+                });
+            }
+        });
+        assert_eq!(shared.finish().unwrap(), exclusive.finish().unwrap());
     }
 
     #[test]
