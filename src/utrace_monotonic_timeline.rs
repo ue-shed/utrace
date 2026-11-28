@@ -139,7 +139,7 @@ impl TimelineView<'_> {
             if query.thread_id.is_some_and(|wanted| wanted != thread_id) {
                 continue;
             }
-            timeline.enumerate(start_cycle, end_cycle, |timer_ref, begin, end| {
+            timeline.enumerate(start_cycle, end_cycle, |timer_ref, begin, end, _| {
                 if needle.as_deref().is_some_and(|needle| {
                     let timer = self.resolve_timer(timer_ref);
                     let name = self.timer_name(timer);
@@ -241,7 +241,7 @@ impl TimelineView<'_> {
             if query.thread_id.is_some_and(|wanted| wanted != thread_id) {
                 continue;
             }
-            timeline.enumerate(start_cycle, end_cycle, |timer_ref, begin, end| {
+            timeline.enumerate(start_cycle, end_cycle, |timer_ref, begin, end, children| {
                 if exceeded_identity_limit || begin >= end_cycle || end <= start_cycle {
                     return;
                 }
@@ -284,9 +284,12 @@ impl TimelineView<'_> {
                 if begin >= start_cycle {
                     accumulator.begin_count = accumulator.begin_count.saturating_add(1);
                 }
-                accumulator.clipped_inclusive_cycles = accumulator
-                    .clipped_inclusive_cycles
-                    .saturating_add(clipped_end.saturating_sub(clipped_begin));
+                let clipped = clipped_end.saturating_sub(clipped_begin);
+                accumulator.clipped_inclusive_cycles =
+                    accumulator.clipped_inclusive_cycles.saturating_add(clipped);
+                accumulator.clipped_self_cycles = accumulator
+                    .clipped_self_cycles
+                    .saturating_add(clipped.saturating_sub(children));
             });
         }
         if exceeded_identity_limit {
@@ -313,6 +316,11 @@ impl TimelineView<'_> {
                     clipped_inclusive_seconds: self.info.cycle_frequency.map(|frequency| {
                         aggregate.clipped_inclusive_cycles as f64 / frequency as f64
                     }),
+                    clipped_self_cycles: aggregate.clipped_self_cycles,
+                    clipped_self_seconds: self
+                        .info
+                        .cycle_frequency
+                        .map(|frequency| aggregate.clipped_self_cycles as f64 / frequency as f64),
                 }
             })
             .collect::<Vec<_>>();
@@ -672,11 +680,14 @@ impl ThreadTimeline {
         self.completed_scope_count = self.completed_scope_count.saturating_add(1);
     }
 
+    /// Emits `(timer, begin, end, children)` for every interval overlapping
+    /// the range, where `children` is the time of its direct children clipped
+    /// to the range. Children are always emitted before their parent.
     fn enumerate(
         &self,
         start_cycle: u64,
         end_cycle: u64,
-        mut emit: impl FnMut(CpuTimerRef, u64, u64),
+        mut emit: impl FnMut(CpuTimerRef, u64, u64, u64),
     ) {
         let Some(_) = self.pages.first() else {
             return;
@@ -685,10 +696,12 @@ impl ThreadTimeline {
             .pages
             .partition_point(|page| page.begin_cycle <= start_cycle)
             .saturating_sub(1);
+        let clipped =
+            |begin: u64, end: u64| end.min(end_cycle).saturating_sub(begin.max(start_cycle));
         let mut stack = self.pages[page_index]
             .initial_stack
             .iter()
-            .map(|open| (open.timer, open.start_cycle))
+            .map(|open| (open.timer, open.start_cycle, 0_u64))
             .collect::<Vec<_>>();
         'pages: for page in &self.pages[page_index..] {
             let mut continue_page = true;
@@ -698,11 +711,14 @@ impl ThreadTimeline {
                     return false;
                 }
                 if let Some(timer) = timer {
-                    stack.push((timer, cycle));
-                } else if let Some((timer, begin_cycle)) = stack.pop()
-                    && cycle >= start_cycle
-                {
-                    emit(timer, begin_cycle, cycle);
+                    stack.push((timer, cycle, 0));
+                } else if let Some((timer, begin_cycle, children)) = stack.pop() {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.2 = parent.2.saturating_add(clipped(begin_cycle, cycle));
+                    }
+                    if cycle >= start_cycle {
+                        emit(timer, begin_cycle, cycle, children);
+                    }
                 }
                 true
             });
@@ -710,9 +726,13 @@ impl ThreadTimeline {
                 break 'pages;
             }
         }
-        for (timer, begin_cycle) in stack {
+        // Innermost first, so open children also precede their parent.
+        while let Some((timer, begin_cycle, children)) = stack.pop() {
+            if let Some(parent) = stack.last_mut() {
+                parent.2 = parent.2.saturating_add(clipped(begin_cycle, end_cycle));
+            }
             if begin_cycle <= end_cycle {
-                emit(timer, begin_cycle, end_cycle);
+                emit(timer, begin_cycle, end_cycle, children);
             }
         }
     }
@@ -1241,6 +1261,77 @@ mod tests {
         assert_eq!(result.timers[1].name, "inner");
         assert_eq!(result.timers[1].begin_count, 1);
         assert_eq!(result.timers[1].clipped_inclusive_cycles, 10);
+    }
+
+    #[test]
+    fn timer_stats_self_time_subtracts_clipped_direct_children() {
+        let mut builder = CpuMonotonicTimelineBuilder::new();
+        builder.register_spec(1, "outer");
+        builder.register_spec(2, "inner");
+        builder.register_spec(3, "leaf");
+        // outer [10, 100) > inner [20, 60) > leaf [30, 40); inner [70, 80);
+        // then outer [200, ...) > inner [210, ...) both still open.
+        builder.append_begin(2, 10, CpuTimerRef::Spec(1));
+        builder.append_begin(2, 20, CpuTimerRef::Spec(2));
+        builder.append_begin(2, 30, CpuTimerRef::Spec(3));
+        builder.append_end(2, 40);
+        builder.append_end(2, 60);
+        builder.append_begin(2, 70, CpuTimerRef::Spec(2));
+        builder.append_end(2, 80);
+        builder.append_end(2, 100);
+        builder.append_begin(2, 200, CpuTimerRef::Spec(1));
+        builder.append_begin(2, 210, CpuTimerRef::Spec(2));
+        let index = builder.finish(SourceIdentity::from_bytes(b"trace"), Some(10));
+        let stats = |start, end, search: Option<&str>| {
+            let result = index
+                .aggregate_timers(&CpuTimerStatsQuery {
+                    start_cycle: Some(start),
+                    end_cycle: Some(end),
+                    search: search.map(str::to_owned),
+                    ..CpuTimerStatsQuery::default()
+                })
+                .unwrap();
+            let mut rows = result
+                .timers
+                .iter()
+                .map(|row| {
+                    (
+                        row.name.clone(),
+                        row.clipped_inclusive_cycles,
+                        row.clipped_self_cycles,
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            stats(0, 150, None),
+            vec![
+                ("inner".to_owned(), 50, 40),
+                ("leaf".to_owned(), 10, 10),
+                ("outer".to_owned(), 90, 40),
+            ]
+        );
+        // Clipped to [35, 75): outer 40, inner 25 + 5, leaf 5.
+        assert_eq!(
+            stats(35, 75, None),
+            vec![
+                ("inner".to_owned(), 30, 25),
+                ("leaf".to_owned(), 5, 5),
+                ("outer".to_owned(), 40, 10),
+            ]
+        );
+        // A search hides children from the rows, not from self time.
+        assert_eq!(
+            stats(0, 150, Some("outer")),
+            vec![("outer".to_owned(), 90, 40)]
+        );
+        // Open scopes are clipped at the range end, children before parents.
+        assert_eq!(
+            stats(150, 300, None),
+            vec![("inner".to_owned(), 90, 90), ("outer".to_owned(), 100, 10)]
+        );
     }
 
     #[test]
