@@ -1,4 +1,4 @@
-//! `uasset utrace index ...`: build and query the experimental trace index.
+//! `uasset utrace index ...`: build and query the trace index.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
-use utrace_parser::utrace::{CpuTimelineQuery, CpuTimerStatsQuery, TimerGrouping};
+use utrace_parser::utrace::{CpuTimerStatsQuery, TimerGrouping};
 use utrace_parser::utrace_index::{
-    BuildOptions, ButterflyQuery, CallTreeNode, CallTreeQuery, CountingSource, CycleRange,
-    DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord, FrameType, IndexError,
-    InstanceQuery, ReadProfile, ReadStats, ScopeSelector, SourceCheck, SourceCheckMode, TraceIndex,
-    VerifyOptions, build_index, default_index_path, verify_trace,
+    AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery,
+    CountingSource, CycleRange, DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord,
+    FrameType, GpuQuery, IndexError, InstanceQuery, IntervalQuery, LocateOptions, Manifest,
+    OverviewSource, ReadProfile, ReadStats, ScopeSelector, SectionKind, SourceCheck,
+    SourceCheckMode, TraceIndex, VerifyOptions, build_index, default_index_path, open_for_trace,
+    verify_trace,
 };
 
 use super::{
@@ -19,33 +21,41 @@ use super::{
     write_stdout,
 };
 
-/// The index was built from a different trace than the one next to it.
+/// An explicit index was built from a different trace than the one given.
 const EXIT_STALE: u8 = 8;
-const INDEX_SCHEMA_VERSION: u32 = 1;
+const INDEX_SCHEMA_VERSION: u32 = 2;
 
 pub(super) const HELP: &str = "\
 Usage:
-  uasset utrace index build <trace> [-o <index>] [--no-compress]
-  uasset utrace index info <target>
-  uasset utrace index frames <target> [--type game|rendering] [--longest <n>] [RANGE] [--limit <n>]
-  uasset utrace index intervals <target> RANGE [--thread <id>] [--search <text>] [--limit <n>] [--overview]
-  uasset utrace index timers <target> RANGE [--thread <id>] [--search <text>] [--limit <n>] [--group-by identity|timer]
-  uasset utrace index instances <target> SCOPE [RANGE] [--thread <id>] [--limit <n>] [--max-ancestors <n>]
-  uasset utrace index callers <target> SCOPE [RANGE] [--thread <id>] [--limit <n>]
-  uasset utrace index tree <target> RANGE [--thread <id>|--thread-name <name>] [--max-depth <n>] [--max-children <n>] [--max-nodes <n>]
-  uasset utrace index bookmarks <target> [RANGE] [--limit <n>]
-  uasset utrace index logs <target> [RANGE] [--limit <n>]
-  uasset utrace index verify <trace> [--scope <name>]... [--max-frames <n>]
+  uasset utrace index <command> <target> [options]
 
-The index format is EXPERIMENTAL (format version 1) and may change without
-migration. `build` writes <trace>.utidx next to the trace by default.
+Commands:
+  build <trace> [-o <index>]         Build (or rebuild) the index.
+  info <target>                      Manifest: sources, sections, threads, levels.
+  frames <target> [--type game|rendering] [--longest <n>] [RANGE]
+  intervals <target> RANGE [--thread <id>] [--search <text>]   Earliest intervals.
+  overview <target> [RANGE] [--thread <id>] [--limit <n>]      Longest visible intervals.
+  timers <target> RANGE [--thread <id>] [--search <text>] [--group-by identity|timer]
+  instances <target> SCOPE [RANGE] [--thread <id>] [--max-ancestors <n>]
+  callers <target> SCOPE [RANGE] [--thread <id>]               Callers and callees.
+  tree <target> RANGE [--thread <id>|--thread-name <name>] [--max-depth <n>] [--max-children <n>] [--max-nodes <n>]
+  bookmarks <target> [RANGE]
+  logs <target> [RANGE]
+  gpu <target> [--gpu-start <ts> --gpu-end <ts>] [--queue <id>]
+  gpu-frame <target> --gpu-frame <n>
+  digest | dashboard | inventory <target>    Embedded JSON, printed as stored.
+  verify <trace> [--scope <name>]... [--max-frames <n>]
 
-Target:
-  <trace>.utrace         Uses <trace>.utrace.utidx (or --index <path>) and checks
-                         that the trace still matches the index.
-  <index>.utidx          Uses the index; checks the trace next to it when present.
+A trace target just works: the index next to it (<trace>.utidx) is used when
+it is fresh, and built or rebuilt first otherwise (stale, damaged or another
+format version), with a note on stderr saying why and how long it took. When
+the trace's directory cannot be written the index goes to a per-user cache
+directory: $UASSET_INDEX_DIR, or %LOCALAPPDATA%\\uasset\\utrace-index on Windows,
+or $XDG_CACHE_HOME (~/.cache)/uasset/utrace-index elsewhere. An explicit
+index (a .utidx target, or --index <path>) is never rebuilt: a stale or
+unreadable explicit index is an error.
 
-RANGE (half-open [start, end)):
+RANGE (half-open [start, end); every command uses the same overlap rule):
   --frame <n> [--frame-type game|rendering]   One frame by frame number.
   --longest-frame [--frame-type ...]          The longest frame.
   --start-cycle <n> --end-cycle <n>           Raw cycles.
@@ -56,13 +66,15 @@ SCOPE:
   --scope-contains <text>  Case-insensitive substring.
   --spec-id <id>           Timer spec id.
 
-Common options:
-  --index <path>                       Index path when the target is a trace.
+Options:
+  --limit <n>                          Rows returned (default 20; results say when truncated).
+  --index <path>                       Use this index for a trace target.
   --source-check sampled|full|none     Staleness check (default: sampled, about 68 KiB read).
+  --no-compress, --page-merge <n>, --row-cap <n>   Build options.
   --format text|json                   Output format (default: text).
 
-Every query reports the range requests and bytes it read. Exit code 8 means
-the index is stale for the trace next to it.
+Every query reports the range requests, bytes and time it needed. Exit code
+8 means an explicit index does not match its trace.
 ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,31 +83,46 @@ pub(super) enum Subcommand {
     Info,
     Frames,
     Intervals,
+    Overview,
     Timers,
     Instances,
     Callers,
     Tree,
     Bookmarks,
     Logs,
+    Gpu,
+    GpuFrame,
+    Digest,
+    Dashboard,
+    Inventory,
     Verify,
 }
 
 impl Subcommand {
+    const ALL: [Self; 17] = [
+        Self::Build,
+        Self::Info,
+        Self::Frames,
+        Self::Intervals,
+        Self::Overview,
+        Self::Timers,
+        Self::Instances,
+        Self::Callers,
+        Self::Tree,
+        Self::Bookmarks,
+        Self::Logs,
+        Self::Gpu,
+        Self::GpuFrame,
+        Self::Digest,
+        Self::Dashboard,
+        Self::Inventory,
+        Self::Verify,
+    ];
+
     fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "build" => Self::Build,
-            "info" => Self::Info,
-            "frames" => Self::Frames,
-            "intervals" => Self::Intervals,
-            "timers" => Self::Timers,
-            "instances" => Self::Instances,
-            "callers" => Self::Callers,
-            "tree" => Self::Tree,
-            "bookmarks" => Self::Bookmarks,
-            "logs" => Self::Logs,
-            "verify" => Self::Verify,
-            _ => return None,
-        })
+        Self::ALL
+            .into_iter()
+            .find(|command| command.name() == value)
     }
 
     fn name(self) -> &'static str {
@@ -104,12 +131,18 @@ impl Subcommand {
             Self::Info => "info",
             Self::Frames => "frames",
             Self::Intervals => "intervals",
+            Self::Overview => "overview",
             Self::Timers => "timers",
             Self::Instances => "instances",
             Self::Callers => "callers",
             Self::Tree => "tree",
             Self::Bookmarks => "bookmarks",
             Self::Logs => "logs",
+            Self::Gpu => "gpu",
+            Self::GpuFrame => "gpu-frame",
+            Self::Digest => "digest",
+            Self::Dashboard => "dashboard",
+            Self::Inventory => "inventory",
             Self::Verify => "verify",
         }
     }
@@ -132,7 +165,7 @@ pub(super) struct IndexOptions {
     format: OutputFormat,
     index: Option<PathBuf>,
     output: Option<PathBuf>,
-    compress: bool,
+    build: BuildOptions,
     source_check: Option<SourceCheckMode>,
     range: Option<RangeArg>,
     frame_type: FrameType,
@@ -140,7 +173,6 @@ pub(super) struct IndexOptions {
     thread_name: Option<String>,
     search: Option<String>,
     limit: Option<usize>,
-    overview: bool,
     group_by: TimerGrouping,
     scope: Option<ScopeSelector>,
     scopes: Vec<String>,
@@ -150,6 +182,9 @@ pub(super) struct IndexOptions {
     max_children: usize,
     max_nodes: usize,
     max_frames: Option<usize>,
+    gpu_range: Option<(u64, u64)>,
+    queue: Option<u32>,
+    gpu_frame: Option<u32>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -188,7 +223,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
         format: OutputFormat::Text,
         index: None,
         output: None,
-        compress: true,
+        build: BuildOptions::default(),
         source_check: None,
         range: None,
         frame_type: FrameType::Game,
@@ -196,7 +231,6 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
         thread_name: None,
         search: None,
         limit: None,
-        overview: false,
         group_by: TimerGrouping::Identity,
         scope: None,
         scopes: Vec::new(),
@@ -206,12 +240,13 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
         max_children: 8,
         max_nodes: 120,
         max_frames: None,
+        gpu_range: None,
+        queue: None,
+        gpu_frame: None,
     };
     let mut target = None;
-    let mut start_cycle = None;
-    let mut end_cycle = None;
-    let mut start_ms = None;
-    let mut end_ms = None;
+    let (mut start_cycle, mut end_cycle, mut start_ms, mut end_ms) = (None, None, None, None);
+    let (mut gpu_start, mut gpu_end) = (None, None);
     let mut index = 1;
     while index < arguments.len() {
         let argument = arguments[index]
@@ -232,7 +267,11 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "--format" => options.format = parse_format(take(&mut index)?.as_ref())?,
             "--index" => options.index = Some(PathBuf::from(take(&mut index)?)),
             "-o" | "--output" => options.output = Some(PathBuf::from(take(&mut index)?)),
-            "--no-compress" => options.compress = false,
+            "--no-compress" => options.build.compress = false,
+            "--page-merge" => {
+                options.build.page_merge = number::<usize>(&take(&mut index)?, flag)?.clamp(1, 16);
+            }
+            "--row-cap" => options.build.scope_row_cap = number(&take(&mut index)?, flag)?,
             "--source-check" => {
                 options.source_check = Some(match take(&mut index)?.as_str() {
                     "sampled" => SourceCheckMode::Sampled,
@@ -254,11 +293,14 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "--end-cycle" => end_cycle = Some(number(&take(&mut index)?, flag)?),
             "--start-ms" => start_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
             "--end-ms" => end_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
+            "--gpu-start" => gpu_start = Some(number(&take(&mut index)?, flag)?),
+            "--gpu-end" => gpu_end = Some(number(&take(&mut index)?, flag)?),
+            "--queue" => options.queue = Some(number(&take(&mut index)?, flag)?),
+            "--gpu-frame" => options.gpu_frame = Some(number(&take(&mut index)?, flag)?),
             "--thread" => options.thread = Some(number(&take(&mut index)?, flag)?),
             "--thread-name" => options.thread_name = Some(take(&mut index)?),
             "--search" => options.search = Some(take(&mut index)?),
             "--limit" => options.limit = Some(number(&take(&mut index)?, flag)?),
-            "--overview" => options.overview = true,
             "--group-by" => {
                 options.group_by = match take(&mut index)?.as_str() {
                     "identity" => TimerGrouping::Identity,
@@ -273,7 +315,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             }
             "--scope-contains" => options.scope = Some(ScopeSelector::Contains(take(&mut index)?)),
             "--spec-id" => {
-                options.scope = Some(ScopeSelector::SpecId(number(&take(&mut index)?, flag)?))
+                options.scope = Some(ScopeSelector::SpecId(number(&take(&mut index)?, flag)?));
             }
             "--longest" => options.longest = Some(number(&take(&mut index)?, flag)?),
             "--max-ancestors" => options.max_ancestors = number(&take(&mut index)?, flag)?,
@@ -305,11 +347,16 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             );
         }
     }
-    let needs_range = matches!(
+    match (gpu_start, gpu_end) {
+        (None, None) => {}
+        (Some(start), Some(end)) => options.gpu_range = Some((start, end)),
+        _ => return Err("give both --gpu-start and --gpu-end".into()),
+    }
+    if matches!(
         subcommand,
         Subcommand::Intervals | Subcommand::Timers | Subcommand::Tree
-    );
-    if needs_range && options.range.is_none() {
+    ) && options.range.is_none()
+    {
         return Err(format!(
             "utrace index {} requires a range (--frame, --longest-frame, cycles or ms)",
             subcommand.name()
@@ -321,6 +368,9 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "utrace index {} requires --scope, --scope-contains or --spec-id",
             subcommand.name()
         ));
+    }
+    if subcommand == Subcommand::GpuFrame && options.gpu_frame.is_none() {
+        return Err("utrace index gpu-frame requires --gpu-frame <n>".into());
     }
     Ok(IndexCommand::Run(Box::new(options)))
 }
@@ -413,8 +463,119 @@ struct QueryOutput<'a, T: Serialize> {
     command: &'static str,
     index: String,
     source_check: &'a SourceCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    built: Option<&'a AutoBuild>,
     io: IoReport,
     result: T,
+}
+
+/// An opened index and how it was obtained.
+struct Opened {
+    index: TraceIndex<CountingSource<FileSource>>,
+    path: PathBuf,
+    check: SourceCheck,
+    built: Option<AutoBuild>,
+    open: ReadStats,
+    open_ms: f64,
+}
+
+fn reason_text(reason: &BuildReason) -> String {
+    match reason {
+        BuildReason::Missing => "no index yet".into(),
+        BuildReason::Stale => "the index is stale".into(),
+        BuildReason::OtherFormatVersion(version) => {
+            format!("the index has format version {version}")
+        }
+        BuildReason::Unreadable(detail) => format!("the index is unreadable ({detail})"),
+        _ => "rebuild requested".into(),
+    }
+}
+
+fn open_target(options: &IndexOptions) -> Result<Opened, Failure> {
+    let started = Instant::now();
+    let target = &options.target;
+    let explicit = target
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("utidx"));
+    if explicit || options.index.is_some() {
+        let (index_path, trace) = if explicit {
+            let trace = target.with_extension("");
+            (target.clone(), trace.is_file().then_some(trace))
+        } else {
+            (
+                options.index.clone().expect("explicit index"),
+                Some(target.clone()),
+            )
+        };
+        let index = TraceIndex::open(CountingSource::new(FileSource::open(&index_path).map_err(
+            |error| {
+                IndexError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("cannot open index {}: {error}", index_path.display()),
+                ))
+            },
+        )?))?;
+        let open = index.source().stats();
+        let mode = options.source_check.unwrap_or(SourceCheckMode::Sampled);
+        let check = match trace {
+            Some(trace) => index.check_source(&trace, mode)?,
+            None if matches!(
+                options.source_check,
+                Some(SourceCheckMode::Sampled | SourceCheckMode::Full)
+            ) =>
+            {
+                return Err(Failure::Usage(
+                    "the index's trace is not next to it; pass the trace or --source-check none"
+                        .into(),
+                ));
+            }
+            None => index.check_source(Path::new(""), SourceCheckMode::Skipped)?,
+        };
+        return Ok(Opened {
+            index,
+            path: index_path,
+            check,
+            built: None,
+            open,
+            open_ms: started.elapsed().as_secs_f64() * 1_000.0,
+        });
+    }
+    let opened = open_for_trace(
+        target,
+        &LocateOptions {
+            source_check: options.source_check.unwrap_or(SourceCheckMode::Sampled),
+            build: options.build,
+            cache_dir: None,
+        },
+        |reason, path| {
+            eprintln!(
+                "uasset: building index for {} ({}); writing {}",
+                target.display(),
+                reason_text(reason),
+                path.display()
+            );
+        },
+    )?;
+    if let Some(built) = &opened.built {
+        eprintln!(
+            "uasset: built {} in {:.1} s{}",
+            built.index_path,
+            built.elapsed_ms / 1_000.0,
+            if built.used_cache_directory {
+                " (the trace's directory is not writable; used the cache directory)"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(Opened {
+        open: opened.index.source().stats(),
+        index: opened.index,
+        path: opened.path,
+        check: opened.check,
+        built: opened.built,
+        open_ms: started.elapsed().as_secs_f64() * 1_000.0,
+    })
 }
 
 fn execute(options: &IndexOptions) -> Result<String, Failure> {
@@ -423,280 +584,231 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
         Subcommand::Verify => return verify(options),
         _ => {}
     }
-    let (index_path, trace_path) = locate(options);
+    let opened = open_target(options)?;
+    let index = &opened.index;
     let started = Instant::now();
-    let index = TraceIndex::open(CountingSource::new(FileSource::open(&index_path).map_err(
-        |error| {
-            Failure::Index(IndexError::Io(std::io::Error::new(
-                error.kind(),
-                format!("cannot open index {}: {error}", index_path.display()),
-            )))
-        },
-    )?))?;
-    let open = index.source().stats();
-    let source_check = check_source(&index, options, trace_path.as_deref())?;
-    let open_ms = started.elapsed().as_secs_f64() * 1_000.0;
-    let started = Instant::now();
-    let rendered = match options.subcommand {
+    let render = |result: &dyn ErasedResult, text: &dyn Fn(&mut String)| {
+        render(options, &opened, started, result, text)
+    };
+    match options.subcommand {
         Subcommand::Info => {
             let result = index.manifest();
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                result,
-                |out| text_info(out, result),
-            )?
+            render(&result, &|out| text_info(out, result))
         }
         Subcommand::Frames => {
-            let result = frames(&index, options)?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| text_frames(out, &result),
-            )?
+            let result = frames(index, options)?;
+            render(&result, &|out| text_frames(out, &result))
         }
-        Subcommand::Intervals => {
-            let range = resolve_range(&index, options)?.expect("range required");
-            let result = index.intervals(
-                &CpuTimelineQuery {
-                    // The timeline query keeps scopes that end at or after its
-                    // start and begin at or before its end. Narrow by one cycle
-                    // on each side so RANGE keeps its half-open meaning.
-                    start_cycle: Some(
-                        range
-                            .start_cycle
-                            .saturating_add(1)
-                            .min(range.end_cycle.saturating_sub(1))
-                            .max(range.start_cycle),
-                    ),
-                    end_cycle: Some(range.end_cycle.saturating_sub(1).max(range.start_cycle)),
-                    thread_id: thread_id(&index, options)?,
-                    search: options.search.clone(),
-                    limit: Some(options.limit.unwrap_or(DEFAULT_ROW_LIMIT)),
-                },
-                options.overview,
-            )?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
+        Subcommand::Intervals | Subcommand::Overview => {
+            let range = resolve_range(index, options)?;
+            let query = IntervalQuery {
+                range,
+                thread_id: thread_id(index, options)?,
+                search: options.search.clone(),
+                limit: options.limit.unwrap_or(DEFAULT_ROW_LIMIT),
+            };
+            let (timeline, source) = if options.subcommand == Subcommand::Overview {
+                let overview = index.overview(&query)?;
+                (overview.timeline, Some(overview.source))
+            } else {
+                (index.intervals(&query)?, None)
+            };
+            #[derive(Serialize)]
+            struct Output<'a> {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                source: Option<OverviewSource>,
+                #[serde(flatten)]
+                timeline: &'a utrace_parser::utrace::CpuTimelineQueryResult,
+            }
+            let output = Output {
+                source,
+                timeline: &timeline,
+            };
+            render(&output, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{} intervals overlap cycles {}..{}{}{}",
+                    timeline.interval_count,
+                    timeline.begin_cycle,
+                    timeline.end_cycle,
+                    if timeline.truncated {
+                        if options.subcommand == Subcommand::Overview {
+                            "; longest listed"
+                        } else {
+                            "; earliest listed"
+                        }
+                    } else {
+                        ""
+                    },
+                    match source {
+                        Some(OverviewSource::Level {
+                            level, rows_read, ..
+                        }) => {
+                            format!(" (overview level {level}, {rows_read} rows read)")
+                        }
+                        Some(_) => " (from pages)".into(),
+                        None => String::new(),
+                    }
+                );
+                for interval in &timeline.intervals {
                     let _ = writeln!(
                         out,
-                        "{} intervals overlap cycles {}..{}{}",
-                        result.interval_count,
-                        result.begin_cycle,
-                        result.end_cycle,
-                        if result.truncated { " (truncated)" } else { "" }
+                        "  t{:<5} {:>14}..{:<14} {:>10} {}",
+                        interval.thread_id,
+                        interval.start_cycle,
+                        interval.end_cycle,
+                        ms_text(interval.duration_seconds.map(|s| s * 1_000.0)),
+                        interval.rendered_name.as_deref().unwrap_or(&interval.name)
                     );
-                    for interval in &result.intervals {
-                        let _ = writeln!(
-                            out,
-                            "  t{:<5} {:>14}..{:<14} {:>10} {}",
-                            interval.thread_id,
-                            interval.start_cycle,
-                            interval.end_cycle,
-                            ms_text(interval.duration_seconds.map(|s| s * 1_000.0)),
-                            interval.rendered_name.as_deref().unwrap_or(&interval.name)
-                        );
-                    }
-                },
-            )?
+                }
+            })
         }
         Subcommand::Timers => {
-            let range = resolve_range(&index, options)?.expect("range required");
+            let range = resolve_range(index, options)?.expect("range required");
             let result = index.timer_stats(&CpuTimerStatsQuery {
                 group_by: options.group_by,
                 start_cycle: Some(range.start_cycle),
                 end_cycle: Some(range.end_cycle),
-                thread_id: thread_id(&index, options)?,
+                thread_id: thread_id(index, options)?,
                 search: options.search.clone(),
                 limit: Some(options.limit.unwrap_or(DEFAULT_ROW_LIMIT)),
             })?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
-                    let _ = writeln!(
-                        out,
-                        "{} intervals, {} timers in cycles {}..{}{}",
-                        result.interval_count,
-                        result.distinct_timer_count,
-                        result.begin_cycle,
-                        result.end_cycle,
-                        if result.truncated {
-                            " (rows truncated)"
-                        } else {
-                            ""
-                        }
-                    );
-                    let _ = writeln!(
-                        out,
-                        "  {:>10} {:>10} {:>9}  name",
-                        "incl ms", "self ms", "count"
-                    );
-                    for row in &result.timers {
-                        let _ = writeln!(
-                            out,
-                            "  {:>10} {:>10} {:>9}  {}",
-                            ms_text(row.clipped_inclusive_seconds.map(|s| s * 1_000.0)),
-                            ms_text(row.clipped_self_seconds.map(|s| s * 1_000.0)),
-                            row.overlap_count,
-                            row.rendered_name.as_deref().unwrap_or(&row.name)
-                        );
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{} intervals, {} timers in cycles {}..{}{}",
+                    result.interval_count,
+                    result.distinct_timer_count,
+                    result.begin_cycle,
+                    result.end_cycle,
+                    if result.truncated {
+                        " (rows truncated)"
+                    } else {
+                        ""
                     }
-                },
-            )?
+                );
+                let _ = writeln!(
+                    out,
+                    "  {:>10} {:>10} {:>9}  name",
+                    "incl ms", "self ms", "count"
+                );
+                for row in &result.timers {
+                    let _ = writeln!(
+                        out,
+                        "  {:>10} {:>10} {:>9}  {}",
+                        ms_text(row.clipped_inclusive_seconds.map(|s| s * 1_000.0)),
+                        ms_text(row.clipped_self_seconds.map(|s| s * 1_000.0)),
+                        row.overlap_count,
+                        row.rendered_name.as_deref().unwrap_or(&row.name)
+                    );
+                }
+            })
         }
         Subcommand::Instances => {
-            let range = resolve_range(&index, options)?;
             let result = index.instances(&InstanceQuery {
                 scope: options.scope.clone().expect("scope required"),
-                range,
-                thread_id: thread_id(&index, options)?,
+                range: resolve_range(index, options)?,
+                thread_id: thread_id(index, options)?,
                 limit: options.limit.unwrap_or(DEFAULT_ROW_LIMIT),
                 max_ancestors: options.max_ancestors,
             })?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{} instances of {} ({} ms total){}",
+                    result.instance_count,
+                    result.scope.names.join(", "),
+                    ms_text(result.total_duration_ms),
+                    if result.truncated {
+                        format!(", longest {} listed", result.instances.len())
+                    } else {
+                        String::new()
+                    }
+                );
+                for instance in &result.instances {
                     let _ = writeln!(
                         out,
-                        "{} instances of {} ({} ms total){}",
-                        result.instance_count,
-                        result.scope.names.join(", "),
-                        ms_text(result.total_duration_ms),
-                        if result.truncated {
-                            format!(", longest {} listed", result.instances.len())
+                        "  {:>10} ms  t{:<5} cycle {:<14} depth {:<3}{}",
+                        ms_text(instance.duration_ms),
+                        instance.thread_id,
+                        instance.begin_cycle,
+                        instance.depth,
+                        if instance.terminated {
+                            ""
                         } else {
-                            String::new()
+                            " (never ended)"
                         }
                     );
-                    for instance in &result.instances {
+                    if !instance.ancestors.is_empty() {
                         let _ = writeln!(
                             out,
-                            "  {:>10} ms  t{:<5} cycle {:<14} depth {:<3}{}",
-                            ms_text(instance.duration_ms),
-                            instance.thread_id,
-                            instance.begin_cycle,
-                            instance.depth,
-                            if instance.terminated {
-                                ""
+                            "      {}{} > {}",
+                            if instance.ancestors_truncated {
+                                "... > "
                             } else {
-                                " (never ended)"
-                            }
+                                ""
+                            },
+                            instance.ancestors.join(" > "),
+                            instance.name
                         );
-                        if !instance.ancestors.is_empty() {
-                            let _ = writeln!(
-                                out,
-                                "      {}{} > {}",
-                                if instance.ancestors_truncated {
-                                    "... > "
-                                } else {
-                                    ""
-                                },
-                                instance.ancestors.join(" > "),
-                                instance.name
-                            );
-                        }
                     }
-                },
-            )?
+                }
+            })
         }
         Subcommand::Callers => {
-            let range = resolve_range(&index, options)?;
             let result = index.butterfly(&ButterflyQuery {
                 scope: options.scope.clone().expect("scope required"),
-                range,
-                thread_id: thread_id(&index, options)?,
+                range: resolve_range(index, options)?,
+                thread_id: thread_id(index, options)?,
                 limit: options.limit.unwrap_or(DEFAULT_ROW_LIMIT),
             })?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{}: {} instances, {} ms inclusive, {} ms self (cycles {}..{})",
+                    result.scope.names.join(", "),
+                    result.instance_count,
+                    ms_text(result.inclusive_ms),
+                    ms_text(result.self_ms),
+                    result.range.start_cycle,
+                    result.range.end_cycle
+                );
+                for (label, total, truncated, rows) in [
+                    (
+                        "callers",
+                        result.caller_count,
+                        result.callers_truncated,
+                        &result.callers,
+                    ),
+                    (
+                        "callees",
+                        result.callee_count,
+                        result.callees_truncated,
+                        &result.callees,
+                    ),
+                ] {
                     let _ = writeln!(
                         out,
-                        "{}: {} instances, {} ms inclusive, {} ms self (cycles {}..{})",
-                        result.scope.names.join(", "),
-                        result.instance_count,
-                        ms_text(result.inclusive_ms),
-                        ms_text(result.self_ms),
-                        result.range.start_cycle,
-                        result.range.end_cycle
+                        "{label} ({total}{}):",
+                        if truncated { ", truncated" } else { "" }
                     );
-                    for (label, total, truncated, rows) in [
-                        (
-                            "callers",
-                            result.caller_count,
-                            result.callers_truncated,
-                            &result.callers,
-                        ),
-                        (
-                            "callees",
-                            result.callee_count,
-                            result.callees_truncated,
-                            &result.callees,
-                        ),
-                    ] {
+                    for row in rows {
                         let _ = writeln!(
                             out,
-                            "{label} ({total}{}):",
-                            if truncated { ", truncated" } else { "" }
+                            "  {:>10} ms {:>9}x  {}",
+                            ms_text(row.inclusive_ms),
+                            row.count,
+                            row.name
                         );
-                        for row in rows {
-                            let _ = writeln!(
-                                out,
-                                "  {:>10} ms {:>9}x  {}",
-                                ms_text(row.inclusive_ms),
-                                row.count,
-                                row.name
-                            );
-                        }
                     }
-                },
-            )?
+                }
+            })
         }
         Subcommand::Tree => {
-            let range = resolve_range(&index, options)?.expect("range required");
-            let thread_id = match thread_id(&index, options)? {
+            let range = resolve_range(index, options)?.expect("range required");
+            let thread_id = match thread_id(index, options)? {
                 Some(thread) => thread,
-                None => game_thread(&index)?,
+                None => game_thread(index)?,
             };
             let result = index.call_tree(&CallTreeQuery {
                 range,
@@ -705,105 +817,147 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
                 max_children: options.max_children,
                 max_nodes: options.max_nodes,
             })?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
-                    let _ = writeln!(
-                        out,
-                        "call tree of t{} {} over cycles {}..{}: {} ms, {} paths ({} listed){}",
-                        result.thread_id,
-                        result.thread_name,
-                        result.range.start_cycle,
-                        result.range.end_cycle,
-                        ms_text(result.inclusive_ms),
-                        result.node_count,
-                        result.returned_nodes,
-                        if result.truncated { ", truncated" } else { "" }
-                    );
-                    let _ = writeln!(out, "  {:>9} {:>9} {:>7}", "incl ms", "self ms", "count");
-                    text_tree(out, &result.roots, 0);
-                },
-            )?
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "call tree of t{} {} over cycles {}..{}: {} ms, {} paths ({} listed){}",
+                    result.thread_id,
+                    result.thread_name,
+                    result.range.start_cycle,
+                    result.range.end_cycle,
+                    ms_text(result.inclusive_ms),
+                    result.node_count,
+                    result.returned_nodes,
+                    if result.truncated { ", truncated" } else { "" }
+                );
+                let _ = writeln!(out, "  {:>9} {:>9} {:>7}", "incl ms", "self ms", "count");
+                text_tree(out, &result.roots, 0);
+            })
         }
         Subcommand::Bookmarks => {
-            let range = resolve_range(&index, options)?;
-            let result = index.bookmarks(range, options.limit.unwrap_or(100))?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
-                    let _ = writeln!(
-                        out,
-                        "{} bookmarks{}",
-                        result.bookmark_count,
-                        if result.truncated { " (truncated)" } else { "" }
-                    );
-                    for row in &result.bookmarks {
-                        let _ = writeln!(out, "  {:>14}  {}", row.cycle, row.message);
-                    }
-                },
-            )?
+            let result =
+                index.bookmarks(resolve_range(index, options)?, options.limit.unwrap_or(100))?;
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{} bookmarks{}",
+                    result.bookmark_count,
+                    if result.truncated { " (truncated)" } else { "" }
+                );
+                for row in &result.bookmarks {
+                    let _ = writeln!(out, "  {:>14}  {}", row.cycle, row.message);
+                }
+            })
         }
         Subcommand::Logs => {
-            let range = resolve_range(&index, options)?;
-            let result = index.logs(range, options.limit.unwrap_or(100))?;
-            render(
-                options,
-                &index,
-                &index_path,
-                &source_check,
-                open,
-                open_ms,
-                started,
-                &result,
-                |out| {
+            let result =
+                index.logs(resolve_range(index, options)?, options.limit.unwrap_or(100))?;
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{} log messages{}",
+                    result.message_count,
+                    if result.truncated { " (truncated)" } else { "" }
+                );
+                for row in &result.messages {
                     let _ = writeln!(
                         out,
-                        "{} log messages{}",
-                        result.message_count,
-                        if result.truncated { " (truncated)" } else { "" }
+                        "  {:>14}  {:?} {}: {}",
+                        row.cycle, row.verbosity, row.category, row.message
                     );
-                    for row in &result.messages {
-                        let _ = writeln!(
-                            out,
-                            "  {:>14}  {:?} {}: {}",
-                            row.cycle, row.verbosity, row.category, row.format
-                        );
+                }
+            })
+        }
+        Subcommand::Gpu => {
+            let result = index.gpu_intervals(&GpuQuery {
+                range: options
+                    .gpu_range
+                    .map(|(start, end)| CycleRange::new(start, end)),
+                queue_id: options.queue,
+                limit: options.limit.unwrap_or(DEFAULT_ROW_LIMIT),
+            })?;
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "{} GPU intervals on {} queues{}",
+                    result.interval_count,
+                    result.queue_count,
+                    if result.truncated {
+                        "; earliest listed"
+                    } else {
+                        ""
                     }
-                },
-            )?
+                );
+                for row in &result.intervals {
+                    let _ = writeln!(
+                        out,
+                        "  q{:<3} {:>16}..{:<16} {:?} {}",
+                        row.queue_id, row.start_timestamp, row.end_timestamp, row.kind, row.name
+                    );
+                }
+            })
+        }
+        Subcommand::GpuFrame => {
+            let frame = options.gpu_frame.expect("frame required");
+            let result = index.gpu_frame(frame, options.limit.unwrap_or(DEFAULT_ROW_LIMIT))?;
+            render(&result, &|out| {
+                let _ = writeln!(
+                    out,
+                    "GPU frame {}: {} intervals, timestamps {}..{}{}",
+                    result.frame_number,
+                    result.interval_count,
+                    result.begin_timestamp,
+                    result.end_timestamp,
+                    if result.truncated { "; truncated" } else { "" }
+                );
+                for row in &result.intervals {
+                    let _ = writeln!(
+                        out,
+                        "  q{:<3} {:>16}..{:<16} {:?} {}",
+                        row.queue_id, row.start_timestamp, row.end_timestamp, row.kind, row.name
+                    );
+                }
+            })
+        }
+        Subcommand::Digest | Subcommand::Dashboard | Subcommand::Inventory => {
+            let kind = match options.subcommand {
+                Subcommand::Digest => SectionKind::Digest,
+                Subcommand::Dashboard => SectionKind::Dashboard,
+                _ => SectionKind::Inventory,
+            };
+            let json = index.json_section(kind)?.ok_or_else(|| {
+                Failure::Index(IndexError::NotFound(format!(
+                    "the index has no {} section",
+                    options.subcommand.name()
+                )))
+            })?;
+            let mut json = json;
+            json.push('\n');
+            Ok(json)
         }
         Subcommand::Build | Subcommand::Verify => unreachable!("handled above"),
-    };
-    Ok(rendered)
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render<T: Serialize>(
+/// Serialize helper so `render` can take any result by reference.
+trait ErasedResult {
+    fn json(&self) -> serde_json::Result<serde_json::Value>;
+}
+
+impl<T: Serialize> ErasedResult for T {
+    fn json(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::to_value(self)
+    }
+}
+
+fn render(
     options: &IndexOptions,
-    index: &TraceIndex<CountingSource<FileSource>>,
-    index_path: &Path,
-    source_check: &SourceCheck,
-    open: ReadStats,
-    open_ms: f64,
+    opened: &Opened,
     started: Instant,
-    result: T,
-    text: impl FnOnce(&mut String),
+    result: &dyn ErasedResult,
+    text: &dyn Fn(&mut String),
 ) -> Result<String, Failure> {
-    let query = index.source().stats().since(open);
+    let query = opened.index.source().stats().since(opened.open);
     let query_ms = started.elapsed().as_secs_f64() * 1_000.0;
     match options.format {
         OutputFormat::Json => {
@@ -811,16 +965,19 @@ fn render<T: Serialize>(
                 schema_version: INDEX_SCHEMA_VERSION,
                 status: "ok",
                 command: options.subcommand.name(),
-                index: index_path.to_string_lossy().into_owned(),
-                source_check,
+                index: opened.path.to_string_lossy().into_owned(),
+                source_check: &opened.check,
+                built: opened.built.as_ref(),
                 io: IoReport {
-                    open,
+                    open: opened.open,
                     query,
-                    query_profile: index.profile(),
-                    open_ms,
+                    query_profile: opened.index.profile(),
+                    open_ms: opened.open_ms,
                     query_ms,
                 },
-                result,
+                result: result
+                    .json()
+                    .map_err(|error| Failure::Usage(format!("cannot serialize: {error}")))?,
             };
             let mut json = serde_json::to_string_pretty(&output)
                 .map_err(|error| Failure::Usage(format!("failed to serialize output: {error}")))?;
@@ -832,55 +989,19 @@ fn render<T: Serialize>(
             text(&mut out);
             let _ = writeln!(
                 out,
-                "[index {}: open {} req / {} B in {:.2} ms; query {} req / {} B in {:.2} ms; source check {:?}]",
-                index_path.display(),
-                open.requests,
-                open.bytes,
-                open_ms,
+                "[index {}: open {} req / {} B in {:.2} ms; query {} req in {} round trips / {} B in {:.2} ms; source check {:?}]",
+                opened.path.display(),
+                opened.open.requests,
+                opened.open.bytes,
+                opened.open_ms,
                 query.requests,
+                query.round_trips,
                 query.bytes,
                 query_ms,
-                source_check.mode
+                opened.check.mode
             );
             Ok(out)
         }
-    }
-}
-
-/// `(index, trace)` paths for a target.
-fn locate(options: &IndexOptions) -> (PathBuf, Option<PathBuf>) {
-    let target = &options.target;
-    let is_index = target
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("utidx"));
-    if is_index {
-        let trace = target.with_extension("");
-        (target.clone(), trace.is_file().then_some(trace))
-    } else {
-        (
-            options
-                .index
-                .clone()
-                .unwrap_or_else(|| default_index_path(target)),
-            Some(target.clone()),
-        )
-    }
-}
-
-fn check_source(
-    index: &TraceIndex<CountingSource<FileSource>>,
-    options: &IndexOptions,
-    trace: Option<&Path>,
-) -> Result<SourceCheck, Failure> {
-    let mode = options.source_check.unwrap_or(SourceCheckMode::Sampled);
-    match trace {
-        Some(trace) => Ok(index.check_source(trace, mode)?),
-        None if matches!(options.source_check, Some(SourceCheckMode::Sampled | SourceCheckMode::Full)) => {
-            Err(Failure::Usage(
-                "the index's source trace is not next to it; pass the trace path or --source-check none".into(),
-            ))
-        }
-        None => Ok(index.check_source(Path::new(""), SourceCheckMode::Skipped)?),
     }
 }
 
@@ -1044,20 +1165,22 @@ fn text_frames(out: &mut String, result: &FramesResult) {
     for frame in &result.frames {
         let _ = writeln!(
             out,
-            "  frame {:<8} {:>14}..{:<14} {:>9} ms",
+            "  frame {:<8} {:>14}..{:<14} {:>9} ms  gpu work {} ({} cycles)",
             frame.frame_number,
             frame.begin_cycle,
             frame.end_cycle,
-            ms_text(frame.duration_ms)
+            ms_text(frame.duration_ms),
+            frame.gpu_submitted_work_count,
+            frame.gpu_submitted_work_cycles
         );
     }
 }
 
-fn text_info(out: &mut String, manifest: &utrace_parser::utrace_index::Manifest) {
+fn text_info(out: &mut String, manifest: &Manifest) {
     let _ = writeln!(
         out,
-        "UTrace index format {} (experimental: {}), built by {}",
-        manifest.format_version, manifest.experimental, manifest.builder
+        "UTrace index format {} (pages v{}, {} in-memory pages per stored page), built by {}",
+        manifest.format_version, manifest.page_version, manifest.page_merge, manifest.builder
     );
     let _ = writeln!(
         out,
@@ -1078,12 +1201,20 @@ fn text_info(out: &mut String, manifest: &utrace_parser::utrace_index::Manifest)
     for section in &manifest.sections {
         let _ = writeln!(
             out,
-            "  {:<18} {:>12} B stored {:>12} B raw {:>10} items {:?}",
+            "  {:<20} {:>12} B stored {:>12} B raw {:>10} items {:?}",
             format!("{:?}", section.kind),
             section.stored_len,
             section.raw_len,
             section.item_count,
             section.codec
+        );
+    }
+    let _ = writeln!(out, "overview levels:");
+    for (level, entry) in manifest.levels.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  {level}: {} intervals at least {} cycles long",
+            entry.row_count, entry.threshold_cycles
         );
     }
     let mut threads = manifest.threads.iter().collect::<Vec<_>>();
@@ -1134,13 +1265,7 @@ fn build(options: &IndexOptions) -> Result<String, Failure> {
         .clone()
         .unwrap_or_else(|| default_index_path(&options.target));
     let started = Instant::now();
-    let report = build_index(
-        &options.target,
-        &output,
-        BuildOptions {
-            compress: options.compress,
-        },
-    )?;
+    let report = build_index(&options.target, &output, options.build)?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     match options.format {
         OutputFormat::Json => {
@@ -1167,27 +1292,35 @@ fn build(options: &IndexOptions) -> Result<String, Failure> {
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "built {} ({} bytes from a {}-byte trace) in {:.0} ms: decode {:.0} ms, finish {:.0} ms, write {:.0} ms",
+                "built {} ({} bytes from a {}-byte trace) in {:.0} ms: decode {:.0}, finish {:.0}, analyze {:.0}, write {:.0} ms",
                 report.index_path,
                 report.index_bytes,
                 report.source_bytes,
                 elapsed_ms,
                 report.decode_ms,
                 report.finish_ms,
+                report.analyze_ms,
                 report.write_ms
             );
             let _ = writeln!(
                 out,
-                "{} scopes ({} ended; dashboard {}), {} threads, {} pages, {} frames, {} bookmarks, {} log messages",
+                "{} scopes ({} ended; dashboard {}), {} threads, {} pages, {} scopes ({} with instance rows, {} rows), {} frames, {} bookmarks, {} log messages, {} GPU intervals",
                 report.begin_count,
                 report.completed_scope_count,
                 report.dashboard_interval_count,
                 report.thread_count,
                 report.page_count,
+                report.scope_count,
+                report.scopes_with_rows,
+                report.instance_rows,
                 report.frame_count,
                 report.bookmark_count,
-                report.log_message_count
+                report.log_message_count,
+                report.gpu_interval_count
             );
+            if let Some(error) = &report.digest_error {
+                let _ = writeln!(out, "no digest embedded: {error}");
+            }
             for size in &report.sizes {
                 let _ = writeln!(
                     out,
@@ -1206,6 +1339,7 @@ fn verify(options: &IndexOptions) -> Result<String, Failure> {
         &VerifyOptions {
             scopes: options.scopes.clone(),
             max_frames: options.max_frames,
+            build: Some(options.build),
         },
     )?;
     let rendered = match options.format {

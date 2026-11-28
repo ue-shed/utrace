@@ -3476,7 +3476,7 @@ pub(super) fn dashboard_from_decoded_with_timeline_index(
         ..
     } = dashboard_from_decoded_with_timeline_builder(
         header,
-        decoded,
+        &decoded,
         options,
         timeline_index_builder.take(),
         None,
@@ -3525,7 +3525,7 @@ pub(super) fn dashboard_from_decoded_with_memory_timeline_index(
         ..
     } = dashboard_from_decoded_with_timeline_builder(
         header,
-        decoded,
+        &decoded,
         options,
         Some(builder),
         Some(gpu_builder),
@@ -3549,12 +3549,16 @@ pub(super) fn dashboard_from_decoded_with_memory_timeline_index(
     Ok((dashboard, index, gpu_index))
 }
 
+/// `decoded` is borrowed so a caller can read the streams concurrently.
+/// `gpu_capture_all` also keeps GPU intervals outside frames and beyond the
+/// per-session cap, for the trace index.
 pub(crate) fn dashboard_from_decoded_with_monotonic_timeline_index_profiled(
     header: TraceHeader,
-    decoded: DecodedStreams,
+    decoded: &DecodedStreams,
     options: DashboardOptions,
     source: SourceIdentity,
     builder: CpuTimelineBuild,
+    gpu_capture_all: bool,
     phase_complete: &mut dyn FnMut(crate::utrace_session::ProgressiveFinishPhase),
 ) -> Result<
     (
@@ -3564,7 +3568,8 @@ pub(crate) fn dashboard_from_decoded_with_monotonic_timeline_index_profiled(
     ),
     TraceError,
 > {
-    let gpu_builder = GpuTimelineIndexBuilder::new(DEFAULT_MAX_GPU_INDEXED_INTERVALS);
+    let gpu_builder = GpuTimelineIndexBuilder::new(DEFAULT_MAX_GPU_INDEXED_INTERVALS)
+        .capturing_all(gpu_capture_all);
     let DashboardTimelineBuild {
         dashboard,
         monotonic_timeline_builder,
@@ -3601,7 +3606,7 @@ struct DashboardTimelineBuild {
 
 fn dashboard_from_decoded_with_timeline_builder(
     header: TraceHeader,
-    decoded: DecodedStreams,
+    decoded: &DecodedStreams,
     options: DashboardOptions,
     mut timeline_index_builder: Option<CpuTimelineIndexBuilder>,
     mut gpu_timeline_index_builder: Option<GpuTimelineIndexBuilder>,

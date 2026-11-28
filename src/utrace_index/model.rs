@@ -26,8 +26,9 @@ impl CycleRange {
         }
     }
 
-    /// Timer-statistics overlap: a scope counts when it intersects the range
-    /// or is an empty scope strictly inside it.
+    /// The one overlap rule every index query uses: a scope `[begin, end]`
+    /// overlaps `[start, end)` when `begin < end_cycle && end > start_cycle`
+    /// (an empty scope counts when strictly inside the range).
     #[must_use]
     pub fn overlaps(self, begin: u64, end: u64) -> bool {
         begin < self.end_cycle && end > self.start_cycle
@@ -78,6 +79,78 @@ pub struct FrameRecord {
     pub duration_cycles: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<f64>,
+    /// GPU work submitted while this frame was active (see
+    /// `ProgressiveFrameTiming`).
+    pub gpu_submitted_work_count: u64,
+    pub gpu_submitted_work_cycles: u64,
+}
+
+/// Bounded CPU interval query over a half-open range.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IntervalQuery {
+    /// Whole trace when `None`.
+    pub range: Option<CycleRange>,
+    pub thread_id: Option<u16>,
+    /// Case-insensitive timer or rendered-name substring.
+    pub search: Option<String>,
+    pub limit: usize,
+}
+
+/// How an overview was answered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+#[non_exhaustive]
+pub enum OverviewSource {
+    /// From an overview level holding every interval at least this long.
+    Level {
+        level: u32,
+        threshold_cycles: u64,
+        rows_read: u64,
+    },
+    /// From the CPU pages of the range (small ranges, text search, or no
+    /// level held enough long intervals).
+    Pages,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OverviewResult {
+    pub source: OverviewSource,
+    pub timeline: crate::utrace::CpuTimelineQueryResult,
+}
+
+/// GPU interval query over a half-open range of GPU timestamps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuQuery {
+    /// Whole trace when `None`.
+    pub range: Option<CycleRange>,
+    pub queue_id: Option<u32>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GpuIntervalRow {
+    pub queue_id: u32,
+    pub kind: crate::utrace::GpuTimelineIntervalKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<u32>,
+    pub name: String,
+    pub start_timestamp: u64,
+    pub end_timestamp: u64,
+    pub duration: u64,
+    /// GPU frame active on the queue when the interval was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_number: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GpuRangeResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<CycleRange>,
+    pub queue_count: u64,
+    pub interval_count: u64,
+    pub truncated: bool,
+    /// Earliest first.
+    pub intervals: Vec<GpuIntervalRow>,
 }
 
 /// Which scope a scope query is about.
@@ -96,10 +169,11 @@ pub enum ScopeSelector {
 pub struct ScopeMatch {
     pub spec_ids: Vec<u32>,
     pub names: Vec<String>,
-    /// Scopes of the matched specs begun anywhere in the trace.
-    pub trace_begin_count: u64,
-    /// Pages the postings list for the matched specs.
-    pub postings_page_count: u64,
+    /// Scopes of the matched specs anywhere in the trace.
+    pub trace_instance_count: u64,
+    /// Matched specs whose every instance is stored in the index; the rest
+    /// are frequent and answered from their listed pages.
+    pub specs_with_instance_rows: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,8 +331,9 @@ pub struct LogRow {
     pub cycle: u64,
     pub category: String,
     pub verbosity: LogVerbosity,
-    /// Format string; arguments are not stored in format version 1.
     pub format: String,
+    /// The format string rendered with the message's arguments.
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

@@ -336,8 +336,8 @@ pub(crate) struct TimestampedAnnotations {
     /// `(cycle, rendered message)` in dispatch order.
     pub(crate) bookmarks: Vec<(u64, String)>,
     pub(crate) bookmarks_dropped: u64,
-    /// `(cycle, log point)` in dispatch order.
-    pub(crate) log_messages: Vec<(u64, u64)>,
+    /// `(cycle, log point, message rendered with its arguments)`.
+    pub(crate) log_messages: Vec<(u64, u64, String)>,
     pub(crate) log_messages_dropped: u64,
     /// `(log point, category, verbosity, format string)`.
     pub(crate) log_points: Vec<(u64, String, crate::utrace::LogVerbosity, String)>,
@@ -360,7 +360,19 @@ pub(crate) fn timestamped_annotations(
         log_messages: annotations
             .log_messages
             .into_iter()
-            .map(|message| (message.cycle, message.log_point))
+            .map(|message| {
+                let format = annotations
+                    .log_points
+                    .get(&message.log_point)
+                    .map_or("", |point| point.format.as_str());
+                let rendered = message
+                    .format_args
+                    .and_then(|args| {
+                        crate::utrace_format_args::render_format_message(format, &args)
+                    })
+                    .unwrap_or_else(|| format.to_owned());
+                (message.cycle, message.log_point, rendered)
+            })
             .collect(),
         log_messages_dropped: annotations.log_messages_dropped,
         log_points: annotations
@@ -378,7 +390,31 @@ pub fn digest(source: &[u8], options: &DigestOptions) -> Result<TraceDigest, Dig
         session.push_chunk(chunk)?;
     }
     let transport = session.finish_transport()?;
-    let events = read_event_registry(&transport.header, &transport.decoded.streams)?;
+    digest_from_parts(
+        &DigestTransport {
+            header: &transport.header,
+            decoded: &transport.decoded,
+            frame_timing: &transport.frame_timing,
+            source_identity: transport.source_identity,
+        },
+        options,
+    )
+}
+
+/// Borrowed transport a digest is computed from.
+pub(crate) struct DigestTransport<'a> {
+    pub(crate) header: &'a crate::utrace::TraceHeader,
+    pub(crate) decoded: &'a crate::utrace::DecodedStreams,
+    pub(crate) frame_timing: &'a crate::utrace_progress::FrameTimingDashboard,
+    pub(crate) source_identity: crate::utrace_timeline::SourceIdentity,
+}
+
+/// Build a digest from already decoded streams (the trace index embeds one).
+pub(crate) fn digest_from_parts(
+    transport: &DigestTransport<'_>,
+    options: &DigestOptions,
+) -> Result<TraceDigest, DigestError> {
+    let events = read_event_registry(transport.header, &transport.decoded.streams)?;
     let mut annotations = annotations::collect(&transport.header, &transport.decoded, &events)?;
     let frequency = annotations
         .prologue

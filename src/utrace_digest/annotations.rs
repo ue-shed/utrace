@@ -59,10 +59,12 @@ pub(super) struct Bookmark {
     pub(super) message: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LogMessage {
     pub(super) cycle: u64,
     pub(super) log_point: u64,
+    /// Typed `FormatArgs` bytes, rendered against the log point's format.
+    pub(super) format_args: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +223,8 @@ impl Collector {
                 self.out.log_messages.push(LogMessage {
                     cycle: read_u64_field(event, data, "Cycle", base_offset)?,
                     log_point: read_pointer_field(event, data, "LogPoint", base_offset)?,
+                    format_args: read_aux_bytes(event, data, "FormatArgs", base_offset)?
+                        .map(|args| args.into_owned()),
                 });
             }
         }

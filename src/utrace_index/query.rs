@@ -1,27 +1,34 @@
-//! Scope queries that have no in-memory equivalent: every instance of a
-//! scope, its callers and callees, and a bounded call tree.
+//! Scope queries: every instance of a scope, its callers and callees, and a
+//! bounded call tree.
 //!
-//! Instance and caller/callee queries read only pages the scope postings
-//! list: pages where the scope begins or was already open at the page start.
-//! Any instance closes in such a page, and any direct child of an instance
-//! closes in one, so these pages are complete for both questions.
+//! Each scope has a blob with its whole-trace totals, its longest instances
+//! and its call edges, so whole-trace questions read one small blob. Scopes
+//! with at most `scope_row_cap` instances also store every instance, which
+//! answers range and thread questions without pages. Frequent scopes list
+//! the pages where they begin or are open at the page start; any instance,
+//! and any direct child of one, closes in such a page, so range questions
+//! about them read only those pages inside the range. Pages are otherwise
+//! fetched only for what a result shows (the ancestors of listed instances)
+//! or needs (the children of instances with children, for callees).
 
+use std::cell::RefCell;
 use std::collections::BinaryHeap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::IndexError;
-use super::format::{PostingsEntry, ThreadEntry};
+use super::build::{InstanceFacts, Longest, TOP_INSTANCES, unzigzag};
+use super::format::{BLOB_REF_LEN, BlobRef, Cursor, SectionKind, ThreadEntry};
 use super::model::{
     ButterflyQuery, ButterflyResult, CallTreeNode, CallTreeQuery, CallTreeResult, CycleRange,
     EdgeRow, InstanceQuery, InstancesResult, MAX_ROW_LIMIT, ScopeInstance, ScopeMatch,
     ScopeSelector, cycles_ms,
 };
-use super::reader::TraceIndex;
+use super::reader::{TraceIndex, fixed_count};
 use super::source::RangeSource;
-use crate::utrace_monotonic_timeline::CpuTimerRef;
+use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
-    LoadedCatalog, NextPage, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
+    LoadedCatalog, NextPage, Resolver, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
 };
 
 /// Hard cap on call tree nodes kept while aggregating one range.
@@ -29,43 +36,275 @@ const MAX_TREE_NODES: usize = 1_000_000;
 /// Callers or callees listed when a query asks for more than this.
 const MAX_EDGE_ROWS: usize = 1_000;
 
-/// Spec ids a selector names and the postings entries listing them.
+/// One spec in the scope directory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScopeEntry {
+    pub(crate) spec_id: u32,
+    pub(crate) has_rows: bool,
+    pub(crate) count: u64,
+    pub(crate) blob: BlobRef,
+}
+
+/// Where one frequent spec's page list lives inside the postings data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PostingsEntry {
+    pub(crate) spec_id: u32,
+    pub(crate) page_count: u32,
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+    pub(crate) begin_count: u64,
+}
+
+/// A decoded scope blob.
+pub(crate) struct ScopeBlob {
+    pub(crate) spec_id: u32,
+    pub(crate) count: u64,
+    pub(crate) total: u64,
+    pub(crate) children: u64,
+    pub(crate) top: Vec<InstanceFacts>,
+    pub(crate) callers: Vec<(Option<u32>, u64, u64)>,
+    pub(crate) callees: Vec<(u32, u64, u64)>,
+    pub(crate) rows: Option<Vec<InstanceFacts>>,
+}
+
+/// Spec ids a selector names and how each is stored.
 pub(crate) struct ResolvedScope {
     pub(crate) matched: ScopeMatch,
-    pub(crate) entries: Vec<PostingsEntry>,
-    pub(crate) targets: TargetSet,
+    pub(crate) entries: Vec<ScopeEntry>,
 }
 
-/// Timers that resolve to the selected specs, precomputed so the walk tests
-/// membership without a catalog lookup per scope.
-pub(crate) struct TargetSet {
-    specs: FxHashSet<u32>,
-    metadata: FxHashSet<u32>,
-    /// Unresolved metadata maps to `u32::MAX`; resolve when that is selected.
-    unresolved_selected: bool,
+fn decode_instances(cursor: &mut Cursor<'_>, count: u64) -> Result<Vec<InstanceFacts>, IndexError> {
+    let capacity = cursor.capacity::<InstanceFacts>(count, 7, "Scope.Instances")?;
+    let mut rows = Vec::with_capacity(capacity);
+    let mut previous = 0;
+    for _ in 0..count {
+        let thread_id = u16::try_from(cursor.varint("Instance.Thread")?)
+            .map_err(|_| IndexError::malformed("Instance.Thread", "thread id exceeds u16"))?;
+        let begin = unzigzag(previous, cursor.varint("Instance.Begin")?);
+        previous = begin;
+        let duration = cursor.varint("Instance.Duration")?;
+        let depth = cursor.varint_u32("Instance.Depth")?;
+        let parent = optional_spec(cursor.varint("Instance.Parent")?, "Instance.Parent")?;
+        let children = cursor.varint("Instance.Children")?;
+        let flags = cursor.varint("Instance.Flags")?;
+        rows.push(InstanceFacts {
+            thread_id,
+            begin,
+            end: begin
+                .checked_add(duration)
+                .ok_or_else(|| IndexError::malformed("Instance.Duration", "end overflows"))?,
+            depth,
+            parent,
+            children,
+            has_children: flags & 1 != 0,
+            terminated: flags & 2 != 0,
+        });
+    }
+    Ok(rows)
 }
 
-impl TargetSet {
-    fn new(catalog: &LoadedCatalog, specs: FxHashSet<u32>) -> Self {
+fn optional_spec(value: u64, what: &'static str) -> Result<Option<u32>, IndexError> {
+    match value {
+        0 => Ok(None),
+        value => u32::try_from(value - 1)
+            .map(Some)
+            .map_err(|_| IndexError::malformed(what, "spec exceeds u32")),
+    }
+}
+
+fn decode_scope_blob(spec_id: u32, bytes: &[u8]) -> Result<ScopeBlob, IndexError> {
+    let mut cursor = Cursor::new(bytes);
+    let count = cursor.varint("Scope.Count")?;
+    let total = cursor.varint("Scope.Total")?;
+    let children = cursor.varint("Scope.Children")?;
+    let top_count = cursor.varint("Scope.TopCount")?;
+    if top_count > TOP_INSTANCES as u64 {
+        return Err(IndexError::malformed("Scope.TopCount", "too many rows"));
+    }
+    let top = decode_instances(&mut cursor, top_count)?;
+    let caller_count = cursor.varint("Scope.CallerCount")?;
+    let capacity = cursor.capacity::<(Option<u32>, u64, u64)>(caller_count, 3, "Scope.Callers")?;
+    let mut callers = Vec::with_capacity(capacity);
+    for _ in 0..caller_count {
+        callers.push((
+            optional_spec(cursor.varint("Caller.Spec")?, "Caller.Spec")?,
+            cursor.varint("Caller.Count")?,
+            cursor.varint("Caller.Time")?,
+        ));
+    }
+    let callee_count = cursor.varint("Scope.CalleeCount")?;
+    let capacity = cursor.capacity::<(u32, u64, u64)>(callee_count, 3, "Scope.Callees")?;
+    let mut callees = Vec::with_capacity(capacity);
+    for _ in 0..callee_count {
+        callees.push((
+            cursor.varint_u32("Callee.Spec")?,
+            cursor.varint("Callee.Count")?,
+            cursor.varint("Callee.Time")?,
+        ));
+    }
+    let rows = if cursor.u8("Scope.HasRows")? != 0 {
+        let row_count = cursor.varint("Scope.RowCount")?;
+        if row_count != count {
+            return Err(IndexError::malformed(
+                "Scope.RowCount",
+                "row count disagrees with the instance count",
+            ));
+        }
+        Some(decode_instances(&mut cursor, row_count)?)
+    } else {
+        None
+    };
+    cursor.finish("ScopeBlob")?;
+    Ok(ScopeBlob {
+        spec_id,
+        count,
+        total,
+        children,
+        top,
+        callers,
+        callees,
+        rows,
+    })
+}
+
+/// An instance being considered for a longest-first list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Candidate {
+    facts: InstanceFacts,
+    spec_id: u32,
+    /// Nearest enclosing specs, outermost first, once known.
+    ancestors: Option<(Vec<u32>, bool)>,
+}
+
+impl Candidate {
+    fn new(facts: InstanceFacts, spec_id: u32) -> Self {
         Self {
-            metadata: catalog.metadata_ids_of(&specs),
-            unresolved_selected: specs.contains(&u32::MAX),
-            specs,
+            facts,
+            spec_id,
+            ancestors: None,
         }
     }
 
-    fn contains(&self, catalog: &LoadedCatalog, timer: CpuTimerRef) -> bool {
-        match timer {
-            CpuTimerRef::Spec(id) => self.specs.contains(&id),
-            CpuTimerRef::Metadata(id) => {
-                self.metadata.contains(&id)
-                    || (self.unresolved_selected && catalog.resolve_spec(timer) == u32::MAX)
-            }
+    fn into_instance(self, catalog: &LoadedCatalog, frequency: Option<u64>) -> ScopeInstance {
+        let (ancestors, ancestors_truncated) = self.ancestors.unwrap_or_default();
+        let duration = self.facts.duration();
+        ScopeInstance {
+            thread_id: self.facts.thread_id,
+            spec_id: self.spec_id,
+            name: catalog.spec_name(self.spec_id),
+            begin_cycle: self.facts.begin,
+            end_cycle: self.facts.end,
+            duration_cycles: duration,
+            duration_ms: cycles_ms(duration, frequency),
+            terminated: self.facts.terminated,
+            depth: self.facts.depth,
+            ancestors: ancestors.iter().map(|id| catalog.spec_name(*id)).collect(),
+            ancestors_truncated,
         }
     }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        Longest(self.facts)
+            .cmp(&Longest(other.facts))
+            .then_with(|| self.spec_id.cmp(&other.spec_id))
+    }
+}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Keep the `limit` best candidates (a max-heap whose top is the worst).
+fn keep(heap: &mut BinaryHeap<Candidate>, limit: usize, candidate: Candidate) {
+    if heap.len() < limit {
+        heap.push(candidate);
+    } else if heap.peek().is_some_and(|worst| candidate < *worst) {
+        heap.pop();
+        heap.push(candidate);
+    }
+}
+
+fn nearest_ancestors(
+    resolver: &Resolver,
+    ancestors: &[WalkFrame],
+    max_ancestors: usize,
+) -> (Vec<u32>, bool) {
+    let keep = ancestors.len().min(max_ancestors);
+    (
+        ancestors[ancestors.len() - keep..]
+            .iter()
+            .map(|ancestor| resolver.resolve(ancestor.timer))
+            .collect(),
+        keep < ancestors.len(),
+    )
+}
+
+/// `None` keys are the thread root.
+type EdgeMap = FxHashMap<Option<u32>, (u64, u64)>;
+
+fn add_edge(edges: &mut EdgeMap, key: Option<u32>, count: u64, inclusive: u64) {
+    let edge = edges.entry(key).or_default();
+    edge.0 += count;
+    edge.1 = edge.1.saturating_add(inclusive);
 }
 
 impl<S: RangeSource> TraceIndex<S> {
+    pub(crate) fn scope_directory(&self) -> Result<&[ScopeEntry], IndexError> {
+        if let Some(entries) = self.scope_directory.get() {
+            return Ok(entries);
+        }
+        let bytes = self
+            .read_section(SectionKind::ScopeDirectory)?
+            .unwrap_or_default();
+        let count = fixed_count(&bytes, 16 + BLOB_REF_LEN, "ScopeDirectory")?;
+        let mut cursor = Cursor::new(&bytes);
+        let mut entries: Vec<ScopeEntry> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let spec_id = cursor.u32("Scope.Spec")?;
+            let flags = cursor.u32("Scope.Flags")?;
+            let entry = ScopeEntry {
+                spec_id,
+                has_rows: flags & 1 != 0,
+                count: cursor.u64("Scope.Count")?,
+                blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
+            };
+            if entries.last().is_some_and(|last| last.spec_id >= spec_id) {
+                return Err(IndexError::malformed(
+                    "ScopeDirectory",
+                    "spec ids are not sorted",
+                ));
+            }
+            entries.push(entry);
+        }
+        let _ = self.scope_directory.set(entries);
+        Ok(self.scope_directory.get().expect("scope directory loaded"))
+    }
+
+    pub(crate) fn scope_blobs(&self, entries: &[ScopeEntry]) -> Result<Vec<ScopeBlob>, IndexError> {
+        let raw = self.fetch_blobs(
+            &entries.iter().map(|entry| entry.blob).collect::<Vec<_>>(),
+            "scope blob",
+        )?;
+        entries
+            .iter()
+            .zip(raw)
+            .map(|(entry, bytes)| {
+                let blob = decode_scope_blob(entry.spec_id, &bytes)?;
+                if blob.count != entry.count || blob.rows.is_some() != entry.has_rows {
+                    return Err(IndexError::malformed(
+                        "ScopeBlob",
+                        "blob disagrees with the scope directory",
+                    ));
+                }
+                Ok(blob)
+            })
+            .collect()
+    }
+
     pub(crate) fn resolve_scope(
         &self,
         selector: &ScopeSelector,
@@ -100,30 +339,124 @@ impl<S: RangeSource> TraceIndex<S> {
                 spec_ids.len()
             )));
         }
-        let postings = self.postings_directory()?;
+        let directory = self.scope_directory()?;
         let entries = spec_ids
             .iter()
             .filter_map(|id| {
-                postings
+                directory
                     .binary_search_by_key(id, |entry| entry.spec_id)
                     .ok()
-                    .map(|index| postings[index])
+                    .map(|index| directory[index])
             })
             .collect::<Vec<_>>();
-        let matched = ScopeMatch {
-            names: spec_ids.iter().map(|id| catalog.spec_name(*id)).collect(),
-            trace_begin_count: entries.iter().map(|entry| entry.begin_count).sum(),
-            postings_page_count: entries
-                .iter()
-                .map(|entry| u64::from(entry.page_count))
-                .sum(),
-            spec_ids: spec_ids.clone(),
-        };
         Ok(ResolvedScope {
-            matched,
+            matched: ScopeMatch {
+                names: spec_ids.iter().map(|id| catalog.spec_name(*id)).collect(),
+                trace_instance_count: entries.iter().map(|entry| entry.count).sum(),
+                specs_with_instance_rows: entries.iter().filter(|entry| entry.has_rows).count()
+                    as u64,
+                spec_ids,
+            },
             entries,
-            targets: TargetSet::new(catalog, spec_ids.into_iter().collect()),
         })
+    }
+
+    fn postings_directory(&self) -> Result<&[PostingsEntry], IndexError> {
+        if let Some(postings) = self.postings.get() {
+            return Ok(postings);
+        }
+        let bytes = self
+            .read_section(SectionKind::PostingsDirectory)?
+            .unwrap_or_default();
+        let count = fixed_count(&bytes, 28, "PostingsDirectory")?;
+        let data_len = self
+            .manifest()
+            .section(SectionKind::PostingsData)
+            .map_or(0, |section| section.raw_len);
+        let mut cursor = Cursor::new(&bytes);
+        let mut entries: Vec<PostingsEntry> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = PostingsEntry {
+                spec_id: cursor.u32("Postings.SpecId")?,
+                page_count: cursor.u32("Postings.PageCount")?,
+                offset: cursor.u64("Postings.Offset")?,
+                len: cursor.u32("Postings.Len")?,
+                begin_count: cursor.u64("Postings.BeginCount")?,
+            };
+            if entry
+                .offset
+                .checked_add(u64::from(entry.len))
+                .is_none_or(|end| end > data_len)
+                || u64::from(entry.page_count) > self.manifest().page_count
+                || entries
+                    .last()
+                    .is_some_and(|last| last.spec_id >= entry.spec_id)
+            {
+                return Err(IndexError::malformed(
+                    "PostingsDirectory",
+                    "postings entry is invalid",
+                ));
+            }
+            entries.push(entry);
+        }
+        let _ = self.postings.set(entries);
+        Ok(self.postings.get().expect("postings loaded"))
+    }
+
+    /// Sorted, distinct page ordinals listing any of the frequent `specs`,
+    /// read in one round trip.
+    fn postings_pages(&self, specs: &[u32]) -> Result<Vec<usize>, IndexError> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let directory = self.postings_directory()?;
+        let entries = specs
+            .iter()
+            .filter_map(|id| {
+                directory
+                    .binary_search_by_key(id, |entry| entry.spec_id)
+                    .ok()
+                    .map(|index| directory[index])
+            })
+            .filter(|entry| entry.len > 0)
+            .collect::<Vec<_>>();
+        let Some(section) = self.manifest().section(SectionKind::PostingsData) else {
+            return Err(IndexError::malformed("manifest", "missing postings data"));
+        };
+        let ranges = entries
+            .iter()
+            .map(|entry| (section.offset + entry.offset, entry.len as usize))
+            .collect::<Vec<_>>();
+        let lists = self.fetch(&ranges)?;
+        let mut pages = Vec::new();
+        for (entry, bytes) in entries.iter().zip(lists) {
+            let mut cursor = Cursor::new(&bytes);
+            let mut ordinal = 0_u64;
+            for index in 0..entry.page_count {
+                let delta = cursor.varint("Postings.Page")?;
+                ordinal = if index == 0 {
+                    delta
+                } else if delta == 0 {
+                    return Err(IndexError::malformed(
+                        "PostingsData",
+                        "postings are not increasing",
+                    ));
+                } else {
+                    ordinal.saturating_add(delta)
+                };
+                if ordinal >= self.manifest().page_count {
+                    return Err(IndexError::malformed(
+                        "PostingsData",
+                        "postings page is out of range",
+                    ));
+                }
+                pages.push(ordinal as usize);
+            }
+            cursor.finish("PostingsData")?;
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        Ok(pages)
     }
 
     fn selected_threads(&self, thread_id: Option<u16>) -> Result<Vec<&ThreadEntry>, IndexError> {
@@ -142,12 +475,8 @@ impl<S: RangeSource> TraceIndex<S> {
         Ok(threads)
     }
 
-    fn full_range(&self) -> CycleRange {
-        let info = self.info();
-        CycleRange::new(
-            info.begin_cycle.unwrap_or(0),
-            info.end_cycle.unwrap_or(0).saturating_add(1),
-        )
+    fn trace_end(&self) -> u64 {
+        self.info().end_cycle.unwrap_or(0)
     }
 
     /// Every instance of a scope, longest first, bounded by `limit`.
@@ -161,38 +490,96 @@ impl<S: RangeSource> TraceIndex<S> {
         query: &InstanceQuery,
         limit: usize,
     ) -> Result<InstancesResult, IndexError> {
-        let range = query.range.unwrap_or_else(|| self.full_range());
-        if range.start_cycle >= range.end_cycle {
+        if let Some(range) = query.range
+            && range.start_cycle >= range.end_cycle
+        {
             return Err(IndexError::InvalidQuery(
                 "range start must precede its end".into(),
             ));
         }
         let scope = self.resolve_scope(&query.scope)?;
         let catalog = self.catalog()?;
-        let walk_end = self.info().end_cycle.unwrap_or(0);
-        let mut visitor = InstanceVisitor {
-            catalog,
-            targets: &scope.targets,
-            range,
-            thread_id: 0,
-            limit,
-            max_ancestors: query.max_ancestors,
-            heap: BinaryHeap::new(),
-            count: 0,
-            total: 0,
-        };
-        let candidates = self.postings_pages(&scope.entries)?;
-        // Plan every thread first so all listed pages arrive in one round trip.
+        let blobs = self.scope_blobs(&scope.entries)?;
+        let unfiltered = query.range.is_none() && query.thread_id.is_none();
+        let mut count = 0_u64;
+        let mut total = 0_u64;
+        let mut heap = BinaryHeap::<Candidate>::new();
+        let mut frequent = Vec::new();
+        for blob in &blobs {
+            if unfiltered && limit <= TOP_INSTANCES {
+                count += blob.count;
+                total = total.saturating_add(blob.total);
+                for facts in &blob.top {
+                    keep(&mut heap, limit, Candidate::new(*facts, blob.spec_id));
+                }
+            } else if let Some(rows) = &blob.rows {
+                for facts in rows {
+                    if query
+                        .thread_id
+                        .is_some_and(|thread| thread != facts.thread_id)
+                        || query
+                            .range
+                            .is_some_and(|range| !range.overlaps(facts.begin, facts.end))
+                    {
+                        continue;
+                    }
+                    count += 1;
+                    total = total.saturating_add(facts.duration());
+                    keep(&mut heap, limit, Candidate::new(*facts, blob.spec_id));
+                }
+            } else {
+                frequent.push(blob.spec_id);
+            }
+        }
+        if !frequent.is_empty() {
+            let walked =
+                self.walk_frequent_instances(query, &frequent, limit, query.max_ancestors)?;
+            count += walked.count;
+            total = total.saturating_add(walked.total);
+            for candidate in walked.heap {
+                keep(&mut heap, limit, candidate);
+            }
+        }
+        let mut shown = heap.into_sorted_vec();
+        shown.truncate(limit);
+        self.fill_ancestors(&mut shown, query.max_ancestors)?;
+        let frequency = self.frequency();
+        let instances = shown
+            .into_iter()
+            .map(|candidate| candidate.into_instance(catalog, frequency))
+            .collect::<Vec<_>>();
+        Ok(InstancesResult {
+            scope: scope.matched,
+            range: query.range,
+            instance_count: count,
+            total_duration_cycles: total,
+            total_duration_ms: cycles_ms(total, frequency),
+            truncated: count > instances.len() as u64,
+            instances,
+        })
+    }
+
+    /// Instances of frequent specs from their listed pages.
+    fn walk_frequent_instances(
+        &self,
+        query: &InstanceQuery,
+        specs: &[u32],
+        limit: usize,
+        max_ancestors: usize,
+    ) -> Result<WalkedInstances, IndexError> {
+        let candidates = self.postings_pages(specs)?;
         let directory = self.directory()?;
+        let range = query.range;
+        let range_end = range.map_or(u64::MAX, |range| range.end_cycle);
+        let range_start = range.map_or(0, |range| range.start_cycle);
         let mut plans = Vec::new();
         for thread in self.selected_threads(query.thread_id)? {
-            let thread_pages =
-                thread.first_page as usize..(thread.first_page + thread.page_count) as usize;
+            let thread_pages = self.thread_pages(thread);
             // An instance overlapping the range closes in a listed page that
             // ends after the range start. Listed pages inside the range cover
-            // instances closing there; an instance still open at the range end
-            // is on the initial stack of the first listed page after it, and
-            // later pages are fetched only while such an instance is open.
+            // instances closing there; one still open at the range end is on
+            // the initial stack of the first listed page after it, and later
+            // pages are fetched only while such an instance is open.
             let mut selected = Vec::new();
             for ordinal in candidates
                 .iter()
@@ -200,11 +587,11 @@ impl<S: RangeSource> TraceIndex<S> {
                 .filter(|ordinal| thread_pages.contains(ordinal))
             {
                 let page = &directory[ordinal];
-                if page.begin_cycle >= range.end_cycle {
+                if page.begin_cycle >= range_end {
                     selected.push(ordinal);
                     break;
                 }
-                if page.end_cycle >= range.start_cycle {
+                if page.end_cycle >= range_start {
                     selected.push(ordinal);
                 }
             }
@@ -214,14 +601,27 @@ impl<S: RangeSource> TraceIndex<S> {
             .iter()
             .flat_map(|(_, _, selected)| selected.iter().copied())
             .collect::<Vec<_>>();
-        let mut loaded = self.load_pages(&all)?.into_iter();
+        let loaded = self.load_pages(&all)?;
+        let resolver = RefCell::new(loaded.resolver);
+        let targets = specs.iter().copied().collect::<FxHashSet<_>>();
+        let mut pages = loaded.pages.into_iter();
+        let mut visitor = InstanceVisitor {
+            resolver: &resolver,
+            targets: &targets,
+            range,
+            thread_id: 0,
+            limit,
+            max_ancestors,
+            heap: BinaryHeap::new(),
+            count: 0,
+            total: 0,
+        };
         for (thread_id, thread_pages, selected) in plans {
             visitor.thread_id = thread_id;
-            let pages = loaded.by_ref().take(selected.len()).collect();
-            for run in runs(&selected, pages) {
-                let last = run.last_ordinal;
+            let thread_loaded = pages.by_ref().take(selected.len()).collect::<Vec<_>>();
+            for run in runs(&selected, thread_loaded) {
                 let mut prefetched = run.pages.into_iter();
-                let mut next = last + 1;
+                let mut next = run.last_ordinal + 1;
                 walk_pages(
                     |stack: &[WalkFrame]| {
                         if let Some(page) = prefetched.next() {
@@ -231,121 +631,305 @@ impl<S: RangeSource> TraceIndex<S> {
                             return Ok(NextPage::Stop(RunEnd::Flush));
                         }
                         let pending = stack.iter().any(|frame| {
-                            frame.begin < range.end_cycle
-                                && scope.targets.contains(catalog, frame.timer)
+                            frame.begin < range_end
+                                && targets.contains(&resolver.borrow().resolve(frame.timer))
                         });
                         if !pending {
                             return Ok(NextPage::Stop(RunEnd::Discard));
                         }
-                        let page = self.load_pages(&[next])?.pop().expect("one page requested");
+                        let mut loaded = self.load_pages(&[next])?;
+                        resolver.borrow_mut().extend_from(&loaded.resolver);
                         next += 1;
-                        Ok::<_, IndexError>(NextPage::Page(page))
+                        Ok::<_, IndexError>(NextPage::Page(
+                            loaded.pages.pop().expect("one page requested"),
+                        ))
                     },
                     0,
-                    walk_end,
+                    self.trace_end(),
                     &mut visitor,
                 )?;
             }
         }
-        let frequency = self.frequency();
-        let mut instances = visitor
-            .heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|candidate| candidate.into_instance(catalog, frequency))
+        Ok(visitor.detach())
+    }
+
+    /// Find the enclosing scopes of listed instances that came from scope
+    /// rows, reading only the page or two where each begins.
+    fn fill_ancestors(
+        &self,
+        shown: &mut [Candidate],
+        max_ancestors: usize,
+    ) -> Result<(), IndexError> {
+        let directory = self.directory()?;
+        let mut spans = Vec::new();
+        for (index, candidate) in shown.iter().enumerate() {
+            if candidate.ancestors.is_some() {
+                continue;
+            }
+            let Some(thread) = self
+                .threads()
+                .iter()
+                .find(|thread| thread.thread_id == candidate.facts.thread_id)
+            else {
+                continue;
+            };
+            let thread_pages = self.thread_pages(thread);
+            let pages = &directory[thread_pages.clone()];
+            let begin = candidate.facts.begin;
+            let first = pages
+                .partition_point(|page| page.begin_cycle < begin)
+                .saturating_sub(1);
+            let last = pages[first..]
+                .iter()
+                .position(|page| page.begin_cycle > begin)
+                .map_or(pages.len(), |offset| first + offset.max(1));
+            spans.push((index, thread_pages.start + first..thread_pages.start + last));
+        }
+        let mut ordinals = spans
+            .iter()
+            .flat_map(|(_, span)| span.clone())
             .collect::<Vec<_>>();
-        instances.truncate(limit);
-        Ok(InstancesResult {
-            scope: scope.matched,
-            range: query.range,
-            instance_count: visitor.count,
-            total_duration_cycles: visitor.total,
-            total_duration_ms: cycles_ms(visitor.total, frequency),
-            truncated: visitor.count > instances.len() as u64,
-            instances,
-        })
+        ordinals.sort_unstable();
+        ordinals.dedup();
+        let loaded = self.load_pages(&ordinals)?;
+        let by_ordinal = ordinals
+            .iter()
+            .copied()
+            .zip(loaded.pages.iter())
+            .collect::<FxHashMap<usize, &Page>>();
+        for (index, span) in spans {
+            let candidate = &shown[index];
+            let mut finder = AncestorFinder {
+                resolver: &loaded.resolver,
+                begin: candidate.facts.begin,
+                depth: candidate.facts.depth as usize,
+                spec_id: candidate.spec_id,
+                max_ancestors,
+                found: None,
+            };
+            let mut pages = span.map(|ordinal| by_ordinal[&ordinal]);
+            walk_pages(
+                |_: &[WalkFrame]| {
+                    Ok::<_, IndexError>(
+                        pages
+                            .next()
+                            .map_or(NextPage::Stop(RunEnd::Discard), NextPage::Page),
+                    )
+                },
+                0,
+                self.trace_end(),
+                &mut finder,
+            )?;
+            shown[index].ancestors = Some(finder.found.unwrap_or_default());
+        }
+        Ok(())
     }
 
     /// Callers and callees of a scope, with time clipped to the range.
     pub fn butterfly(&self, query: &ButterflyQuery) -> Result<ButterflyResult, IndexError> {
-        let range = query.range.unwrap_or_else(|| self.full_range());
-        if range.start_cycle >= range.end_cycle {
+        if let Some(range) = query.range
+            && range.start_cycle >= range.end_cycle
+        {
             return Err(IndexError::InvalidQuery(
                 "range start must precede its end".into(),
             ));
         }
         let scope = self.resolve_scope(&query.scope)?;
-        let catalog = self.catalog()?;
+        let blobs = self.scope_blobs(&scope.entries)?;
+        let mut count = 0_u64;
+        let mut inclusive = 0_u64;
+        let mut callers = EdgeMap::default();
+        let mut callees = EdgeMap::default();
+        let range = query.range.unwrap_or_else(|| self.full_range());
+        // Without a range every instance counts, unclipped.
+        let whole = query.range.is_none();
+        if whole && query.thread_id.is_none() {
+            // Whole trace: every answer is in the scope blobs.
+            let mut children = 0_u64;
+            for blob in &blobs {
+                count += blob.count;
+                inclusive = inclusive.saturating_add(blob.total);
+                children = children.saturating_add(blob.children);
+                for (parent, edge_count, time) in &blob.callers {
+                    add_edge(&mut callers, *parent, *edge_count, *time);
+                }
+                for (child, edge_count, time) in &blob.callees {
+                    add_edge(&mut callees, Some(*child), *edge_count, *time);
+                }
+            }
+            return Ok(self.butterfly_result(
+                scope.matched,
+                range,
+                (count, inclusive, inclusive.saturating_sub(children)),
+                callers,
+                callees,
+                query.limit,
+            ));
+        }
+        // Instances with rows answer counts, time and callers directly; pages
+        // are walked only for children of instances that have them, and for
+        // frequent specs.
+        let frequent = blobs
+            .iter()
+            .filter(|blob| blob.rows.is_none())
+            .map(|blob| blob.spec_id)
+            .collect::<FxHashSet<_>>();
+        let all = scope
+            .matched
+            .spec_ids
+            .iter()
+            .copied()
+            .collect::<FxHashSet<_>>();
+        let walk_end = range.end_cycle.min(self.trace_end());
+        let threads = self.selected_threads(query.thread_id)?;
+        let mut windows = FxHashMap::default();
+        for thread in &threads {
+            windows.insert(
+                thread.thread_id,
+                self.window(thread, range.start_cycle, walk_end)?,
+            );
+        }
+        let directory = self.directory()?;
+        let mut wanted = FxHashSet::<usize>::default();
+        for blob in &blobs {
+            let Some(rows) = &blob.rows else { continue };
+            for facts in rows {
+                let Some(window) = windows.get(&facts.thread_id) else {
+                    continue;
+                };
+                if !(whole || range.overlaps(facts.begin, facts.end)) {
+                    continue;
+                }
+                let clipped = if whole {
+                    facts.duration()
+                } else {
+                    range.clip(facts.begin, facts.end)
+                };
+                count += 1;
+                inclusive = inclusive.saturating_add(clipped);
+                add_edge(&mut callers, facts.parent, 1, clipped);
+                if facts.has_children {
+                    let from = facts.begin.max(range.start_cycle);
+                    let to = facts.end.min(walk_end);
+                    let pages = &directory[window.clone()];
+                    let first = pages
+                        .partition_point(|page| page.begin_cycle <= from)
+                        .saturating_sub(1);
+                    let last = pages
+                        .partition_point(|page| page.begin_cycle <= to)
+                        .max(first + 1);
+                    wanted.extend(window.start + first..window.start + last);
+                }
+            }
+        }
+        let postings = self.postings_pages(&frequent.iter().copied().collect::<Vec<_>>())?;
+        for ordinal in postings {
+            if windows.values().any(|window| window.contains(&ordinal)) {
+                wanted.insert(ordinal);
+            }
+        }
+        let mut ordinals = wanted.into_iter().collect::<Vec<_>>();
+        ordinals.sort_unstable();
+        let loaded = self.load_pages(&ordinals)?;
         let mut visitor = ButterflyVisitor {
-            catalog,
-            targets: &scope.targets,
+            resolver: &loaded.resolver,
+            frequent: &frequent,
+            all: &all,
             range,
+            whole,
             count: 0,
             inclusive: 0,
-            self_time: 0,
-            callers: FxHashMap::default(),
-            callees: FxHashMap::default(),
+            callers: EdgeMap::default(),
+            callees: EdgeMap::default(),
         };
-        let candidates = self.postings_pages(&scope.entries)?;
-        let mut plans = Vec::new();
-        for thread in self.selected_threads(query.thread_id)? {
-            let window = self.window(thread, range.start_cycle, range.end_cycle)?;
-            let selected = candidates
-                .iter()
-                .copied()
-                .filter(|ordinal| window.contains(ordinal))
+        let mut pages = loaded.pages.into_iter();
+        let mut position = 0;
+        for thread in &threads {
+            let window = &windows[&thread.thread_id];
+            let start = position;
+            while position < ordinals.len() && window.contains(&ordinals[position]) {
+                position += 1;
+            }
+            let thread_ordinals = &ordinals[start..position];
+            let thread_pages = pages
+                .by_ref()
+                .take(thread_ordinals.len())
                 .collect::<Vec<_>>();
-            plans.push((window, selected));
-        }
-        let all = plans
-            .iter()
-            .flat_map(|(_, selected)| selected.iter().copied())
-            .collect::<Vec<_>>();
-        let mut loaded = self.load_pages(&all)?.into_iter();
-        for (window, selected) in plans {
-            let pages = loaded.by_ref().take(selected.len()).collect();
-            for run in runs(&selected, pages) {
+            for run in runs(thread_ordinals, thread_pages) {
                 // A run that reaches the window end is clipped there; one
-                // followed by an unlisted page cannot hold an open instance.
+                // followed by an unlisted page cannot hold an open target.
                 let run_end = if run.last_ordinal + 1 == window.end {
                     RunEnd::Flush
                 } else {
                     RunEnd::Discard
                 };
-                let mut pages = run.pages.into_iter();
+                let mut run_pages = run.pages.into_iter();
                 walk_pages(
                     |_: &[WalkFrame]| {
                         Ok::<_, IndexError>(
-                            pages.next().map_or(NextPage::Stop(run_end), NextPage::Page),
+                            run_pages
+                                .next()
+                                .map_or(NextPage::Stop(run_end), NextPage::Page),
                         )
                     },
                     range.start_cycle,
-                    range.end_cycle,
+                    walk_end,
                     &mut visitor,
                 )?;
             }
         }
-        let limit = query.limit.clamp(1, MAX_EDGE_ROWS);
+        count += visitor.count;
+        inclusive = inclusive.saturating_add(visitor.inclusive);
+        for (key, (edge_count, time)) in visitor.callers {
+            add_edge(&mut callers, key, edge_count, time);
+        }
+        for (key, (edge_count, time)) in visitor.callees {
+            add_edge(&mut callees, key, edge_count, time);
+        }
+        // Self time is inclusive time less the clipped time of direct
+        // children, which is exactly the callee total.
+        let children = callees.values().map(|(_, time)| *time).sum::<u64>();
+        Ok(self.butterfly_result(
+            scope.matched,
+            range,
+            (count, inclusive, inclusive.saturating_sub(children)),
+            callers,
+            callees,
+            query.limit,
+        ))
+    }
+
+    fn butterfly_result(
+        &self,
+        matched: ScopeMatch,
+        range: CycleRange,
+        (count, inclusive, self_time): (u64, u64, u64),
+        callers: EdgeMap,
+        callees: EdgeMap,
+        limit: usize,
+    ) -> ButterflyResult {
+        let catalog = self.catalog().expect("catalog was loaded by the query");
+        let limit = limit.clamp(1, MAX_EDGE_ROWS);
         let frequency = self.frequency();
         let (caller_count, callers_truncated, callers) =
-            edge_rows(visitor.callers, catalog, limit, frequency);
+            edge_rows(callers, catalog, limit, frequency);
         let (callee_count, callees_truncated, callees) =
-            edge_rows(visitor.callees, catalog, limit, frequency);
-        Ok(ButterflyResult {
-            scope: scope.matched,
+            edge_rows(callees, catalog, limit, frequency);
+        ButterflyResult {
+            scope: matched,
             range,
-            instance_count: visitor.count,
-            inclusive_cycles: visitor.inclusive,
-            self_cycles: visitor.self_time,
-            inclusive_ms: cycles_ms(visitor.inclusive, frequency),
-            self_ms: cycles_ms(visitor.self_time, frequency),
+            instance_count: count,
+            inclusive_cycles: inclusive,
+            self_cycles: self_time,
+            inclusive_ms: cycles_ms(inclusive, frequency),
+            self_ms: cycles_ms(self_time, frequency),
             caller_count,
             callers_truncated,
             callers,
             callee_count,
             callees_truncated,
             callees,
-        })
+        }
     }
 
     /// Call tree of one thread over a range, grouped by timer per call path.
@@ -363,9 +947,11 @@ impl<S: RangeSource> TraceIndex<S> {
         let catalog = self.catalog()?;
         let window = self.window(thread, range.start_cycle, range.end_cycle)?;
         let ordinals = window.clone().collect::<Vec<_>>();
-        let mut pages = self.load_pages(&ordinals)?.into_iter();
+        let loaded = self.load_pages(&ordinals)?;
+        let mut pages = loaded.pages.into_iter();
         let mut tree = TreeVisitor {
             catalog,
+            resolver: &loaded.resolver,
             range,
             nodes: vec![TreeNode::root()],
             lookup: FxHashMap::default(),
@@ -442,162 +1028,136 @@ fn runs<P>(ordinals: &[usize], pages: Vec<P>) -> Vec<Run<P>> {
     runs
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct InstanceCandidate {
-    duration: u64,
-    begin: u64,
-    end: u64,
-    thread_id: u16,
-    spec_id: u32,
-    terminated: bool,
-    depth: u32,
-    ancestors: Vec<u32>,
-    ancestors_truncated: bool,
-}
-
-impl Ord for InstanceCandidate {
-    /// Longer first, then earlier, then thread order.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .duration
-            .cmp(&self.duration)
-            .then_with(|| self.begin.cmp(&other.begin))
-            .then_with(|| self.thread_id.cmp(&other.thread_id))
-            .then_with(|| self.depth.cmp(&other.depth))
-            .then_with(|| self.spec_id.cmp(&other.spec_id))
-    }
-}
-
-impl PartialOrd for InstanceCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl InstanceCandidate {
-    fn into_instance(self, catalog: &LoadedCatalog, frequency: Option<u64>) -> ScopeInstance {
-        ScopeInstance {
-            thread_id: self.thread_id,
-            spec_id: self.spec_id,
-            name: catalog.spec_name(self.spec_id),
-            begin_cycle: self.begin,
-            end_cycle: self.end,
-            duration_cycles: self.duration,
-            duration_ms: cycles_ms(self.duration, frequency),
-            terminated: self.terminated,
-            depth: self.depth,
-            ancestors: self
-                .ancestors
-                .iter()
-                .map(|id| catalog.spec_name(*id))
-                .collect(),
-            ancestors_truncated: self.ancestors_truncated,
-        }
-    }
-}
-
+/// Instances of frequent specs found by walking their pages.
 struct InstanceVisitor<'a> {
-    catalog: &'a LoadedCatalog,
-    targets: &'a TargetSet,
-    range: CycleRange,
+    resolver: &'a RefCell<Resolver>,
+    targets: &'a FxHashSet<u32>,
+    range: Option<CycleRange>,
     thread_id: u16,
     limit: usize,
     max_ancestors: usize,
-    /// Max-heap in longest-first order: the top is the worst kept instance.
-    heap: BinaryHeap<InstanceCandidate>,
+    heap: BinaryHeap<Candidate>,
     count: u64,
     total: u64,
 }
 
-impl ScopeVisitor for InstanceVisitor<'_> {
-    fn close(&mut self, ancestors: &[WalkFrame], frame: &WalkFrame, end: u64, terminated: bool) {
-        if !self.targets.contains(self.catalog, frame.timer) {
-            return;
+/// What an instance walk found, detached from the walk's borrows.
+struct WalkedInstances {
+    heap: BinaryHeap<Candidate>,
+    count: u64,
+    total: u64,
+}
+
+impl InstanceVisitor<'_> {
+    fn detach(self) -> WalkedInstances {
+        WalkedInstances {
+            heap: self.heap,
+            count: self.count,
+            total: self.total,
         }
-        let spec_id = self.catalog.resolve_spec(frame.timer);
-        let in_range = self.range.overlaps(frame.begin, end)
-            || (frame.begin == end
-                && frame.begin >= self.range.start_cycle
-                && frame.begin < self.range.end_cycle);
-        if !in_range {
-            return;
-        }
-        let duration = end.saturating_sub(frame.begin);
-        self.count += 1;
-        self.total = self.total.saturating_add(duration);
-        let probe = InstanceCandidate {
-            duration,
-            begin: frame.begin,
-            end,
-            thread_id: self.thread_id,
-            spec_id,
-            terminated,
-            depth: ancestors.len() as u32,
-            ancestors: Vec::new(),
-            ancestors_truncated: false,
-        };
-        if self.heap.len() >= self.limit && self.heap.peek().is_some_and(|worst| probe >= *worst) {
-            return;
-        }
-        let keep = ancestors.len().min(self.max_ancestors);
-        let candidate = InstanceCandidate {
-            ancestors: ancestors[ancestors.len() - keep..]
-                .iter()
-                .map(|ancestor| self.catalog.resolve_spec(ancestor.timer))
-                .collect(),
-            ancestors_truncated: keep < ancestors.len(),
-            ..probe
-        };
-        if self.heap.len() >= self.limit {
-            self.heap.pop();
-        }
-        self.heap.push(candidate);
     }
 }
 
-/// `None` keys are the thread root.
-type EdgeMap = FxHashMap<Option<u32>, (u64, u64)>;
+impl ScopeVisitor for InstanceVisitor<'_> {
+    fn close(&mut self, ancestors: &[WalkFrame], frame: &WalkFrame, end: u64, terminated: bool) {
+        let resolver = self.resolver.borrow();
+        let spec_id = resolver.resolve(frame.timer);
+        if !self.targets.contains(&spec_id)
+            || self
+                .range
+                .is_some_and(|range| !range.overlaps(frame.begin, end))
+        {
+            return;
+        }
+        let facts = InstanceFacts {
+            thread_id: self.thread_id,
+            begin: frame.begin,
+            end,
+            depth: ancestors.len() as u32,
+            parent: ancestors
+                .last()
+                .map(|parent| resolver.resolve(parent.timer)),
+            children: frame.children,
+            has_children: false,
+            terminated,
+        };
+        self.count += 1;
+        self.total = self.total.saturating_add(facts.duration());
+        let probe = Candidate::new(facts, spec_id);
+        if self.heap.len() >= self.limit && self.heap.peek().is_some_and(|worst| probe >= *worst) {
+            return;
+        }
+        let candidate = Candidate {
+            ancestors: Some(nearest_ancestors(&resolver, ancestors, self.max_ancestors)),
+            ..probe
+        };
+        keep(&mut self.heap, self.limit, candidate);
+    }
+}
+
+/// Records the stack under one instance when it opens.
+struct AncestorFinder<'a> {
+    resolver: &'a Resolver,
+    begin: u64,
+    depth: usize,
+    spec_id: u32,
+    max_ancestors: usize,
+    found: Option<(Vec<u32>, bool)>,
+}
+
+impl ScopeVisitor for AncestorFinder<'_> {
+    fn open(&mut self, ancestors: &[WalkFrame], frame: &WalkFrame) {
+        if self.found.is_none()
+            && frame.begin == self.begin
+            && ancestors.len() == self.depth
+            && self.resolver.resolve(frame.timer) == self.spec_id
+        {
+            self.found = Some(nearest_ancestors(
+                self.resolver,
+                ancestors,
+                self.max_ancestors,
+            ));
+        }
+    }
+
+    fn close(&mut self, _: &[WalkFrame], _: &WalkFrame, _: u64, _: bool) {}
+}
 
 struct ButterflyVisitor<'a> {
-    catalog: &'a LoadedCatalog,
-    targets: &'a TargetSet,
+    resolver: &'a Resolver,
+    /// Specs without rows: their instances are counted by the walk.
+    frequent: &'a FxHashSet<u32>,
+    /// Every selected spec: their direct children are callees.
+    all: &'a FxHashSet<u32>,
     range: CycleRange,
+    whole: bool,
     count: u64,
     inclusive: u64,
-    self_time: u64,
     callers: EdgeMap,
     callees: EdgeMap,
 }
 
 impl ScopeVisitor for ButterflyVisitor<'_> {
     fn close(&mut self, ancestors: &[WalkFrame], frame: &WalkFrame, end: u64, _terminated: bool) {
-        if !self.range.overlaps(frame.begin, end) {
+        if !(self.whole || self.range.overlaps(frame.begin, end)) {
             return;
         }
-        let is_target = self.targets.contains(self.catalog, frame.timer);
-        let parent = ancestors.last().map(|parent| parent.timer);
-        let parent_is_target =
-            parent.is_some_and(|parent| self.targets.contains(self.catalog, parent));
-        if !is_target && !parent_is_target {
-            return;
-        }
-        let clipped = self.range.clip(frame.begin, end);
-        let parent = parent.map(|parent| self.catalog.resolve_spec(parent));
-        if is_target {
+        let spec_id = self.resolver.resolve(frame.timer);
+        let parent = ancestors
+            .last()
+            .map(|parent| self.resolver.resolve(parent.timer));
+        let clipped = if self.whole {
+            end.saturating_sub(frame.begin)
+        } else {
+            self.range.clip(frame.begin, end)
+        };
+        if self.frequent.contains(&spec_id) {
             self.count += 1;
             self.inclusive = self.inclusive.saturating_add(clipped);
-            self.self_time = self
-                .self_time
-                .saturating_add(clipped.saturating_sub(frame.children));
-            let caller = self.callers.entry(parent).or_default();
-            caller.0 += 1;
-            caller.1 = caller.1.saturating_add(clipped);
+            add_edge(&mut self.callers, parent, 1, clipped);
         }
-        if parent_is_target {
-            let spec_id = self.catalog.resolve_spec(frame.timer);
-            let callee = self.callees.entry(Some(spec_id)).or_default();
-            callee.0 += 1;
-            callee.1 = callee.1.saturating_add(clipped);
+        if parent.is_some_and(|parent| self.all.contains(&parent)) {
+            add_edge(&mut self.callees, Some(spec_id), 1, clipped);
         }
     }
 }
@@ -654,6 +1214,7 @@ impl TreeNode {
 
 struct TreeVisitor<'a> {
     catalog: &'a LoadedCatalog,
+    resolver: &'a Resolver,
     range: CycleRange,
     nodes: Vec<TreeNode>,
     lookup: FxHashMap<(u32, u32), u32>,
@@ -669,7 +1230,7 @@ impl ScopeVisitor for TreeVisitor<'_> {
 
     fn open(&mut self, _ancestors: &[WalkFrame], frame: &WalkFrame) {
         let parent = self.stack.last().copied().unwrap_or(0);
-        let spec_id = self.catalog.resolve_spec(frame.timer);
+        let spec_id = self.resolver.resolve(frame.timer);
         let node = match self.lookup.get(&(parent, spec_id)) {
             Some(node) => *node,
             None if self.nodes.len() >= MAX_TREE_NODES => {

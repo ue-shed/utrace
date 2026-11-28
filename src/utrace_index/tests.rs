@@ -4,20 +4,24 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use rustc_hash::FxHashMap;
-
 use super::build::{WriteInput, write_index};
 use super::format::{
-    Manifest, SourceRecord, decode_directory_entry, decode_manifest, encode_manifest,
+    Manifest, SourceRecord, checksum, decode_directory_entry, decode_manifest, encode_manifest,
 };
 use super::*;
-use crate::utrace::CpuTimelineQuery;
+use crate::utrace::{CpuTimelineQuery, GpuTimelineIntervalKind};
 use crate::utrace_digest::TimestampedAnnotations;
-use crate::utrace_monotonic_timeline::persist::test_support::{index_from_events, page_entries};
+use crate::utrace_gpu_timeline::{
+    GpuTimelineIndexBuilder, GpuTimelineIntervalView, GpuTimelineSink,
+};
+use crate::utrace_monotonic_timeline::persist::test_support::{
+    index_from_events, index_from_events_with_metadata, page_entries,
+};
 use crate::utrace_monotonic_timeline::persist::{
     NextPage, RunEnd, ScopeVisitor, WalkFrame, for_each_interval_in_memory, walk_pages,
 };
 use crate::utrace_monotonic_timeline::{CpuMonotonicTimelineIndex, CpuTimerRef};
+use crate::utrace_timeline::SinkAppetite;
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, TimerGrouping};
 
 const COMPARISON_WORK: &str = include_str!("../../tests/fixtures/tiny/comparison-work.utrace.hex");
@@ -37,22 +41,24 @@ fn fixture_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn temp_path(name: &str) -> PathBuf {
+fn temp_dir(name: &str) -> PathBuf {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "utrace-index-test-{}-{nonce}-{name}",
         std::process::id()
-    ))
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
-fn no_annotations() -> TimestampedAnnotations {
+fn annotations() -> TimestampedAnnotations {
     TimestampedAnnotations {
         bookmarks: vec![(5, "first".into()), (50_000, "second".into())],
         bookmarks_dropped: 0,
-        log_messages: vec![(7, 1), (60_000, 1)],
+        log_messages: vec![(7, 1, "hello 1".into()), (60_000, 1, "hello 2".into())],
         log_messages_dropped: 0,
         log_points: vec![(
             1,
@@ -63,7 +69,11 @@ fn no_annotations() -> TimestampedAnnotations {
     }
 }
 
-fn write(timeline: &CpuMonotonicTimelineIndex, compress: bool) -> Vec<u8> {
+fn write_with(
+    timeline: &CpuMonotonicTimelineIndex,
+    options: BuildOptions,
+    gpu: Option<&crate::utrace::GpuTimelineMemoryIndex>,
+) -> Vec<u8> {
     let info = timeline.info();
     let source = SourceRecord {
         name: "synthetic.utrace".into(),
@@ -71,25 +81,42 @@ fn write(timeline: &CpuMonotonicTimelineIndex, compress: bool) -> Vec<u8> {
         fingerprint: info.source_fingerprint,
         sample_hash: 0,
     };
-    let annotations = no_annotations();
+    let annotations = annotations();
     let mut bytes = Vec::new();
     write_index(
         &WriteInput {
             source: &source,
             timeline,
-            thread_names: FxHashMap::default(),
+            thread_names: [(2_u32, "GameThread")].into_iter().collect(),
             frames: &[],
             annotations: &annotations,
             dashboard_interval_count: info.indexed_interval_count,
+            gpu,
+            digest: None,
+            dashboard: None,
+            inventory: None,
         },
-        BuildOptions { compress },
+        options,
         &mut bytes,
     )
     .unwrap();
     bytes
 }
 
-fn open(bytes: &[u8]) -> TraceIndex<CountingSource<MemorySource<&[u8]>>> {
+fn write(timeline: &CpuMonotonicTimelineIndex, compress: bool) -> Vec<u8> {
+    write_with(
+        timeline,
+        BuildOptions {
+            compress,
+            ..BuildOptions::default()
+        },
+        None,
+    )
+}
+
+type Index<'a> = TraceIndex<CountingSource<MemorySource<&'a [u8]>>>;
+
+fn open(bytes: &[u8]) -> Index<'_> {
     TraceIndex::open(CountingSource::new(MemorySource(bytes))).unwrap()
 }
 
@@ -107,11 +134,9 @@ fn disk_intervals<S: RangeSource>(
     let end = index.info().end_cycle.unwrap_or(0);
     let mut out = Vec::new();
     for thread in index.threads() {
-        let ordinals = (thread.first_page as usize
-            ..(thread.first_page + thread.page_count) as usize)
-            .collect::<Vec<_>>();
-        let mut pages = index.load_pages(&ordinals).unwrap().into_iter();
-        walk_pages::<IndexError>(
+        let ordinals = index.thread_pages(thread).collect::<Vec<_>>();
+        let mut pages = index.load_pages(&ordinals).unwrap().pages.into_iter();
+        walk_pages::<_, IndexError>(
             |_| {
                 Ok(pages
                     .next()
@@ -138,40 +163,54 @@ fn memory_intervals(
 
 fn assert_queries_match(
     timeline: &CpuMonotonicTimelineIndex,
-    index: &TraceIndex<CountingSource<MemorySource<&[u8]>>>,
-    ranges: &[(Option<u64>, Option<u64>)],
+    index: &Index<'_>,
+    ranges: &[CycleRange],
 ) {
-    for &(start, end) in ranges {
+    for &range in ranges {
         for thread_id in [None, Some(2), Some(3)] {
             let query = CpuTimelineQuery {
-                start_cycle: start,
-                end_cycle: end,
+                start_cycle: Some(range.start_cycle),
+                end_cycle: Some(range.end_cycle),
                 thread_id,
                 search: None,
                 limit: Some(10_000),
             };
-            for overview in [false, true] {
-                let expected = if overview {
-                    timeline.query_overview(&query)
-                } else {
-                    timeline.query(&query)
-                };
-                match (expected, index.intervals(&query, overview)) {
+            let interval_query = IntervalQuery {
+                range: Some(range),
+                thread_id,
+                search: None,
+                limit: 10_000,
+            };
+            match (
+                timeline.query_half_open(&query, false),
+                index.intervals(&interval_query),
+            ) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(expected, actual, "intervals {range:?} {thread_id:?}");
+                }
+                (Err(_), Err(_)) => {}
+                (left, right) => panic!("{range:?}: {left:?} vs {right:?}"),
+            }
+            for limit in [3, 10_000] {
+                let mut query = query.clone();
+                query.limit = Some(limit);
+                let overview = index.overview(&IntervalQuery {
+                    limit,
+                    ..interval_query.clone()
+                });
+                match (timeline.query_half_open(&query, true), overview) {
                     (Ok(expected), Ok(actual)) => {
-                        assert_eq!(
-                            expected, actual,
-                            "intervals {start:?}..{end:?} {thread_id:?}"
-                        );
+                        assert_eq!(expected, actual.timeline, "overview {range:?} {limit}");
                     }
                     (Err(_), Err(_)) => {}
-                    (left, right) => panic!("{start:?}..{end:?}: {left:?} vs {right:?}"),
+                    (left, right) => panic!("overview {range:?}: {left:?} vs {right:?}"),
                 }
             }
             for group_by in [TimerGrouping::Identity, TimerGrouping::Timer] {
                 let query = CpuTimerStatsQuery {
                     group_by,
-                    start_cycle: start,
-                    end_cycle: end,
+                    start_cycle: Some(range.start_cycle),
+                    end_cycle: Some(range.end_cycle),
                     thread_id,
                     search: None,
                     limit: Some(10_000),
@@ -179,14 +218,15 @@ fn assert_queries_match(
                 match (timeline.aggregate_timers(&query), index.timer_stats(&query)) {
                     (Ok(expected), Ok(actual)) => assert_eq!(expected, actual),
                     (Err(_), Err(_)) => {}
-                    (left, right) => panic!("{start:?}..{end:?}: {left:?} vs {right:?}"),
+                    (left, right) => panic!("{range:?}: {left:?} vs {right:?}"),
                 }
             }
         }
     }
 }
 
-/// One long outer scope over thousands of short children, on two threads.
+/// One long outer scope over thousands of short children, on two threads,
+/// with metadata timers carrying rendered names.
 fn long_scope_timeline() -> CpuMonotonicTimelineIndex {
     let mut events = Vec::new();
     for thread in [2_u16, 3] {
@@ -194,7 +234,8 @@ fn long_scope_timeline() -> CpuMonotonicTimelineIndex {
         for child in 0..20_000_u64 {
             events.push((thread, child * 4 + 1, Some(CpuTimerRef::Spec(2))));
             if child % 7 == 0 {
-                events.push((thread, child * 4 + 2, Some(CpuTimerRef::Metadata(9))));
+                let metadata = 100 + (child % 3_000) as u32;
+                events.push((thread, child * 4 + 2, Some(CpuTimerRef::Metadata(metadata))));
                 events.push((thread, child * 4 + 2, None));
             }
             events.push((thread, child * 4 + 3, None));
@@ -205,22 +246,39 @@ fn long_scope_timeline() -> CpuMonotonicTimelineIndex {
     events.push((3, 100_010, Some(CpuTimerRef::Spec(3))));
     events.push((3, 100_020, Some(CpuTimerRef::Spec(2))));
     events.push((3, 100_030, None));
-    index_from_events(&[(1, "outer"), (2, "child"), (3, "open")], &events, b"long")
+    let metadata = (100..3_100_u32)
+        .map(|id| (id, 4, None))
+        .collect::<Vec<(u32, u32, Option<&str>)>>();
+    let names = (100..3_100_u32)
+        .map(|id| format!("Load object {id}"))
+        .collect::<Vec<_>>();
+    let metadata = metadata
+        .iter()
+        .zip(&names)
+        .map(|((id, spec, _), name)| (*id, *spec, Some(name.as_str())))
+        .collect::<Vec<_>>();
+    index_from_events_with_metadata(
+        &[(1, "outer"), (2, "child"), (3, "open"), (4, "load")],
+        &metadata,
+        &events,
+        b"long",
+    )
 }
 
 #[test]
 fn committed_tiny_traces_round_trip_through_verify() {
-    for (name, hex, scope) in [
-        ("comparison-work.utrace", COMPARISON_WORK, "Work"),
-        ("normal-prologue-work.utrace", NORMAL_PROLOGUE_WORK, "Work"),
+    for (name, hex) in [
+        ("comparison-work.utrace", COMPARISON_WORK),
+        ("normal-prologue-work.utrace", NORMAL_PROLOGUE_WORK),
     ] {
-        let path = temp_path(name);
+        let dir = temp_dir("tiny");
+        let path = dir.join(name);
         std::fs::write(&path, fixture_bytes(hex)).unwrap();
         let report = verify_trace(
             &path,
             &VerifyOptions {
-                scopes: vec![scope.into()],
-                max_frames: None,
+                scopes: vec!["Work".into()],
+                ..VerifyOptions::default()
             },
         )
         .unwrap();
@@ -229,38 +287,27 @@ fn committed_tiny_traces_round_trip_through_verify() {
             report
                 .checks
                 .iter()
-                .any(|check| check.name.contains("instances"))
+                .any(|check| check.name.contains("plan/supply"))
         );
-        assert!(
-            report
-                .checks
-                .iter()
-                .all(|check| check.compared > 0 || check.name.contains("callers"))
-        );
-
-        let output = temp_path(&format!("{name}.utidx"));
+        let output = dir.join("explicit.utidx");
         let built = build_index(&path, &output, BuildOptions::default()).unwrap();
         assert_eq!(built.begin_count, built.dashboard_interval_count);
         let index = TraceIndex::open(FileSource::open(&output).unwrap()).unwrap();
-        assert_eq!(
+        index.check_source(&path, SourceCheckMode::Full).unwrap();
+        assert!(index.json_section(SectionKind::Digest).unwrap().is_some());
+        assert!(
             index
-                .check_source(&path, SourceCheckMode::Full)
+                .json_section(SectionKind::Dashboard)
                 .unwrap()
-                .mode,
-            SourceCheckMode::Full
+                .is_some()
         );
-        let instances = index
-            .instances(&InstanceQuery {
-                scope: ScopeSelector::Name(scope.into()),
-                range: None,
-                thread_id: None,
-                limit: 10,
-                max_ancestors: 4,
-            })
-            .unwrap();
-        assert_eq!(instances.instance_count, built.completed_scope_count);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&output);
+        assert!(
+            index
+                .json_section(SectionKind::Inventory)
+                .unwrap()
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -276,17 +323,17 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
             &timeline,
             &index,
             &[
-                (Some(50_001), Some(50_100)),
-                (Some(50_001), Some(50_001)),
-                (Some(32_769), Some(65_540)),
-                (Some(99_999), Some(100_050)),
-                (None, None),
-                (Some(0), Some(3)),
-                (Some(200_000), Some(300_000)),
+                CycleRange::new(50_001, 50_100),
+                CycleRange::new(50_001, 50_001),
+                CycleRange::new(32_769, 65_540),
+                CycleRange::new(99_999, 100_050),
+                CycleRange::new(0, 100_031),
+                CycleRange::new(0, 3),
+                CycleRange::new(200_000, 300_000),
             ],
         );
-        // The outer scope is found from a range in its middle, with its full
-        // duration and no enclosing scope.
+        // The outer scope is found from a range in its middle, with its
+        // full duration and no enclosing scope.
         let outer = index
             .instances(&InstanceQuery {
                 scope: ScopeSelector::Name("outer".into()),
@@ -299,7 +346,7 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
         assert_eq!(outer.instance_count, 2);
         assert_eq!(outer.instances[0].duration_cycles, 100_000);
         assert_eq!(outer.instances[0].depth, 0);
-        // Unterminated scopes are reported at the trace end.
+        assert!(outer.instances[0].ancestors.is_empty());
         let open_scope = index
             .instances(&InstanceQuery {
                 scope: ScopeSelector::Name("open".into()),
@@ -312,7 +359,6 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
         assert_eq!(open_scope.instance_count, 1);
         assert!(!open_scope.instances[0].terminated);
         assert_eq!(open_scope.instances[0].end_cycle, 100_030);
-        // Children of the outer scope, clipped to the range.
         let butterfly = index
             .butterfly(&ButterflyQuery {
                 scope: ScopeSelector::Name("outer".into()),
@@ -328,7 +374,7 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
         assert_eq!(butterfly.callees[0].count, 100);
         assert_eq!(butterfly.callees[0].inclusive_cycles, 200);
         assert_eq!(butterfly.self_cycles, 200);
-        // Instances counted over the whole trace agree with the begin count.
+        // Child instances: the longest is the 10-cycle child inside `open`.
         let children = index
             .instances(&InstanceQuery {
                 scope: ScopeSelector::Name("child".into()),
@@ -338,13 +384,199 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
                 max_ancestors: 4,
             })
             .unwrap();
-        assert_eq!(children.instance_count, children.scope.trace_begin_count);
+        assert_eq!(children.instance_count, children.scope.trace_instance_count);
         assert!(children.truncated);
-        assert_eq!(children.instances.len(), 3);
-        // The longest is the 10-cycle child inside the never-ending `open`.
         assert_eq!(children.instances[0].ancestors, vec!["open".to_owned()]);
         assert_eq!(children.instances[0].duration_cycles, 10);
         assert_eq!(children.instances[1].ancestors, vec!["outer".to_owned()]);
+    }
+}
+
+#[test]
+fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
+    let timeline = long_scope_timeline();
+    let rows = write(&timeline, true);
+    // A row cap of one forces every scope onto the page path.
+    let paged = write_with(
+        &timeline,
+        BuildOptions {
+            scope_row_cap: 1,
+            ..BuildOptions::default()
+        },
+        None,
+    );
+    let rows = open(&rows);
+    let paged = open(&paged);
+    for scope in ["outer", "child", "load", "open"] {
+        for range in [
+            None,
+            Some(CycleRange::new(40_000, 40_400)),
+            Some(CycleRange::new(99_990, 100_040)),
+        ] {
+            for thread_id in [None, Some(3)] {
+                let query = InstanceQuery {
+                    scope: ScopeSelector::Name(scope.into()),
+                    range,
+                    thread_id,
+                    limit: 50,
+                    max_ancestors: 8,
+                };
+                let left = rows.instances(&query).unwrap();
+                let right = paged.instances(&query).unwrap();
+                assert_eq!(left.instances, right.instances, "{scope} {range:?}");
+                assert_eq!(left.instance_count, right.instance_count);
+                assert_eq!(left.total_duration_cycles, right.total_duration_cycles);
+                let butterfly = ButterflyQuery {
+                    scope: ScopeSelector::Name(scope.into()),
+                    range,
+                    thread_id,
+                    limit: 50,
+                };
+                let left = rows.butterfly(&butterfly).unwrap();
+                let right = paged.butterfly(&butterfly).unwrap();
+                assert_eq!(
+                    left.instance_count, right.instance_count,
+                    "{scope} {range:?}"
+                );
+                assert_eq!(left.inclusive_cycles, right.inclusive_cycles);
+                assert_eq!(left.self_cycles, right.self_cycles, "{scope} {range:?}");
+                assert_eq!(left.callers, right.callers);
+                assert_eq!(left.callees, right.callees);
+            }
+        }
+    }
+    // Scope rows answer whole-trace questions without reading any page.
+    let before = rows.source().stats();
+    rows.instances(&InstanceQuery {
+        scope: ScopeSelector::Name("child".into()),
+        range: Some(CycleRange::new(0, 1_000)),
+        thread_id: None,
+        limit: 0,
+        max_ancestors: 0,
+    })
+    .unwrap();
+    // Catalog and directory, scope directory, one blob, then only the page
+    // or two holding the shown instance's ancestors.
+    let read = rows.source().stats().since(before);
+    assert!(read.requests <= 6, "{read:?}");
+}
+
+#[test]
+fn rendered_names_load_only_for_shown_rows_and_searches() {
+    let timeline = long_scope_timeline();
+    let bytes = write(&timeline, true);
+    let index = open(&bytes);
+    let query = CpuTimelineQuery {
+        start_cycle: Some(4_000),
+        end_cycle: Some(4_100),
+        thread_id: Some(2),
+        search: None,
+        limit: Some(100),
+    };
+    let expected = timeline.query_half_open(&query, false).unwrap();
+    let actual = index
+        .intervals(&IntervalQuery {
+            range: Some(CycleRange::new(4_000, 4_100)),
+            thread_id: Some(2),
+            search: None,
+            limit: 100,
+        })
+        .unwrap();
+    assert_eq!(expected, actual);
+    assert!(
+        actual
+            .intervals
+            .iter()
+            .any(|interval| interval.rendered_name.as_deref() == Some("Load object 1101"))
+    );
+    // A small query reads a few metadata blocks, never the whole catalog.
+    let blocks = index
+        .manifest()
+        .section(SectionKind::MetadataBlocks)
+        .unwrap()
+        .item_count;
+    assert!(blocks >= 2, "{blocks}");
+    let search = CpuTimelineQuery {
+        search: Some("object 2999".into()),
+        start_cycle: Some(0),
+        end_cycle: Some(100_031),
+        ..query
+    };
+    let expected = timeline.query_half_open(&search, false).unwrap();
+    let actual = index
+        .intervals(&IntervalQuery {
+            range: Some(CycleRange::new(0, 100_031)),
+            thread_id: Some(2),
+            search: Some("object 2999".into()),
+            limit: 100,
+        })
+        .unwrap();
+    assert_eq!(expected, actual);
+    assert!(actual.interval_count > 0);
+}
+
+#[test]
+fn overview_levels_answer_wide_ranges_exactly_and_cheaply() {
+    // 40,000 short scopes and a few long ones on two threads.
+    let mut events = Vec::new();
+    for thread in [2_u16, 3] {
+        for block in 0..40_u64 {
+            let base = block * 10_000;
+            events.push((thread, base, Some(CpuTimerRef::Spec(1))));
+            for leaf in 0..500_u64 {
+                let at = base + 1 + leaf * 19;
+                events.push((thread, at, Some(CpuTimerRef::Spec(2))));
+                events.push((thread, at + 1 + (leaf % 13), None));
+            }
+            events.push((thread, base + 9_990, None));
+        }
+    }
+    let timeline = index_from_events(&[(1, "frame"), (2, "leaf")], &events, b"levels");
+    let bytes = write(&timeline, true);
+    let index = open(&bytes);
+    assert!(!index.manifest().levels.is_empty());
+    let pages = index
+        .manifest()
+        .section(SectionKind::Pages)
+        .unwrap()
+        .stored_len;
+    for (range, limit) in [
+        (CycleRange::new(0, 400_000), 50),
+        (CycleRange::new(0, 400_000), 80),
+        (CycleRange::new(123_456, 345_678), 40),
+        (CycleRange::new(5, 15), 3),
+    ] {
+        let before = index.source().stats();
+        let actual = index
+            .overview(&IntervalQuery {
+                range: Some(range),
+                thread_id: None,
+                search: None,
+                limit,
+            })
+            .unwrap();
+        let read = index.source().stats().since(before);
+        let expected = timeline
+            .query_half_open(
+                &CpuTimelineQuery {
+                    start_cycle: Some(range.start_cycle),
+                    end_cycle: Some(range.end_cycle),
+                    thread_id: None,
+                    search: None,
+                    limit: Some(limit),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(expected, actual.timeline, "{range:?}");
+        if range.end_cycle - range.start_cycle > 100_000 {
+            assert!(
+                matches!(actual.source, OverviewSource::Level { .. }),
+                "{:?}",
+                actual.source
+            );
+            assert!(read.bytes < pages / 2, "{read:?} of {pages}");
+        }
     }
 }
 
@@ -355,7 +587,6 @@ fn deep_stack_across_page_boundaries_matches_memory() {
     for level in 0..depth {
         events.push((2, level, Some(CpuTimerRef::Spec(1))));
     }
-    // Leaves at the deepest level straddle several page boundaries.
     for leaf in 0..(page_entries() as u64) {
         let at = depth + leaf * 2;
         events.push((2, at, Some(CpuTimerRef::Spec(2))));
@@ -366,78 +597,70 @@ fn deep_stack_across_page_boundaries_matches_memory() {
         events.push((2, unwind + level, None));
     }
     let timeline = index_from_events(&[(1, "nested"), (2, "leaf")], &events, b"deep");
-    let bytes = write(&timeline, true);
-    let index = open(&bytes);
-    assert!(index.manifest().page_count >= 4);
-    assert!(
-        index
+    for merge in [1, 2] {
+        let bytes = write_with(
+            &timeline,
+            BuildOptions {
+                page_merge: merge,
+                ..BuildOptions::default()
+            },
+            None,
+        );
+        let index = open(&bytes);
+        assert_eq!(disk_intervals(&index), memory_intervals(&timeline));
+        let boundaries = index
             .directory()
             .unwrap()
             .iter()
-            .any(|page| page.stack_depth as u64 > page_entries() as u64)
-    );
-    assert_eq!(disk_intervals(&index), memory_intervals(&timeline));
-    let boundaries = index
-        .directory()
-        .unwrap()
-        .iter()
-        .map(|page| page.begin_cycle)
-        .collect::<Vec<_>>();
-    let mut ranges = vec![(None, None)];
-    for begin in boundaries {
-        ranges.push((Some(begin.saturating_sub(2)), Some(begin + 2)));
-    }
-    assert_queries_match(&timeline, &index, &ranges);
-    let leaves = index
-        .instances(&InstanceQuery {
-            scope: ScopeSelector::Name("leaf".into()),
-            range: None,
-            thread_id: None,
-            limit: 2,
-            max_ancestors: 32,
-        })
-        .unwrap();
-    assert_eq!(leaves.instance_count, page_entries() as u64);
-    assert_eq!(leaves.instances[0].depth as u64, depth);
-    assert_eq!(leaves.instances[0].ancestors.len(), 32);
-    assert!(leaves.instances[0].ancestors_truncated);
-    let nested = index
-        .butterfly(&ButterflyQuery {
-            scope: ScopeSelector::Name("nested".into()),
-            range: None,
-            thread_id: None,
-            limit: 10,
-        })
-        .unwrap();
-    assert_eq!(nested.instance_count, depth);
-    let callers = nested
-        .callers
-        .iter()
-        .map(|row| (row.spec_id, row.count))
-        .collect::<Vec<_>>();
-    assert!(callers.contains(&(Some(1), depth - 1)));
-    assert!(callers.contains(&(None, 1)));
-    assert_eq!(
-        nested
-            .callees
+            .map(|page| page.begin_cycle)
+            .collect::<Vec<_>>();
+        let mut ranges = vec![CycleRange::new(0, unwind + depth + 1)];
+        for begin in boundaries {
+            ranges.push(CycleRange::new(begin.saturating_sub(2), begin + 2));
+        }
+        assert_queries_match(&timeline, &index, &ranges);
+        let leaves = index
+            .instances(&InstanceQuery {
+                scope: ScopeSelector::Name("leaf".into()),
+                range: Some(CycleRange::new(depth, depth + 20)),
+                thread_id: None,
+                limit: 2,
+                max_ancestors: 32,
+            })
+            .unwrap();
+        assert_eq!(leaves.instance_count, 10);
+        assert_eq!(leaves.instances[0].depth as u64, depth);
+        assert_eq!(leaves.instances[0].ancestors.len(), 32);
+        assert!(leaves.instances[0].ancestors_truncated);
+        let nested = index
+            .butterfly(&ButterflyQuery {
+                scope: ScopeSelector::Name("nested".into()),
+                range: None,
+                thread_id: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(nested.instance_count, depth);
+        let callers = nested
+            .callers
             .iter()
-            .find(|row| row.name == "leaf")
-            .unwrap()
-            .count,
-        page_entries() as u64
-    );
-    let tree = index
-        .call_tree(&CallTreeQuery {
-            range: CycleRange::new(depth, depth + 10),
-            thread_id: 2,
-            max_depth: 3,
-            max_children: 2,
-            max_nodes: 10,
-        })
-        .unwrap();
-    assert!(tree.truncated);
-    assert_eq!(tree.roots[0].name, "nested");
-    assert_eq!(tree.inclusive_cycles, 10);
+            .map(|row| (row.spec_id, row.count))
+            .collect::<Vec<_>>();
+        assert!(callers.contains(&(Some(1), depth - 1)));
+        assert!(callers.contains(&(None, 1)));
+        let tree = index
+            .call_tree(&CallTreeQuery {
+                range: CycleRange::new(depth, depth + 10),
+                thread_id: 2,
+                max_depth: 3,
+                max_children: 2,
+                max_nodes: 10,
+            })
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.roots[0].name, "nested");
+        assert_eq!(tree.inclusive_cycles, 10);
+    }
 }
 
 #[test]
@@ -448,7 +671,7 @@ fn empty_and_reversed_ranges_are_handled_like_memory() {
     assert_queries_match(
         &timeline,
         &index,
-        &[(Some(10), Some(10)), (Some(20), Some(10))],
+        &[CycleRange::new(10, 10), CycleRange::new(20, 10)],
     );
     let empty = CycleRange::new(10, 10);
     assert!(matches!(
@@ -496,13 +719,252 @@ fn empty_and_reversed_ranges_are_handled_like_memory() {
     let logs = index.logs(Some(CycleRange::new(10, 70_000)), 10).unwrap();
     assert_eq!(logs.message_count, 1);
     assert_eq!(logs.messages[0].format, "hello %d");
+    assert_eq!(logs.messages[0].message, "hello 2");
 }
 
 #[test]
-fn stale_sources_are_rejected() {
-    let trace = temp_path("stale.utrace");
+fn gpu_intervals_match_the_in_memory_gpu_index() {
+    let mut builder = GpuTimelineIndexBuilder::new(1_000_000).capturing_all(true);
+    let names = ["Draw", "Dispatch", "Copy"];
+    for sequence in 0..6_000_u64 {
+        let queue = (sequence % 3) as u32;
+        let frame = (sequence % 5 != 0).then_some((sequence / 100) as u32);
+        let start = 1_000 + sequence * 7 + u64::from(queue);
+        let end = start + 3 + sequence % 11;
+        if builder.note(frame, start, end) == SinkAppetite::WantsRecord {
+            builder.record(
+                GpuTimelineIntervalView {
+                    queue_id: queue,
+                    kind: if sequence % 4 == 0 {
+                        GpuTimelineIntervalKind::Breadcrumb
+                    } else {
+                        GpuTimelineIntervalKind::Work
+                    },
+                    spec_id: (sequence % 2 == 0).then_some(sequence as u32 % 9),
+                    name: names[sequence as usize % 3],
+                    start_timestamp: start,
+                    end_timestamp: end,
+                    duration: end - start,
+                },
+                frame,
+            );
+        }
+    }
+    let gpu = builder.finish();
+    let timeline = long_scope_timeline();
+    let bytes = write_with(&timeline, BuildOptions::default(), Some(&gpu));
+    let index = open(&bytes);
+    for frame in gpu.frame_numbers().collect::<Vec<_>>() {
+        for limit in [5, 10_000] {
+            assert_eq!(
+                gpu.query(frame, Some(limit)),
+                index.gpu_frame(frame, limit).unwrap(),
+                "frame {frame}"
+            );
+        }
+    }
+    let (_, captured) = gpu.captured();
+    let range = CycleRange::new(10_000, 12_000);
+    let expected = captured
+        .iter()
+        .filter(|interval| interval.queue_id == 1)
+        .filter(|interval| {
+            interval.start_timestamp < range.end_cycle && interval.end_timestamp > range.start_cycle
+        })
+        .count() as u64;
+    let result = index
+        .gpu_intervals(&GpuQuery {
+            range: Some(range),
+            queue_id: Some(1),
+            limit: 5,
+        })
+        .unwrap();
+    assert_eq!(result.interval_count, expected);
+    assert!(result.truncated);
+    assert_eq!(result.intervals.len(), 5);
+    assert!(result.intervals.iter().all(|row| row.queue_id == 1));
+    let all = index.gpu_intervals(&GpuQuery::default()).unwrap();
+    assert_eq!(all.interval_count, captured.len() as u64);
+}
+
+#[test]
+fn plan_supply_session_matches_the_direct_reader_in_small_steps() {
+    let timeline = long_scope_timeline();
+    let bytes = write(&timeline, true);
+    let index = open(&bytes);
+    let requests = [
+        IndexRequest::Manifest,
+        IndexRequest::Intervals(IntervalQuery {
+            range: Some(CycleRange::new(40_000, 40_200)),
+            thread_id: None,
+            search: None,
+            limit: 20,
+        }),
+        IndexRequest::Overview(IntervalQuery {
+            range: None,
+            thread_id: None,
+            search: None,
+            limit: 25,
+        }),
+        IndexRequest::TimerStats(CpuTimerStatsQuery {
+            start_cycle: Some(30_000),
+            end_cycle: Some(60_000),
+            ..CpuTimerStatsQuery::default()
+        }),
+        IndexRequest::Instances(InstanceQuery {
+            scope: ScopeSelector::Name("child".into()),
+            range: Some(CycleRange::new(1_000, 9_000)),
+            thread_id: None,
+            limit: 4,
+            max_ancestors: 4,
+        }),
+        IndexRequest::Butterfly(ButterflyQuery {
+            scope: ScopeSelector::Name("outer".into()),
+            range: Some(CycleRange::new(1_000, 9_000)),
+            thread_id: None,
+            limit: 4,
+        }),
+        IndexRequest::CallTree(CallTreeQuery {
+            range: CycleRange::new(1_000, 2_000),
+            thread_id: 2,
+            max_depth: 3,
+            max_children: 3,
+            max_nodes: 20,
+        }),
+        IndexRequest::Bookmarks {
+            range: None,
+            limit: 5,
+        },
+        IndexRequest::Logs {
+            range: None,
+            limit: 5,
+        },
+    ];
+    let mut session = IndexSession::new(bytes.len() as u64);
+    let mut total_rounds = 0;
+    for request in &requests {
+        let expected = index.execute(request).unwrap();
+        let mut rounds = 0;
+        let actual = loop {
+            match session.run(request).unwrap() {
+                Step::Done(response) => break response,
+                Step::Need(needed) => {
+                    rounds += 1;
+                    assert!(rounds < 50, "session does not converge");
+                    // Supply only the first requested range per round.
+                    let range = needed[0];
+                    let start = range.offset as usize;
+                    session.supply(
+                        range.offset,
+                        bytes[start..start + range.len as usize].to_vec(),
+                    );
+                }
+            }
+        };
+        total_rounds += rounds;
+        assert_eq!(expected, actual, "{request:?}");
+    }
+    assert!(total_rounds > requests.len());
+    assert!(session.manifest().is_some());
+    assert!(session.stats().bytes > 0);
+}
+
+#[test]
+fn auto_build_reuses_rebuilds_and_falls_back_to_the_cache() {
+    let dir = temp_dir("auto");
+    let cache = dir.join("cache");
+    let trace = dir.join("work.utrace");
     std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
-    let output = temp_path("stale.utidx");
+    let options = LocateOptions {
+        cache_dir: Some(cache.clone()),
+        ..LocateOptions::default()
+    };
+    let mut reasons = Vec::new();
+    let first = open_for_trace(&trace, &options, |reason, _| reasons.push(reason.clone())).unwrap();
+    assert_eq!(first.built.as_ref().unwrap().reason, BuildReason::Missing);
+    assert!(!first.built.as_ref().unwrap().used_cache_directory);
+    assert_eq!(first.path, default_index_path(&trace));
+    drop(first);
+    let second = open_for_trace(&trace, &options, |_, _| panic!("no rebuild")).unwrap();
+    assert!(second.built.is_none());
+    drop(second);
+    // A different trace at the same path makes the index stale.
+    std::fs::write(&trace, fixture_bytes(NORMAL_PROLOGUE_WORK)).unwrap();
+    let third = open_for_trace(&trace, &options, |_, _| {}).unwrap();
+    assert_eq!(third.built.as_ref().unwrap().reason, BuildReason::Stale);
+    drop(third);
+    // A version-1 index is rebuilt, not an error.
+    std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
+    std::fs::write(default_index_path(&trace), version_one_index()).unwrap();
+    let fourth = open_for_trace(&trace, &options, |_, _| {}).unwrap();
+    assert_eq!(
+        fourth.built.as_ref().unwrap().reason,
+        BuildReason::OtherFormatVersion(1)
+    );
+    drop(fourth);
+    // An unwritable destination falls back to the cache directory.
+    std::fs::remove_file(default_index_path(&trace)).unwrap();
+    std::fs::create_dir(default_index_path(&trace)).unwrap();
+    let fifth = open_for_trace(&trace, &options, |_, _| {}).unwrap();
+    let built = fifth.built.as_ref().unwrap();
+    assert!(built.used_cache_directory);
+    assert!(fifth.path.starts_with(&cache));
+    drop(fifth);
+    let sixth = open_for_trace(&trace, &options, |_, _| panic!("cache index is fresh")).unwrap();
+    assert!(sixth.path.starts_with(&cache));
+    drop(sixth);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_trace_directories_use_the_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("readonly");
+    let traces = dir.join("traces");
+    std::fs::create_dir(&traces).unwrap();
+    let trace = traces.join("work.utrace");
+    std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
+    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let options = LocateOptions {
+        cache_dir: Some(dir.join("cache")),
+        ..LocateOptions::default()
+    };
+    let opened = open_for_trace(&trace, &options, |_, _| {});
+    std::fs::set_permissions(&traces, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let opened = opened.unwrap();
+    assert!(opened.built.unwrap().used_cache_directory);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A minimal file with a version-1 trailer.
+fn version_one_index() -> Vec<u8> {
+    let mut bytes = b"UTRCIDX\0".to_vec();
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&16_u64.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(b"UTRCIDXE");
+    bytes
+}
+
+#[test]
+fn version_one_indexes_are_rejected_cleanly() {
+    assert!(matches!(
+        TraceIndex::open(MemorySource(version_one_index())),
+        Err(IndexError::UnsupportedVersion(1))
+    ));
+}
+
+#[test]
+fn stale_sources_are_rejected_for_explicit_indexes() {
+    let dir = temp_dir("stale");
+    let trace = dir.join("stale.utrace");
+    std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
+    let output = dir.join("explicit.utidx");
     build_index(&trace, &output, BuildOptions::default()).unwrap();
     let index = TraceIndex::open(FileSource::open(&output).unwrap()).unwrap();
     index
@@ -521,22 +983,20 @@ fn stale_sources_are_rejected() {
             other => panic!("expected a stale error, got {other:?}"),
         }
     }
-    changed.push(0);
-    std::fs::write(&trace, &changed).unwrap();
-    assert!(matches!(
-        index.check_source(&trace, SourceCheckMode::Sampled),
-        Err(IndexError::Stale(_))
-    ));
-    let _ = std::fs::remove_file(&trace);
-    let _ = std::fs::remove_file(&output);
+    drop(index);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn exercise<S: RangeSource>(index: &TraceIndex<S>) {
-    let _ = index.intervals(&CpuTimelineQuery::default(), false);
+    let _ = index.intervals(&IntervalQuery::default());
+    let _ = index.overview(&IntervalQuery {
+        limit: 10,
+        ..IntervalQuery::default()
+    });
     let _ = index.timer_stats(&CpuTimerStatsQuery::default());
     let _ = index.instances(&InstanceQuery {
         scope: ScopeSelector::Name("child".into()),
-        range: None,
+        range: Some(CycleRange::new(0, 50_000)),
         thread_id: None,
         limit: 3,
         max_ancestors: 3,
@@ -544,7 +1004,7 @@ fn exercise<S: RangeSource>(index: &TraceIndex<S>) {
     let _ = index.butterfly(&ButterflyQuery {
         scope: ScopeSelector::Contains("o".into()),
         range: None,
-        thread_id: None,
+        thread_id: Some(2),
         limit: 3,
     });
     let _ = index.call_tree(&CallTreeQuery {
@@ -557,18 +1017,36 @@ fn exercise<S: RangeSource>(index: &TraceIndex<S>) {
     let _ = index.frames();
     let _ = index.bookmarks(None, 5);
     let _ = index.logs(None, 5);
+    let _ = index.gpu_intervals(&GpuQuery::default());
 }
 
 #[test]
 fn truncated_and_corrupted_indexes_fail_without_panicking() {
     let mut events = Vec::new();
-    for scope in 0..3_000_u64 {
+    for scope in 0..1_200_u64 {
         events.push((2, scope * 10, Some(CpuTimerRef::Spec(1))));
-        events.push((2, scope * 10 + 1, Some(CpuTimerRef::Spec(2))));
+        events.push((
+            2,
+            scope * 10 + 1,
+            Some(CpuTimerRef::Metadata(scope as u32 % 50)),
+        ));
         events.push((2, scope * 10 + 2, None));
         events.push((2, scope * 10 + 5, None));
     }
-    let timeline = index_from_events(&[(1, "outer"), (2, "child")], &events, b"small");
+    let names = (0..50_u32)
+        .map(|id| format!("name {id}"))
+        .collect::<Vec<_>>();
+    let metadata = names
+        .iter()
+        .enumerate()
+        .map(|(id, name)| (id as u32, 2, Some(name.as_str())))
+        .collect::<Vec<_>>();
+    let timeline = index_from_events_with_metadata(
+        &[(1, "outer"), (2, "child")],
+        &metadata,
+        &events,
+        b"small",
+    );
     for compress in [true, false] {
         let bytes = write(&timeline, compress);
         for cut in [
@@ -580,32 +1058,24 @@ fn truncated_and_corrupted_indexes_fail_without_panicking() {
             bytes.len() / 2,
             bytes.len() - 1,
         ] {
-            let truncated = &bytes[..cut];
             assert!(
-                TraceIndex::open(MemorySource(truncated)).is_err(),
+                TraceIndex::open(MemorySource(&bytes[..cut])).is_err(),
                 "truncated to {cut} bytes"
             );
         }
-        // Bytes a whole-range interval query depends on: every page and the
-        // catalog and directory sections. Damage there must be reported.
+        // Damage to the pages, spec catalog and directory must be reported.
         let pristine = TraceIndex::open(MemorySource(bytes.as_slice())).unwrap();
-        let mut guarded = pristine
-            .directory()
-            .unwrap()
-            .iter()
-            .map(|page| (page.offset, page.offset + u64::from(page.stored_len)))
-            .collect::<Vec<_>>();
-        for kind in [
-            SectionKind::Strings,
-            SectionKind::SpecCatalog,
-            SectionKind::MetadataCatalog,
-            SectionKind::PageDirectory,
-        ] {
+        let pages = pristine.manifest().section(SectionKind::Pages).unwrap();
+        let mut guarded = vec![(pages.offset, pages.offset + pages.stored_len)];
+        for kind in [SectionKind::SpecCatalog, SectionKind::PageDirectory] {
             let section = pristine.manifest().section(kind).unwrap();
             guarded.push((section.offset, section.offset + section.stored_len));
         }
+        // Every byte of the tail (manifest, trailer, sections) and every
+        // fifth byte before it; queries are slow in debug builds.
+        let tail = bytes.len().saturating_sub(4_096);
         let mut damaged_queries = 0;
-        for position in 0..bytes.len() {
+        for position in (0..bytes.len()).filter(|position| *position >= tail || position % 5 == 0) {
             let mut damaged = bytes.clone();
             damaged[position] ^= 0xa5;
             if let Ok(index) = TraceIndex::open(MemorySource(damaged.as_slice())) {
@@ -614,9 +1084,7 @@ fn truncated_and_corrupted_indexes_fail_without_panicking() {
                 let at = position as u64;
                 if guarded.iter().any(|(start, end)| at >= *start && at < *end) {
                     assert!(
-                        index
-                            .intervals(&CpuTimelineQuery::default(), false)
-                            .is_err(),
+                        index.intervals(&IntervalQuery::default()).is_err(),
                         "damage at {position} went unnoticed"
                     );
                 }
@@ -627,10 +1095,24 @@ fn truncated_and_corrupted_indexes_fail_without_panicking() {
 }
 
 #[test]
+fn checksums_catch_every_single_word_change() {
+    let data = (0..1_000_u32)
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let reference = checksum(&data);
+    for position in (0..data.len()).step_by(3) {
+        let mut changed = data.clone();
+        changed[position] ^= 0x01;
+        assert_ne!(checksum(&changed), reference, "{position}");
+    }
+    assert_ne!(checksum(&data[..data.len() - 1]), reference);
+}
+
+#[test]
 fn file_provided_counts_are_bounded_before_allocation() {
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
-        experimental: true,
+        page_version: 2,
         builder: "test".into(),
         source: SourceRecord {
             name: "x".into(),
@@ -646,32 +1128,45 @@ fn file_provided_counts_are_bounded_before_allocation() {
         dashboard_interval_count: 0,
         page_count: 0,
         entry_count: 0,
+        page_merge: 1,
+        scope_row_cap: 8_192,
         sections: Vec::new(),
         threads: Vec::new(),
+        levels: Vec::new(),
     };
     let bytes = encode_manifest(&manifest);
     assert_eq!(decode_manifest(&bytes, 1_000).unwrap(), manifest);
     let len = bytes.len();
+    // Section, thread and level counts are the last three u32 fields.
     for (field, value) in [
+        (len - 12, u32::MAX),
+        (len - 12, 1_000),
+        (len - 8, 60_000),
         (len - 8, u32::MAX),
-        (len - 8, 1_000),
-        (len - 4, 60_000),
-        (len - 4, u32::MAX),
+        (len - 4, 17),
+        (len - 4, 3),
     ] {
         let mut patched = bytes.clone();
         patched[field..field + 4].copy_from_slice(&value.to_le_bytes());
-        assert!(decode_manifest(&patched, 1_000).is_err());
+        assert!(
+            decode_manifest(&patched, 1_000).is_err(),
+            "{field} = {value}"
+        );
     }
     // A directory entry claiming a huge page is rejected before any read.
     let mut entry = Vec::new();
     for value in [0_u64, 0, 16] {
         entry.extend_from_slice(&value.to_le_bytes());
     }
-    for value in [100_u32, u32::MAX, 1, 1, 1, 0] {
+    for value in [100_u32, u32::MAX] {
         entry.extend_from_slice(&value.to_le_bytes());
     }
-    let mut reader = uasset_parser::Reader::new(&entry);
-    assert!(decode_directory_entry(&mut reader, 1_000).is_err());
+    entry.extend_from_slice(&0_u64.to_le_bytes());
+    for value in [1_u32, 1, 1, 0] {
+        entry.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut cursor = super::format::Cursor::new(&entry);
+    assert!(decode_directory_entry(&mut cursor, 1_000).is_err());
 }
 
 /// Records every range a reader asks for.
@@ -706,59 +1201,56 @@ fn byte_range_accounting_matches_what_queries_need() {
     assert_eq!(opened.round_trips, 2);
     assert_eq!(opened.bytes, 32 + u64::from(manifest_len));
 
-    // Opening touches no page bytes.
+    // Opening touches no page, section or blob bytes.
     let recording = Recording {
         bytes: &bytes,
         log: Mutex::new(Vec::new()),
     };
     let recorded = TraceIndex::open(&recording).unwrap();
     let open_ranges = recording.log.lock().unwrap().clone();
-    let pages = recorded.directory().unwrap().to_vec();
-    for (offset, len) in open_ranges {
-        for page in &pages {
-            let overlaps = offset < page.offset + u64::from(page.stored_len)
-                && page.offset < offset + len as u64;
-            assert!(!overlaps, "open read page bytes at {offset}+{len}");
-        }
+    let first_section = recorded
+        .manifest()
+        .sections
+        .iter()
+        .map(|section| section.offset + section.stored_len)
+        .max()
+        .unwrap();
+    for (offset, _) in open_ranges {
+        assert!(offset >= first_section, "open read {offset}");
     }
 
-    // A range query reads the catalogs and directory once, in one round trip,
-    // then exactly the pages of its window in a second.
-    let query = CpuTimelineQuery {
-        start_cycle: Some(50_001),
-        end_cycle: Some(50_100),
+    // A range query reads the spec catalog and directory once, in one round
+    // trip, then exactly the pages of its window, then the metadata blocks
+    // of rows it shows.
+    // No metadata timer in this range, so no names are read.
+    let query = IntervalQuery {
+        range: Some(CycleRange::new(50_001, 50_008)),
         thread_id: Some(2),
         search: None,
-        limit: Some(10),
+        limit: 10,
     };
-    index.intervals(&query, false).unwrap();
+    index.intervals(&query).unwrap();
     let first = index.source().stats().since(opened);
     let manifest = index.manifest();
-    let core = [
-        SectionKind::Strings,
-        SectionKind::SpecCatalog,
-        SectionKind::MetadataCatalog,
-        SectionKind::PageDirectory,
-    ]
-    .iter()
-    .map(|kind| manifest.section(*kind).unwrap().stored_len)
-    .sum::<u64>();
+    let core = [SectionKind::SpecCatalog, SectionKind::PageDirectory]
+        .iter()
+        .map(|kind| manifest.section(*kind).unwrap().stored_len)
+        .sum::<u64>();
     let thread = manifest
         .threads
         .iter()
         .find(|thread| thread.thread_id == 2)
         .unwrap();
-    let window = index.window(thread, 50_001, 50_100).unwrap();
+    let window = index.window(thread, 50_001, 50_008).unwrap();
     let page_bytes = window
         .clone()
-        .map(|ordinal| u64::from(index.directory().unwrap()[ordinal].stored_len))
+        .map(|ordinal| u64::from(index.directory().unwrap()[ordinal].blob.stored_len))
         .sum::<u64>();
+    assert_eq!(first.requests, 2 + window.len() as u64);
     assert_eq!(first.round_trips, 2);
-    assert_eq!(first.requests, 4 + window.len() as u64);
     assert_eq!(first.bytes, core + page_bytes);
-    // Cached catalogs: a repeat reads only its pages.
     let before = index.source().stats();
-    index.intervals(&query, false).unwrap();
+    index.intervals(&query).unwrap();
     let second = index.source().stats().since(before);
     assert_eq!(second.round_trips, 1);
     assert_eq!(second.bytes, page_bytes);

@@ -7,6 +7,7 @@ use std::process::Command;
 use serde_json::Value;
 
 const COMPARISON_WORK: &str = include_str!("fixtures/tiny/comparison-work.utrace.hex");
+const NORMAL_PROLOGUE_WORK: &str = include_str!("fixtures/tiny/normal-prologue-work.utrace.hex");
 
 fn fixture_bytes(hex: &str) -> Vec<u8> {
     let digits = hex
@@ -57,16 +58,36 @@ fn builds_queries_and_detects_stale_or_damaged_indexes() {
     std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
     let trace_arg = path(&trace);
 
-    let built = json(&["utrace", "index", "build", trace_arg, "--format", "json"]);
-    assert_eq!(built["result"]["completed_scope_count"], 3);
-    assert_eq!(built["result"]["dashboard_interval_count"], 3);
-    let index = directory.join("work.utrace.utidx");
-    assert!(index.is_file());
-
-    let info = json(&["utrace", "index", "info", trace_arg, "--format", "json"]);
-    assert_eq!(info["result"]["experimental"], true);
+    // The first query on a trace builds its index and says so on stderr.
+    let (code, stdout, stderr) =
+        uasset(&["utrace", "index", "info", trace_arg, "--format", "json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("building index"), "{stderr}");
+    let info: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(info["result"]["format_version"], 2);
+    assert_eq!(info["built"]["reason"]["kind"], "missing");
     assert_eq!(info["source_check"]["mode"], "sampled");
     assert_eq!(info["io"]["query"]["requests"], 0);
+    let index = directory.join("work.utrace.utidx");
+    assert!(index.is_file());
+    // The next one reuses it silently.
+    let (code, _, stderr) = uasset(&["utrace", "index", "frames", trace_arg]);
+    assert_eq!(code, 0);
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let explicit = directory.join("explicit.utidx");
+    let built = json(&[
+        "utrace",
+        "index",
+        "build",
+        trace_arg,
+        "-o",
+        path(&explicit),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(built["result"]["completed_scope_count"], 3);
+    assert_eq!(built["result"]["dashboard_interval_count"], 3);
 
     let frame = json(&[
         "utrace",
@@ -142,11 +163,30 @@ fn builds_queries_and_detects_stale_or_damaged_indexes() {
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains("PASSED"));
 
-    // Changing the trace makes every query fail with exit code 8.
-    let mut changed = fixture_bytes(COMPARISON_WORK);
-    changed[100] ^= 1;
-    std::fs::write(&trace, &changed).unwrap();
-    let (code, _, stderr) = uasset(&["utrace", "index", "frames", trace_arg, "--format", "json"]);
+    for command in ["digest", "dashboard", "inventory"] {
+        let (code, stdout, stderr) = uasset(&["utrace", "index", command, trace_arg]);
+        assert_eq!(code, 0, "{command}: {stderr}");
+        let _: Value = serde_json::from_str(&stdout).unwrap();
+    }
+    let overview = json(&["utrace", "index", "overview", trace_arg, "--format", "json"]);
+    assert_eq!(overview["result"]["interval_count"], 3);
+
+    // A different trace at the same path: the trace target is rebuilt ...
+    std::fs::write(&trace, fixture_bytes(NORMAL_PROLOGUE_WORK)).unwrap();
+    let (code, _, stderr) = uasset(&["utrace", "index", "frames", trace_arg]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("stale"), "{stderr}");
+    // ... but an explicit index is never rebuilt: exit code 8.
+    let (code, _, stderr) = uasset(&[
+        "utrace",
+        "index",
+        "frames",
+        trace_arg,
+        "--index",
+        path(&explicit),
+        "--format",
+        "json",
+    ]);
     assert_eq!(code, 8, "{stderr}");
     let error: Value = serde_json::from_str(&stderr).unwrap();
     assert_eq!(error["kind"], "stale");
@@ -203,5 +243,5 @@ fn rejects_incomplete_index_commands() {
     }
     let (code, stdout, _) = uasset(&["utrace", "index", "--help"]);
     assert_eq!(code, 0);
-    assert!(stdout.contains("EXPERIMENTAL"));
+    assert!(stdout.contains("just works"));
 }

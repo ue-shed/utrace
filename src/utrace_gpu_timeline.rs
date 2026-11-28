@@ -69,14 +69,39 @@ struct StoredGpuFrame {
     intervals: Vec<StoredGpuInterval>,
 }
 
+/// One GPU interval kept by a capture-all builder, in record order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapturedGpuInterval {
+    pub(crate) queue_id: u32,
+    pub(crate) kind: GpuTimelineIntervalKind,
+    pub(crate) spec_id: Option<u32>,
+    pub(crate) name_id: u32,
+    pub(crate) start_timestamp: u64,
+    pub(crate) end_timestamp: u64,
+    pub(crate) duration: u64,
+    /// GPU frame active on the queue when the interval was recorded.
+    pub(crate) frame: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuTimelineMemoryIndex {
     globally_truncated: bool,
     strings: Vec<String>,
     frames: BTreeMap<u32, StoredGpuFrame>,
+    captured: Vec<CapturedGpuInterval>,
 }
 
 impl GpuTimelineMemoryIndex {
+    /// Interned names and every interval, when built with `capturing_all`.
+    pub(crate) fn captured(&self) -> (&[String], &[CapturedGpuInterval]) {
+        (&self.strings, &self.captured)
+    }
+
+    /// Frame numbers this bounded index holds.
+    pub(crate) fn frame_numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.frames.keys().copied()
+    }
+
     #[must_use]
     pub fn query(&self, frame_number: u32, limit: Option<usize>) -> GpuTimelineDashboard {
         let limit = limit.unwrap_or(500).clamp(1, MAX_GPU_QUERY_INTERVALS);
@@ -115,6 +140,10 @@ impl GpuTimelineMemoryIndex {
 }
 
 pub(crate) struct GpuTimelineIndexBuilder {
+    /// Also keep every interval, in or out of a frame and beyond the cap.
+    captured: Option<Vec<CapturedGpuInterval>>,
+    /// Whether the frame index accepted the interval last noted.
+    frame_accepted: bool,
     max_intervals: usize,
     indexed_intervals: usize,
     globally_truncated: bool,
@@ -126,6 +155,8 @@ pub(crate) struct GpuTimelineIndexBuilder {
 impl GpuTimelineIndexBuilder {
     pub(crate) fn new(max_intervals: usize) -> Self {
         Self {
+            captured: None,
+            frame_accepted: false,
             max_intervals,
             indexed_intervals: 0,
             globally_truncated: false,
@@ -135,11 +166,18 @@ impl GpuTimelineIndexBuilder {
         }
     }
 
+    #[must_use]
+    pub(crate) fn capturing_all(mut self, capture: bool) -> Self {
+        self.captured = capture.then(Vec::new);
+        self
+    }
+
     pub(crate) fn finish(self) -> GpuTimelineMemoryIndex {
         GpuTimelineMemoryIndex {
             globally_truncated: self.globally_truncated,
             strings: self.strings,
             frames: self.frames,
+            captured: self.captured.unwrap_or_default(),
         }
     }
 
@@ -156,6 +194,43 @@ impl GpuTimelineIndexBuilder {
 
 impl GpuTimelineSink for GpuTimelineIndexBuilder {
     fn note(
+        &mut self,
+        active_frame: Option<u32>,
+        start_timestamp: u64,
+        end_timestamp: u64,
+    ) -> SinkAppetite {
+        let appetite = self.frame_appetite(active_frame, start_timestamp, end_timestamp);
+        self.frame_accepted = appetite == SinkAppetite::WantsRecord;
+        if self.captured.is_some() {
+            SinkAppetite::WantsRecord
+        } else {
+            appetite
+        }
+    }
+
+    fn record(&mut self, interval: GpuTimelineIntervalView<'_>, active_frame: Option<u32>) {
+        let name_id = self.intern(interval.name);
+        if let Some(captured) = self.captured.as_mut() {
+            captured.push(CapturedGpuInterval {
+                queue_id: interval.queue_id,
+                kind: interval.kind,
+                spec_id: interval.spec_id,
+                name_id,
+                start_timestamp: interval.start_timestamp,
+                end_timestamp: interval.end_timestamp,
+                duration: interval.duration,
+                frame: active_frame,
+            });
+        }
+        if !self.frame_accepted {
+            return;
+        }
+        self.record_in_frame(interval, active_frame, name_id);
+    }
+}
+
+impl GpuTimelineIndexBuilder {
+    fn frame_appetite(
         &mut self,
         active_frame: Option<u32>,
         start_timestamp: u64,
@@ -188,9 +263,13 @@ impl GpuTimelineSink for GpuTimelineIndexBuilder {
         SinkAppetite::WantsRecord
     }
 
-    fn record(&mut self, interval: GpuTimelineIntervalView<'_>, active_frame: Option<u32>) {
+    fn record_in_frame(
+        &mut self,
+        interval: GpuTimelineIntervalView<'_>,
+        active_frame: Option<u32>,
+        name_id: u32,
+    ) {
         let frame_number = active_frame.expect("GPU sink requested a record without a frame");
-        let name_id = self.intern(interval.name);
         self.frames
             .get_mut(&frame_number)
             .expect("GPU sink frame was registered by note")

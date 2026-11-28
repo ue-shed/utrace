@@ -1,12 +1,15 @@
-//! Bridge between the in-memory monotonic timeline and the experimental
-//! on-disk trace index (`crate::utrace_index`).
+//! Bridge between the in-memory monotonic timeline and the on-disk trace
+//! index (`crate::utrace_index`).
 //!
-//! The on-disk pages are the same encoded page columns the browser session
-//! keeps in memory. Reading a subset of pages back yields ordinary [`Page`]
-//! values, so disk queries run the exact range query and timer aggregation
-//! code used in memory over only the pages they loaded.
+//! On-disk pages carry the same encoded page columns the browser session
+//! keeps in memory, plus the scope each metadata timer on the page resolves
+//! to. Reading a subset of pages back yields ordinary [`Page`] values, so
+//! disk queries run the exact range query and timer aggregation code used in
+//! memory over only the pages they loaded, without the metadata catalog.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Borrow;
+
+use rustc_hash::FxHashMap;
 use uasset_parser::{ArchiveLimits, Reader};
 
 use super::{
@@ -18,12 +21,16 @@ use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult};
 use crate::utrace_timeline::{CpuTimelineIndexInfo, TimelineIndexError};
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
 
+/// Version of the page body layout, stored in every page.
+pub(crate) const PAGE_FORMAT_VERSION: u8 = 2;
 /// Upper bound on entries in one stored page. Pages normally hold 8192
-/// entries; deep stacks can extend a page to at least its checkpoint depth.
+/// entries (or a small multiple when merged); deep stacks can extend a page
+/// to at least its checkpoint depth.
 pub(crate) const MAX_PAGE_ENTRIES: u32 = 1 << 22;
 /// Upper bound on the open stack saved at the start of one page.
 pub(crate) const MAX_PAGE_STACK_DEPTH: u32 = 1 << 20;
-const PAGE_BODY_FIXED_BYTES: usize = 20;
+/// Spec id of a metadata timer whose metadata record is missing.
+pub(crate) const UNRESOLVED_SPEC: u32 = u32::MAX;
 
 /// Errors from decoding one stored page body.
 #[derive(Debug)]
@@ -47,7 +54,7 @@ pub(crate) struct ThreadExport<'a> {
     pub(crate) pages: &'a [Page],
 }
 
-/// Summary of one page needed by the directory and scope postings.
+/// Summary of one page needed by the directory.
 pub(crate) struct PageFacts {
     pub(crate) begin_cycle: u64,
     pub(crate) end_cycle: u64,
@@ -67,25 +74,25 @@ impl<'a> TimelineExport<'a> {
         &self.index.info
     }
 
-    pub(crate) fn strings(&self) -> &'a [u8] {
-        &self.index.strings
-    }
-
-    /// `(id, name offset, name length)` sorted by id.
-    pub(crate) fn specs(&self) -> impl Iterator<Item = (u32, u32, u32)> + 'a {
+    /// `(id, name)` sorted by id.
+    pub(crate) fn specs(&self) -> impl Iterator<Item = (u32, &'a str)> + 'a {
+        let strings = &self.index.strings;
         self.index
             .specs
             .iter()
-            .map(|spec| (spec.id, spec.name.offset, spec.name.len))
+            .map(move |spec| (spec.id, text_at(strings, spec.name).unwrap_or_default()))
     }
 
     /// `(id, spec id, rendered name)` sorted by id.
-    pub(crate) fn metadata(&self) -> impl Iterator<Item = (u32, u32, Option<(u32, u32)>)> + 'a {
-        self.index.metadata.iter().map(|metadata| {
+    pub(crate) fn metadata(&self) -> impl Iterator<Item = (u32, u32, Option<&'a str>)> + 'a {
+        let strings = &self.index.strings;
+        self.index.metadata.iter().map(move |metadata| {
             (
                 metadata.id,
                 metadata.spec_id,
-                metadata.rendered_name.map(|name| (name.offset, name.len)),
+                metadata
+                    .rendered_name
+                    .and_then(|name| text_at(strings, name)),
             )
         })
     }
@@ -107,10 +114,42 @@ impl<'a> TimelineExport<'a> {
     }
 
     /// Resolve a timer to the spec id its catalog record names. Unresolved
-    /// metadata maps to `u32::MAX`, matching in-memory query output.
+    /// metadata maps to [`UNRESOLVED_SPEC`], matching in-memory query output.
     pub(crate) fn resolve_spec(&self, timer: CpuTimerRef) -> u32 {
-        self.index.view().resolve_timer(timer).spec_id
+        match timer {
+            CpuTimerRef::Spec(id) => id,
+            CpuTimerRef::Metadata(id) => self
+                .index
+                .metadata
+                .binary_search_by_key(&id, |row| row.id)
+                .map_or(UNRESOLVED_SPEC, |index| self.index.metadata[index].spec_id),
+        }
     }
+}
+
+/// Merge runs of `factor` consecutive pages of one thread into one page, to
+/// store larger pages than the in-memory timeline uses.
+pub(crate) fn merge_pages(pages: &[Page], factor: usize) -> Vec<Page> {
+    if factor <= 1 {
+        return pages.to_vec();
+    }
+    pages
+        .chunks(factor)
+        .map(|chunk| {
+            let mut merged = Page::new(chunk[0].begin_cycle, &chunk[0].initial_stack);
+            for page in chunk {
+                page.for_each_entry(|_, cycle, timer| {
+                    match timer {
+                        Some(timer) => merged.append_begin(cycle, timer),
+                        None => merged.append_end(cycle),
+                    }
+                    true
+                });
+            }
+            merged.encode();
+            merged
+        })
+        .collect()
 }
 
 /// Facts the directory stores about a page.
@@ -119,11 +158,6 @@ pub(crate) fn page_facts(page: &Page) -> Result<PageFacts, PageDecodeError> {
         .ok()
         .filter(|count| *count <= MAX_PAGE_ENTRIES)
         .ok_or_else(|| PageDecodeError("page entry count exceeds the format limit".into()))?;
-    let begin_count = page
-        .begin_bits
-        .iter()
-        .map(|word| word.count_ones())
-        .sum::<u32>();
     let stack_depth = u32::try_from(page.initial_stack.len())
         .ok()
         .filter(|depth| *depth <= MAX_PAGE_STACK_DEPTH)
@@ -132,12 +166,13 @@ pub(crate) fn page_facts(page: &Page) -> Result<PageFacts, PageDecodeError> {
         begin_cycle: page.begin_cycle,
         end_cycle: page.end_cycle,
         entry_count,
-        begin_count,
+        begin_count: begin_count(page),
         stack_depth,
     })
 }
 
-/// Timers open at the page start followed by every timer begun in it.
+/// Timers open at the page start (`false`) followed by every timer begun in
+/// it (`true`).
 pub(crate) fn for_each_page_timer(page: &Page, mut visit: impl FnMut(CpuTimerRef, bool)) {
     for open in &page.initial_stack {
         visit(open.timer, false);
@@ -150,8 +185,18 @@ pub(crate) fn for_each_page_timer(page: &Page, mut visit: impl FnMut(CpuTimerRef
     });
 }
 
-/// Serialize a page body. Begin and end cycles live in the directory.
-pub(crate) fn encode_page_body(page: &Page, out: &mut Vec<u8>) {
+fn begin_count(page: &Page) -> u32 {
+    page.begin_bits.iter().map(|word| word.count_ones()).sum()
+}
+
+/// Serialize a page body (layout version [`PAGE_FORMAT_VERSION`]). Begin
+/// and end cycles live in the directory. Every metadata timer on the page,
+/// open at its start or begun in it, is stored with the spec it resolves to.
+pub(crate) fn encode_page_body(
+    page: &Page,
+    resolve: impl Fn(CpuTimerRef) -> u32,
+    out: &mut Vec<u8>,
+) {
     let encoded;
     let page = if matches!(page.columns, PageColumns::Encoded { .. }) {
         page
@@ -169,22 +214,42 @@ pub(crate) fn encode_page_body(page: &Page, out: &mut Vec<u8>) {
     else {
         unreachable!("page columns were encoded above");
     };
-    let begin_count = page
-        .begin_bits
+    let mut pairs = page
+        .initial_stack
         .iter()
-        .map(|word| word.count_ones())
-        .sum::<u32>();
+        .map(|open| open.timer)
+        .filter_map(|timer| match timer {
+            CpuTimerRef::Metadata(id) => Some((id, resolve(timer))),
+            CpuTimerRef::Spec(_) => None,
+        })
+        .collect::<Vec<_>>();
+    page.for_each_entry(|_, _, timer| {
+        if let Some(timer @ CpuTimerRef::Metadata(id)) = timer {
+            pairs.push((id, resolve(timer)));
+        }
+        true
+    });
+    pairs.sort_unstable();
+    pairs.dedup_by_key(|pair| pair.0);
     let u32_of = |value: usize| u32::try_from(value).expect("page sizes are bounded by facts");
+    out.push(PAGE_FORMAT_VERSION);
     out.extend_from_slice(&u32_of(*entry_count).to_le_bytes());
-    out.extend_from_slice(&begin_count.to_le_bytes());
+    out.extend_from_slice(&begin_count(page).to_le_bytes());
     out.extend_from_slice(&u32_of(page.initial_stack.len()).to_le_bytes());
     out.extend_from_slice(&u32_of(cycles.len()).to_le_bytes());
     out.extend_from_slice(&u32_of(timer_ids.len()).to_le_bytes());
+    out.extend_from_slice(&u32_of(pairs.len()).to_le_bytes());
     let mut previous = 0_u64;
     for open in &page.initial_stack {
         append_varint(out, zigzag_delta(open.start_cycle, previous));
         previous = open.start_cycle;
         append_varint(out, timer_tag(open.timer));
+    }
+    let mut previous = 0_u32;
+    for (metadata_id, spec_id) in &pairs {
+        append_varint(out, u64::from(metadata_id - previous));
+        previous = *metadata_id;
+        append_varint(out, u64::from(*spec_id));
     }
     for word in &page.begin_bits {
         out.extend_from_slice(&word.to_le_bytes());
@@ -196,33 +261,50 @@ pub(crate) fn encode_page_body(page: &Page, out: &mut Vec<u8>) {
     out.extend_from_slice(timer_ids);
 }
 
-/// Decode a page body read back from disk. Every count is validated against
-/// the format limits and the remaining body bytes before allocating.
+/// A page read back from disk with the metadata it resolves.
+pub(crate) struct DiskPage {
+    pub(crate) page: Page,
+    /// `(metadata id, spec id)` for every metadata timer on the page.
+    pub(crate) metadata: Vec<(u32, u32)>,
+}
+
+const PAGE_HEADER_BYTES: usize = 25;
+
+/// Decode a page body. Every count is validated against the format limits
+/// and the remaining body bytes before allocating.
 pub(crate) fn decode_page_body(
     body: &[u8],
     begin_cycle: u64,
     end_cycle: u64,
-) -> Result<Page, PageDecodeError> {
+) -> Result<DiskPage, PageDecodeError> {
     let limits = ArchiveLimits {
         max_array_elements: MAX_PAGE_ENTRIES as usize,
         max_string_code_units: 0,
-        max_allocation_bytes: body.len().max(PAGE_BODY_FIXED_BYTES) * 16,
+        max_allocation_bytes: body.len().max(PAGE_HEADER_BYTES) * 16,
     };
     let mut reader = Reader::with_limits(body, limits);
+    let version = reader.read_u8("Page.Version")?;
+    if version != PAGE_FORMAT_VERSION {
+        return Err(PageDecodeError(format!(
+            "page layout version {version} is not supported"
+        )));
+    }
     let entry_count = reader.read_u32("Page.EntryCount")?;
     let begin_count = reader.read_u32("Page.BeginCount")?;
     let stack_depth = reader.read_u32("Page.StackDepth")?;
     let cycles_len = reader.read_u32("Page.CyclesLen")? as usize;
     let timer_ids_len = reader.read_u32("Page.TimerIdsLen")? as usize;
+    let pair_count = reader.read_u32("Page.MetadataCount")?;
     if entry_count > MAX_PAGE_ENTRIES
         || begin_count > entry_count
         || stack_depth > MAX_PAGE_STACK_DEPTH
+        || pair_count > begin_count.saturating_add(stack_depth)
     {
         return Err(PageDecodeError(
             "page counts exceed the format limits".into(),
         ));
     }
-    // Each stack entry needs at least two varint bytes.
+    // Each stack entry and metadata pair needs at least two varint bytes.
     let stack_capacity =
         reader.checked_vec_capacity::<OpenScope>(stack_depth as usize, 2, "Page.Stack")?;
     let mut initial_stack = Vec::with_capacity(stack_capacity);
@@ -232,6 +314,23 @@ pub(crate) fn decode_page_body(
         previous = start_cycle;
         let timer = timer_from_tag(read_reader_varint(&mut reader)?)?;
         initial_stack.push(OpenScope { start_cycle, timer });
+    }
+    let pair_capacity =
+        reader.checked_vec_capacity::<(u32, u32)>(pair_count as usize, 2, "Page.Metadata")?;
+    let mut metadata = Vec::with_capacity(pair_capacity);
+    let mut previous = 0_u32;
+    for _ in 0..pair_count {
+        let id = u32::try_from(read_reader_varint(&mut reader)?)
+            .ok()
+            .and_then(|delta| previous.checked_add(delta))
+            .ok_or_else(|| PageDecodeError("page metadata id overflows".into()))?;
+        let spec = u32::try_from(read_reader_varint(&mut reader)?)
+            .map_err(|_| PageDecodeError("page metadata spec overflows".into()))?;
+        if !metadata.is_empty() && id <= previous {
+            return Err(PageDecodeError("page metadata ids are not sorted".into()));
+        }
+        previous = id;
+        metadata.push((id, spec));
     }
     let begin_words = (entry_count as usize).div_ceil(64);
     let metadata_words = (begin_count as usize).div_ceil(64);
@@ -247,17 +346,20 @@ pub(crate) fn decode_page_body(
     if reader.remaining() != 0 {
         return Err(PageDecodeError("page body has trailing bytes".into()));
     }
-    Ok(Page {
-        begin_cycle,
-        end_cycle,
-        initial_stack,
-        begin_bits,
-        metadata_bits,
-        columns: PageColumns::Encoded {
-            entry_count: entry_count as usize,
-            cycles,
-            timer_ids,
+    Ok(DiskPage {
+        page: Page {
+            begin_cycle,
+            end_cycle,
+            initial_stack,
+            begin_bits,
+            metadata_bits,
+            columns: PageColumns::Encoded {
+                entry_count: entry_count as usize,
+                cycles,
+                timer_ids,
+            },
         },
+        metadata,
     })
 }
 
@@ -288,16 +390,16 @@ fn read_reader_varint(reader: &mut Reader<'_>) -> Result<u64, PageDecodeError> {
     ))
 }
 
-fn timer_tag(timer: CpuTimerRef) -> u64 {
+/// `id << 1 | is_metadata`.
+pub(crate) fn timer_tag(timer: CpuTimerRef) -> u64 {
     match timer {
         CpuTimerRef::Spec(id) => u64::from(id) << 1,
         CpuTimerRef::Metadata(id) => (u64::from(id) << 1) | 1,
     }
 }
 
-fn timer_from_tag(tag: u64) -> Result<CpuTimerRef, PageDecodeError> {
-    let id = u32::try_from(tag >> 1)
-        .map_err(|_| PageDecodeError("page stack timer id exceeds u32".into()))?;
+pub(crate) fn timer_from_tag(tag: u64) -> Result<CpuTimerRef, PageDecodeError> {
+    let id = u32::try_from(tag >> 1).map_err(|_| PageDecodeError("timer id exceeds u32".into()))?;
     Ok(if tag & 1 == 0 {
         CpuTimerRef::Spec(id)
     } else {
@@ -305,65 +407,57 @@ fn timer_from_tag(tag: u64) -> Result<CpuTimerRef, PageDecodeError> {
     })
 }
 
-/// `(metadata id, spec id, rendered name offset and length)`.
-pub(crate) type MetadataRow = (u32, u32, Option<(u32, u32)>);
+/// Metadata id to spec id pairs gathered from loaded pages.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Resolver {
+    metadata: FxHashMap<u32, u32>,
+}
 
-/// Catalogs read back from an index, in the in-memory record layout.
+impl Resolver {
+    pub(crate) fn extend(&mut self, pairs: &[(u32, u32)]) {
+        self.metadata.extend(pairs.iter().copied());
+    }
+
+    pub(crate) fn extend_from(&mut self, other: &Self) {
+        self.metadata
+            .extend(other.metadata.iter().map(|(id, spec)| (*id, *spec)));
+    }
+
+    pub(crate) fn resolve(&self, timer: CpuTimerRef) -> u32 {
+        match timer {
+            CpuTimerRef::Spec(id) => id,
+            CpuTimerRef::Metadata(id) => self.metadata.get(&id).copied().unwrap_or(UNRESOLVED_SPEC),
+        }
+    }
+
+    /// Metadata ids seen, for loading their rendered names.
+    pub(crate) fn metadata_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.metadata.keys().copied()
+    }
+}
+
+/// The spec catalog read back from an index.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoadedCatalog {
     specs: Vec<SpecCatalogRecord>,
-    metadata: Vec<MetadataCatalogRecord>,
     strings: Vec<u8>,
 }
 
 impl LoadedCatalog {
-    /// `specs` and `metadata` must be sorted by id; string references are
-    /// checked against `strings` so lookups never index out of range.
-    pub(crate) fn new(
-        specs: Vec<(u32, u32, u32)>,
-        metadata: Vec<MetadataRow>,
-        strings: Vec<u8>,
-    ) -> Result<Self, PageDecodeError> {
-        let check = |offset: u32, len: u32| {
-            (offset as usize)
-                .checked_add(len as usize)
-                .is_some_and(|end| end <= strings.len())
-        };
-        if specs.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-            || metadata.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-        {
-            return Err(PageDecodeError(
-                "catalog ids are not strictly sorted".into(),
-            ));
+    /// `specs` must be sorted by id.
+    pub(crate) fn new(specs: Vec<(u32, String)>) -> Result<Self, PageDecodeError> {
+        if specs.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(PageDecodeError("spec ids are not strictly sorted".into()));
         }
-        if specs.iter().any(|(_, offset, len)| !check(*offset, *len))
-            || metadata
-                .iter()
-                .filter_map(|(_, _, name)| *name)
-                .any(|(offset, len)| !check(offset, len))
-        {
-            return Err(PageDecodeError(
-                "catalog string reference is out of range".into(),
-            ));
-        }
-        Ok(Self {
-            specs: specs
-                .into_iter()
-                .map(|(id, offset, len)| SpecCatalogRecord {
-                    id,
-                    name: StringRef { offset, len },
-                })
-                .collect(),
-            metadata: metadata
-                .into_iter()
-                .map(|(id, spec_id, name)| MetadataCatalogRecord {
-                    id,
-                    spec_id,
-                    rendered_name: name.map(|(offset, len)| StringRef { offset, len }),
-                })
-                .collect(),
-            strings,
-        })
+        let mut strings = Vec::new();
+        let specs = specs
+            .into_iter()
+            .map(|(id, name)| SpecCatalogRecord {
+                id,
+                name: append_string(&mut strings, &name),
+            })
+            .collect();
+        Ok(Self { specs, strings })
     }
 
     /// Every `(spec id, name)` pair, sorted by id.
@@ -376,24 +470,10 @@ impl LoadedCatalog {
         })
     }
 
-    /// Metadata ids whose spec is in `specs`.
-    pub(crate) fn metadata_ids_of(&self, specs: &FxHashSet<u32>) -> FxHashSet<u32> {
-        self.metadata
-            .iter()
-            .filter(|row| specs.contains(&row.spec_id))
-            .map(|row| row.id)
-            .collect()
-    }
-
-    /// Resolved spec id only, without allocating a name.
-    pub(crate) fn resolve_spec(&self, timer: CpuTimerRef) -> u32 {
-        match timer {
-            CpuTimerRef::Spec(id) => id,
-            CpuTimerRef::Metadata(id) => self
-                .metadata
-                .binary_search_by_key(&id, |row| row.id)
-                .map_or(u32::MAX, |index| self.metadata[index].spec_id),
-        }
+    pub(crate) fn has_spec(&self, spec_id: u32) -> bool {
+        self.specs
+            .binary_search_by_key(&spec_id, |row| row.id)
+            .is_ok()
     }
 
     /// Display name of a spec id, `#id` when the catalog has no record.
@@ -404,9 +484,49 @@ impl LoadedCatalog {
             .and_then(|index| text_at(&self.strings, self.specs[index].name))
             .map_or_else(|| format!("#{spec_id}"), str::to_owned)
     }
+}
+
+fn append_string(strings: &mut Vec<u8>, value: &str) -> StringRef {
+    let offset = u32::try_from(strings.len()).expect("catalog strings are bounded");
+    strings.extend_from_slice(value.as_bytes());
+    StringRef {
+        offset,
+        len: u32::try_from(value.len()).expect("catalog strings are bounded"),
+    }
+}
+
+/// Metadata records known to one query: specs from its pages, and rendered
+/// names when the query needs them before it runs (text search).
+pub(crate) struct QueryMetadata {
+    records: Vec<MetadataCatalogRecord>,
+    strings: Vec<u8>,
+}
+
+impl QueryMetadata {
+    /// `names` holds rendered names for some of the resolver's metadata ids.
+    pub(crate) fn new(
+        catalog: &LoadedCatalog,
+        resolver: &Resolver,
+        names: &FxHashMap<u32, String>,
+    ) -> Self {
+        let mut strings = catalog.strings.clone();
+        let mut records = resolver
+            .metadata
+            .iter()
+            .filter(|(_, spec)| **spec != UNRESOLVED_SPEC)
+            .map(|(&id, &spec_id)| MetadataCatalogRecord {
+                id,
+                spec_id,
+                rendered_name: names.get(&id).map(|name| append_string(&mut strings, name)),
+            })
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| record.id);
+        Self { records, strings }
+    }
 
     fn view<'a>(
         &'a self,
+        catalog: &'a LoadedCatalog,
         info: &'a CpuTimelineIndexInfo,
         threads: &'a FxHashMap<u16, ThreadTimeline>,
         incomplete: bool,
@@ -415,8 +535,8 @@ impl LoadedCatalog {
             info,
             strings: &self.strings,
             threads,
-            specs: Catalog::Sorted(&self.specs),
-            metadata: Catalog::Sorted(&self.metadata),
+            specs: Catalog::Sorted(&catalog.specs),
+            metadata: Catalog::Sorted(&self.records),
             incomplete,
         }
     }
@@ -428,35 +548,62 @@ pub(crate) struct PartialThread {
     pub(crate) pages: Vec<Page>,
 }
 
-/// Run the in-memory range query over pages loaded from disk. Each thread's
-/// pages must start at the page containing the range start and include every
-/// page that begins at or before the range end.
-pub(crate) fn query_loaded(
-    catalog: &LoadedCatalog,
-    info: &CpuTimelineIndexInfo,
-    incomplete: bool,
-    threads: Vec<PartialThread>,
-    query: &CpuTimelineQuery,
-    overview: bool,
-) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
-    let threads = partial_threads(threads);
-    catalog
-        .view(info, &threads, incomplete)
-        .query(query, overview)
+/// Shared inputs of a loaded-page query.
+pub(crate) struct LoadedQuery<'a> {
+    pub(crate) catalog: &'a LoadedCatalog,
+    pub(crate) metadata: &'a QueryMetadata,
+    pub(crate) info: &'a CpuTimelineIndexInfo,
+    pub(crate) incomplete: bool,
 }
 
-/// Run the in-memory timer aggregation over pages loaded from disk.
-pub(crate) fn aggregate_loaded(
-    catalog: &LoadedCatalog,
-    info: &CpuTimelineIndexInfo,
-    incomplete: bool,
-    threads: Vec<PartialThread>,
-    query: &CpuTimerStatsQuery,
-) -> Result<CpuTimerStatsResult, TimelineIndexError> {
-    let threads = partial_threads(threads);
-    catalog
-        .view(info, &threads, incomplete)
-        .aggregate_timers(query)
+impl LoadedQuery<'_> {
+    /// The in-memory range query over loaded pages. Each thread's pages must
+    /// start at the page containing the range start and include every page
+    /// that begins at or before the range end.
+    pub(crate) fn intervals(
+        &self,
+        threads: Vec<PartialThread>,
+        query: &CpuTimelineQuery,
+        overview: bool,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        let threads = partial_threads(threads);
+        self.metadata
+            .view(self.catalog, self.info, &threads, self.incomplete)
+            .query_with(query, overview, true)
+    }
+
+    /// The in-memory timer aggregation over loaded pages.
+    pub(crate) fn timers(
+        &self,
+        threads: Vec<PartialThread>,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        let threads = partial_threads(threads);
+        self.metadata
+            .view(self.catalog, self.info, &threads, self.incomplete)
+            .aggregate_timers(query)
+    }
+
+    /// The in-memory query output for candidates found without pages.
+    pub(crate) fn candidates(
+        &self,
+        candidates: impl IntoIterator<Item = (u16, CpuTimerRef, u64, u64)>,
+        interval_count: u64,
+        (start_cycle, end_cycle): (u64, u64),
+        limit: usize,
+    ) -> CpuTimelineQueryResult {
+        let threads = FxHashMap::default();
+        self.metadata
+            .view(self.catalog, self.info, &threads, self.incomplete)
+            .query_candidates(
+                candidates,
+                interval_count,
+                start_cycle,
+                end_cycle,
+                limit,
+                true,
+            )
+    }
 }
 
 fn partial_threads(threads: Vec<PartialThread>) -> FxHashMap<u16, ThreadTimeline> {
@@ -506,8 +653,8 @@ pub(crate) enum RunEnd {
 }
 
 /// The next page of a run, or how the run ends.
-pub(crate) enum NextPage {
-    Page(Page),
+pub(crate) enum NextPage<P> {
+    Page(P),
     Stop(RunEnd),
 }
 
@@ -515,8 +662,8 @@ pub(crate) enum NextPage {
 /// leave events. An entry after `end_cycle` stops the walk and reports open
 /// scopes clipped to `end_cycle`. `next_page` sees the open stack, so callers
 /// can fetch a continuation page only while a scope they need is still open.
-pub(crate) fn walk_pages<E>(
-    mut next_page: impl FnMut(&[WalkFrame]) -> Result<NextPage, E>,
+pub(crate) fn walk_pages<P: Borrow<Page>, E>(
+    mut next_page: impl FnMut(&[WalkFrame]) -> Result<NextPage<P>, E>,
     start_cycle: u64,
     end_cycle: u64,
     visitor: &mut impl ScopeVisitor,
@@ -531,6 +678,7 @@ pub(crate) fn walk_pages<E>(
             NextPage::Page(page) => page,
             NextPage::Stop(run_end) => break run_end,
         };
+        let page = page.borrow();
         if first {
             first = false;
             for open in &page.initial_stack {
@@ -583,28 +731,37 @@ pub(crate) fn walk_pages<E>(
     Ok(())
 }
 
+/// Walk every page of one thread from its start, borrowing the pages.
+pub(crate) fn walk_thread(pages: &[Page], end_cycle: u64, visitor: &mut impl ScopeVisitor) {
+    let mut pages = pages.iter();
+    let _ = walk_pages::<_, ()>(
+        |_| {
+            Ok(pages
+                .next()
+                .map_or(NextPage::Stop(RunEnd::Flush), NextPage::Page))
+        },
+        0,
+        end_cycle,
+        visitor,
+    );
+}
+
 /// Every interval of every thread of an in-memory index, in walk order, as
 /// `(thread, timer, begin, end, terminated)`. Used by equivalence checks.
 pub(crate) fn for_each_interval_in_memory(
     index: &CpuMonotonicTimelineIndex,
     mut visit: impl FnMut(u16, CpuTimerRef, u64, u64, bool),
 ) {
+    struct Emit<'a, F: FnMut(u16, CpuTimerRef, u64, u64, bool)>(u16, &'a mut F);
+    impl<F: FnMut(u16, CpuTimerRef, u64, u64, bool)> ScopeVisitor for Emit<'_, F> {
+        fn close(&mut self, _: &[WalkFrame], frame: &WalkFrame, end: u64, terminated: bool) {
+            (self.1)(self.0, frame.timer, frame.begin, end, terminated);
+        }
+    }
     let end_cycle = index.info.end_cycle.unwrap_or(0);
     for thread in index.export().threads() {
-        let mut pages = thread.pages.iter().cloned();
-        struct Emit<'a, F: FnMut(u16, CpuTimerRef, u64, u64, bool)>(u16, &'a mut F);
-        impl<F: FnMut(u16, CpuTimerRef, u64, u64, bool)> ScopeVisitor for Emit<'_, F> {
-            fn close(&mut self, _: &[WalkFrame], frame: &WalkFrame, end: u64, terminated: bool) {
-                (self.1)(self.0, frame.timer, frame.begin, end, terminated);
-            }
-        }
-        let _ = walk_pages::<()>(
-            |_| {
-                Ok(pages
-                    .next()
-                    .map_or(NextPage::Stop(RunEnd::Flush), NextPage::Page))
-            },
-            0,
+        walk_thread(
+            thread.pages,
             end_cycle,
             &mut Emit(thread.thread_id, &mut visit),
         );
@@ -619,16 +776,20 @@ pub(crate) mod test_support {
     use super::*;
     use crate::utrace_timeline::SourceIdentity;
 
-    /// Build an in-memory index from explicit `(thread, cycle, Some(spec) | None)`
-    /// enter/leave events and a spec catalog.
-    pub(crate) fn index_from_events(
+    /// Build an in-memory index from explicit `(thread, cycle, Some(timer) | None)`
+    /// enter/leave events, a spec catalog and a metadata catalog.
+    pub(crate) fn index_from_events_with_metadata(
         specs: &[(u32, &str)],
+        metadata: &[(u32, u32, Option<&str>)],
         events: &[(u16, u64, Option<CpuTimerRef>)],
         source: &[u8],
     ) -> CpuMonotonicTimelineIndex {
         let mut builder = CpuMonotonicTimelineBuilder::new();
         for (id, name) in specs {
             builder.register_spec(*id, name);
+        }
+        for (id, spec, rendered) in metadata {
+            builder.register_metadata(*id, *spec, *rendered);
         }
         for (thread, cycle, timer) in events {
             match timer {
@@ -639,6 +800,14 @@ pub(crate) mod test_support {
         builder.finish(SourceIdentity::from_bytes(source), Some(1_000))
     }
 
+    pub(crate) fn index_from_events(
+        specs: &[(u32, &str)],
+        events: &[(u16, u64, Option<CpuTimerRef>)],
+        source: &[u8],
+    ) -> CpuMonotonicTimelineIndex {
+        index_from_events_with_metadata(specs, &[], events, source)
+    }
+
     pub(crate) fn page_entries() -> usize {
         super::super::PAGE_ENTRIES
     }
@@ -646,52 +815,73 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::index_from_events;
+    use super::test_support::index_from_events_with_metadata;
     use super::*;
+
+    fn entries(page: &Page) -> Vec<(u64, Option<CpuTimerRef>)> {
+        let mut out = Vec::new();
+        page.for_each_entry(|_, cycle, timer| {
+            out.push((cycle, timer));
+            true
+        });
+        out
+    }
 
     #[test]
     fn page_bodies_round_trip_and_reject_damage() {
-        let mut events = vec![(2_u16, 0_u64, Some(CpuTimerRef::Spec(1)))];
+        let mut events = vec![(2_u16, 0_u64, Some(CpuTimerRef::Metadata(8)))];
         for cycle in 1..20_000_u64 {
             events.push((
                 2,
                 cycle * 2,
                 Some(if cycle % 3 == 0 {
-                    CpuTimerRef::Metadata(7)
+                    CpuTimerRef::Metadata(7 + (cycle % 5) as u32)
                 } else {
                     CpuTimerRef::Spec(2)
                 }),
             ));
             events.push((2, cycle * 2 + 1, None));
         }
-        let index = index_from_events(&[(1, "outer"), (2, "inner")], &events, b"x");
-        let threads = index.export().threads();
+        let index = index_from_events_with_metadata(
+            &[(1, "outer"), (2, "inner")],
+            &[(7, 1, Some("seven")), (8, 2, None), (9, 1, None)],
+            &events,
+            b"x",
+        );
+        let export = index.export();
+        let threads = export.threads();
         assert!(threads[0].pages.len() > 2);
         for page in threads[0].pages {
             let mut body = Vec::new();
-            encode_page_body(page, &mut body);
+            encode_page_body(page, |timer| export.resolve_spec(timer), &mut body);
             let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle).unwrap();
-            assert_eq!(decoded.initial_stack.len(), page.initial_stack.len());
-            let mut left = Vec::new();
-            page.for_each_entry(|_, cycle, timer| {
-                left.push((cycle, timer));
-                true
-            });
-            let mut right = Vec::new();
-            decoded.for_each_entry(|_, cycle, timer| {
-                right.push((cycle, timer));
-                true
-            });
-            assert_eq!(left, right);
+            assert_eq!(decoded.page.initial_stack.len(), page.initial_stack.len());
+            assert_eq!(entries(page), entries(&decoded.page));
+            // Unregistered metadata ids resolve to the unresolved spec.
+            assert!(decoded.metadata.contains(&(7, 1)));
+            assert!(decoded.metadata.contains(&(10, UNRESOLVED_SPEC)));
             for cut in [0, 1, 7, body.len() / 2, body.len() - 1] {
                 assert!(decode_page_body(&body[..cut], 0, 0).is_err());
             }
+            let mut version = body.clone();
+            version[0] = 1;
+            assert!(decode_page_body(&version, 0, 0).is_err());
             let mut huge = body.clone();
-            huge[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            huge[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(decode_page_body(&huge, 0, 0).is_err());
             let mut deep = body.clone();
-            deep[8..12].copy_from_slice(&(MAX_PAGE_STACK_DEPTH - 1).to_le_bytes());
+            deep[9..13].copy_from_slice(&(MAX_PAGE_STACK_DEPTH - 1).to_le_bytes());
             assert!(decode_page_body(&deep, 0, 0).is_err());
         }
+        // Merged pages hold the same entries.
+        let merged = merge_pages(threads[0].pages, 2);
+        assert_eq!(merged.len(), threads[0].pages.len().div_ceil(2));
+        let original = threads[0]
+            .pages
+            .iter()
+            .flat_map(entries)
+            .collect::<Vec<_>>();
+        let combined = merged.iter().flat_map(entries).collect::<Vec<_>>();
+        assert_eq!(original, combined);
     }
 }

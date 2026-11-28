@@ -1,18 +1,17 @@
-//! Experimental one-time trace index (`.utidx`, format version 1).
+//! One-time trace index (`.utidx`, format version 2).
 //!
-//! An index is built once per capture and saved next to it. Afterwards,
-//! questions about the capture are answered by reading only the parts of the
-//! index they need: a small manifest at the tail, the catalogs, the page
-//! directory, scope postings, and the CPU pages that overlap a range.
+//! An index is built once per capture and saved next to it (or in a per-user
+//! cache directory when the trace's directory cannot be written). Questions
+//! about the capture are then answered by reading only what they need: a
+//! small manifest at the tail, the spec catalog and page directory, and the
+//! pages, scope blobs, overview chunks or GPU pages a question touches.
 //!
 //! The CPU pages are the encoded pages of the in-memory monotonic timeline
 //! (`crate::utrace_monotonic_timeline`), so range queries and timer
-//! statistics run the same code as the browser session over the loaded pages.
-//! Readers fetch every byte through [`RangeSource`], which a browser can back
-//! with HTTP range requests or `File.slice`.
-//!
-//! The format is experimental: readers accept only [`FORMAT_VERSION`] and
-//! the layout may change without migration.
+//! statistics run the same code as the browser session over the loaded
+//! pages. Readers fetch every byte through [`RangeSource`]; [`IndexSession`]
+//! drives the same queries from bytes a caller fetches itself. See
+//! `docs/utrace-index.md` for the layout and the range-request interface.
 
 use std::fmt;
 use std::io;
@@ -21,9 +20,14 @@ use serde::Serialize;
 
 mod build;
 mod format;
+mod gpu;
+mod locate;
 mod model;
+mod overview;
+mod parallel;
 mod query;
 mod reader;
+mod session;
 mod source;
 mod verify;
 
@@ -31,11 +35,19 @@ mod verify;
 mod tests;
 
 pub use build::{BuildOptions, BuildReport, SectionSize, build_index, default_index_path};
-pub use format::{Codec, FORMAT_VERSION, Manifest, SectionEntry, SectionKind, ThreadEntry};
+pub use format::{
+    Codec, FORMAT_VERSION, LevelEntry, Manifest, SectionEntry, SectionKind, SourceRecord,
+    ThreadEntry,
+};
+pub use locate::{
+    AutoBuild, BuildReason, LocateOptions, OpenedIndex, default_cache_dir, index_locations,
+    open_for_trace,
+};
 pub use model::*;
 pub use reader::{ReadProfile, SourceCheck, SourceCheckMode, TraceIndex};
+pub use session::{ByteRange, IndexRequest, IndexResponse, IndexSession, Step};
 pub use source::{CountingSource, FileSource, MemorySource, RangeSource, ReadStats};
-pub use verify::{VerifyOptions, VerifyReport, verify_trace};
+pub use verify::{VerifyCheck, VerifyOptions, VerifyReport, verify_trace};
 
 use crate::utrace::TraceError;
 use crate::utrace_timeline::TimelineIndexError;

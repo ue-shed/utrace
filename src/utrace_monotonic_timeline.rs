@@ -90,6 +90,15 @@ impl CpuMonotonicTimelineIndex {
     ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
         self.view().query(query, false)
     }
+    /// Range query with half-open `[start, end)` overlap, as the trace index
+    /// answers it.
+    pub(crate) fn query_half_open(
+        &self,
+        query: &CpuTimelineQuery,
+        overview: bool,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.view().query_with(query, overview, true)
+    }
     /// Retain the longest visible spans when drawing a bounded overview.
     pub fn query_overview(
         &self,
@@ -123,6 +132,17 @@ impl TimelineView<'_> {
         query: &CpuTimelineQuery,
         overview: bool,
     ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.query_with(query, overview, false)
+    }
+
+    /// `half_open`: keep scopes with `begin < end_cycle && end > start_cycle`
+    /// (the timer statistics rule) instead of the inclusive browser rule.
+    pub(crate) fn query_with(
+        &self,
+        query: &CpuTimelineQuery,
+        overview: bool,
+        half_open: bool,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
         let start_cycle = query.start_cycle.or(self.info.begin_cycle).unwrap_or(0);
         let end_cycle = query
             .end_cycle
@@ -142,6 +162,9 @@ impl TimelineView<'_> {
                 continue;
             }
             timeline.enumerate(start_cycle, end_cycle, |timer_ref, begin, end, _| {
+                if half_open && !(begin < end_cycle && end > start_cycle) {
+                    return;
+                }
                 if needle.as_deref().is_some_and(|needle| {
                     let timer = self.resolve_timer(timer_ref);
                     let name = self.timer_name(timer);
@@ -154,24 +177,52 @@ impl TimelineView<'_> {
                     return;
                 }
                 interval_count = interval_count.saturating_add(1);
-                let hit = QueryHit {
-                    priority: if overview {
-                        u64::MAX - end.min(end_cycle).saturating_sub(begin.max(start_cycle))
-                    } else {
-                        0
-                    },
-                    start_cycle: begin,
-                    end_cycle: end,
-                    thread_id,
-                    timer: timer_ref,
-                };
-                if hits.len() < limit {
-                    hits.push(hit);
-                } else if hits.peek().is_some_and(|latest| hit < *latest) {
-                    *hits.peek_mut().expect("bounded heap is full") = hit;
-                }
+                push_hit(
+                    &mut hits,
+                    limit,
+                    overview,
+                    (start_cycle, end_cycle),
+                    (thread_id, timer_ref, begin, end),
+                );
             });
         }
+        Ok(self.finish_query(hits, interval_count, start_cycle, end_cycle, limit))
+    }
+
+    /// Finish a query from candidate intervals found elsewhere (the trace
+    /// index's overview levels), with the same bounded selection and output.
+    /// `end` is already clipped to `end_cycle` for scopes open at the end.
+    pub(crate) fn query_candidates(
+        &self,
+        candidates: impl IntoIterator<Item = (u16, CpuTimerRef, u64, u64)>,
+        interval_count: u64,
+        start_cycle: u64,
+        end_cycle: u64,
+        limit: usize,
+        overview: bool,
+    ) -> CpuTimelineQueryResult {
+        let limit = limit.clamp(1, 10_000);
+        let mut hits = BinaryHeap::with_capacity(limit);
+        for candidate in candidates {
+            push_hit(
+                &mut hits,
+                limit,
+                overview,
+                (start_cycle, end_cycle),
+                candidate,
+            );
+        }
+        self.finish_query(hits, interval_count, start_cycle, end_cycle, limit)
+    }
+
+    fn finish_query(
+        &self,
+        hits: BinaryHeap<QueryHit>,
+        interval_count: u64,
+        start_cycle: u64,
+        end_cycle: u64,
+        limit: usize,
+    ) -> CpuTimelineQueryResult {
         let mut intervals: Vec<CpuTimelineInterval> = hits
             .into_sorted_vec()
             .into_iter()
@@ -206,7 +257,7 @@ impl TimelineView<'_> {
                 interval.spec_id,
             )
         });
-        Ok(CpuTimelineQueryResult {
+        CpuTimelineQueryResult {
             index: self.info.clone(),
             begin_cycle: start_cycle,
             end_cycle,
@@ -217,7 +268,7 @@ impl TimelineView<'_> {
             interval_count,
             truncated: interval_count > u64::try_from(limit).unwrap_or(u64::MAX),
             intervals,
-        })
+        }
     }
 
     pub fn aggregate_timers(
@@ -402,6 +453,33 @@ impl TimelineView<'_> {
                 .map(|i| &rows[i]),
             Catalog::Building(rows) => rows.get(&id),
         }
+    }
+}
+
+/// Keep the `limit` best hits: earliest first, or longest visible span
+/// first in overview mode.
+fn push_hit(
+    hits: &mut BinaryHeap<QueryHit>,
+    limit: usize,
+    overview: bool,
+    (start_cycle, end_cycle): (u64, u64),
+    (thread_id, timer, begin, end): (u16, CpuTimerRef, u64, u64),
+) {
+    let hit = QueryHit {
+        priority: if overview {
+            u64::MAX - end.min(end_cycle).saturating_sub(begin.max(start_cycle))
+        } else {
+            0
+        },
+        start_cycle: begin,
+        end_cycle: end,
+        thread_id,
+        timer,
+    };
+    if hits.len() < limit {
+        hits.push(hit);
+    } else if hits.peek().is_some_and(|latest| hit < *latest) {
+        *hits.peek_mut().expect("bounded heap is full") = hit;
     }
 }
 

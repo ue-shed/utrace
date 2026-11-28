@@ -1,33 +1,32 @@
 //! Range-reading index reader.
 //!
-//! Opening reads only the tail (trailer and manifest). Catalogs, the page
-//! directory, postings and other sections load on first use, and pages load
-//! per query. Every read goes through the caller's [`RangeSource`].
+//! Opening reads only the trailer and manifest. The spec catalog and page
+//! directory load together on first use; metadata names, scope blobs,
+//! overview chunks and GPU pages load per query. Every read goes through the
+//! caller's [`RangeSource`].
 
 use std::cell::{Cell, OnceCell};
 use std::path::Path;
 use std::time::Instant;
 
+use rustc_hash::FxHashMap;
 use serde::Serialize;
-use uasset_parser::Reader;
 
 use super::IndexError;
 use super::format::{
-    BOOKMARK_RECORD_LEN, Codec, DIRECTORY_ENTRY_LEN, DirectoryEntry, FRAME_RECORD_LEN,
-    LOG_MESSAGE_RECORD_LEN, LOG_POINT_RECORD_LEN, METADATA_RECORD_LEN, Manifest, NO_TEXT,
-    POSTINGS_ENTRY_LEN, PostingsEntry, SPEC_RECORD_LEN, SectionEntry, SectionKind, TRAILER_LEN,
-    ThreadEntry, checksum, decode_directory_entry, decode_manifest, decode_trailer,
-    manifest_limits,
+    BLOB_REF_LEN, BlobRef, Codec, Cursor, DIRECTORY_ENTRY_LEN, DirectoryEntry, Manifest,
+    SectionEntry, SectionKind, TRAILER_LEN, ThreadEntry, checksum, decode_directory_entry,
+    decode_manifest_region, decode_trailer, inflate, inflate_blob,
 };
 use super::model::{
-    BookmarkRow, BookmarksResult, CycleRange, FrameRecord, FrameType, LogRow, LogsResult,
-    MAX_ROW_LIMIT, cycles_ms,
+    BookmarkRow, BookmarksResult, CycleRange, FrameRecord, FrameType, IntervalQuery, LogRow,
+    LogsResult, MAX_ROW_LIMIT, cycles_ms,
 };
 use super::source::{FileSource, RangeSource};
 use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult, LogVerbosity};
 use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
-    LoadedCatalog, PartialThread, aggregate_loaded, decode_page_body, query_loaded,
+    LoadedCatalog, LoadedQuery, PartialThread, QueryMetadata, Resolver, decode_page_body,
 };
 use crate::utrace_timeline::CpuTimelineIndexInfo;
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
@@ -41,7 +40,7 @@ pub enum SourceCheckMode {
     Sampled,
     /// FNV-1a over every byte.
     Full,
-    /// No trace was available to compare.
+    /// No trace was available or a check was not wanted.
     Skipped,
 }
 
@@ -53,19 +52,6 @@ pub struct SourceCheck {
     pub path: Option<String>,
 }
 
-/// `(offset, length)` of a string in a section's text blob.
-type TextRef = (u32, u32);
-
-/// `(cycle, message)` rows and their text blob.
-type LoadedBookmarks = (Vec<(u64, TextRef)>, Vec<u8>);
-
-pub(crate) struct LoadedLogs {
-    /// `(verbosity, category, format)` per log point.
-    points: Vec<(LogVerbosity, TextRef, TextRef)>,
-    messages: Vec<(u64, u32)>,
-    text: Vec<u8>,
-}
-
 /// Wall time a reader spent in each phase, cumulative since open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct ReadProfile {
@@ -73,7 +59,7 @@ pub struct ReadProfile {
     pub fetch_ms: f64,
     /// Checksumming, LZ4 inflation and page body decoding.
     pub page_decode_ms: f64,
-    /// Checksumming, inflating and decoding sections (catalogs, directory).
+    /// Checksumming, inflating and decoding sections and other blobs.
     pub section_decode_ms: f64,
 }
 
@@ -88,6 +74,35 @@ impl ReadProfile {
     }
 }
 
+/// `(offset, length)` of a string in a section's text blob.
+type TextRef = (u32, u32);
+/// `(cycle, message)` rows and their text blob.
+type LoadedBookmarks = (Vec<(u64, TextRef)>, Vec<u8>);
+
+pub(crate) struct LoadedLogs {
+    /// `(verbosity, category, format)` per log point.
+    points: Vec<(LogVerbosity, TextRef, TextRef)>,
+    /// `(cycle, log point index, rendered message)`.
+    messages: Vec<(u64, u32, TextRef)>,
+    point_text: Vec<u8>,
+    message_text: Vec<u8>,
+}
+
+/// One block of the metadata catalog.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetadataBlock {
+    first_id: u32,
+    last_id: u32,
+    rows: u32,
+    blob: BlobRef,
+}
+
+/// Pages loaded for a query, with the metadata they resolve.
+pub(crate) struct LoadedPages {
+    pub(crate) pages: Vec<Page>,
+    pub(crate) resolver: Resolver,
+}
+
 /// An opened index. Sections are cached after their first load.
 pub struct TraceIndex<S> {
     profile: Cell<ReadProfile>,
@@ -97,33 +112,28 @@ pub struct TraceIndex<S> {
     info: CpuTimelineIndexInfo,
     catalog: OnceCell<LoadedCatalog>,
     directory: OnceCell<Vec<DirectoryEntry>>,
-    postings: OnceCell<Vec<PostingsEntry>>,
+    metadata_blocks: OnceCell<Vec<MetadataBlock>>,
+    pub(crate) scope_directory: OnceCell<Vec<super::query::ScopeEntry>>,
+    pub(crate) postings: OnceCell<Vec<super::query::PostingsEntry>>,
+    pub(crate) level_directory: OnceCell<Vec<super::overview::LevelChunk>>,
+    pub(crate) gpu_directory: OnceCell<super::gpu::GpuDirectory>,
     frames: OnceCell<Vec<FrameRecord>>,
     bookmarks: OnceCell<LoadedBookmarks>,
     logs: OnceCell<LoadedLogs>,
 }
 
 impl<S: RangeSource> TraceIndex<S> {
-    /// Read the trailer and manifest (two requests). No page or section is read.
+    /// Read the trailer and manifest (two requests). No page or section is
+    /// read.
     pub fn open(source: S) -> Result<Self, IndexError> {
         let file_len = source.len();
         if file_len < super::format::HEADER_LEN + TRAILER_LEN as u64 {
             return Err(IndexError::NotAnIndex);
         }
-        // Two exact reads: the trailer, then the manifest it locates. A
-        // speculative larger tail read would save a round trip but could
-        // touch page bytes in small indexes.
         let tail = source.read_range(file_len - TRAILER_LEN as u64, TRAILER_LEN)?;
         let trailer = decode_trailer(&tail, file_len)?;
-        let manifest_bytes =
-            source.read_range(trailer.manifest_offset, trailer.manifest_len as usize)?;
-        if checksum(&manifest_bytes) != trailer.manifest_checksum {
-            return Err(IndexError::malformed(
-                "manifest",
-                "checksum does not match the trailer",
-            ));
-        }
-        let manifest = decode_manifest(&manifest_bytes, file_len)?;
+        let region = source.read_range(trailer.manifest_offset, trailer.manifest_len as usize)?;
+        let manifest = decode_manifest_region(&region, file_len)?;
         let info = CpuTimelineIndexInfo {
             source_bytes: manifest.source.bytes,
             source_fingerprint: manifest.source.fingerprint,
@@ -142,29 +152,15 @@ impl<S: RangeSource> TraceIndex<S> {
             info,
             catalog: OnceCell::new(),
             directory: OnceCell::new(),
+            metadata_blocks: OnceCell::new(),
+            scope_directory: OnceCell::new(),
             postings: OnceCell::new(),
+            level_directory: OnceCell::new(),
+            gpu_directory: OnceCell::new(),
             frames: OnceCell::new(),
             bookmarks: OnceCell::new(),
             logs: OnceCell::new(),
         })
-    }
-
-    /// Cumulative phase timings of this reader.
-    pub fn profile(&self) -> ReadProfile {
-        self.profile.get()
-    }
-
-    fn charge(&self, started: Instant, phase: impl FnOnce(&mut ReadProfile) -> &mut f64) {
-        let mut profile = self.profile.get();
-        *phase(&mut profile) += started.elapsed().as_secs_f64() * 1_000.0;
-        self.profile.set(profile);
-    }
-
-    fn fetch(&self, ranges: &[(u64, usize)]) -> std::io::Result<Vec<Vec<u8>>> {
-        let started = Instant::now();
-        let fetched = self.source.read_ranges(ranges);
-        self.charge(started, |profile| &mut profile.fetch_ms);
-        fetched
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -175,6 +171,64 @@ impl<S: RangeSource> TraceIndex<S> {
         &self.source
     }
 
+    /// Cumulative phase timings of this reader.
+    pub fn profile(&self) -> ReadProfile {
+        self.profile.get()
+    }
+
+    pub(crate) fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub(crate) fn charge(
+        &self,
+        started: Instant,
+        phase: impl FnOnce(&mut ReadProfile) -> &mut f64,
+    ) {
+        let mut profile = self.profile.get();
+        *phase(&mut profile) += started.elapsed().as_secs_f64() * 1_000.0;
+        self.profile.set(profile);
+    }
+
+    pub(crate) fn fetch(&self, ranges: &[(u64, usize)]) -> std::io::Result<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let started = Instant::now();
+        let fetched = self.source.read_ranges(ranges);
+        self.charge(started, |profile| &mut profile.fetch_ms);
+        let fetched = fetched?;
+        if fetched.len() != ranges.len()
+            || fetched
+                .iter()
+                .zip(ranges)
+                .any(|(bytes, (_, len))| bytes.len() != *len)
+        {
+            return Err(std::io::Error::other(
+                "range source returned the wrong ranges",
+            ));
+        }
+        Ok(fetched)
+    }
+
+    /// Fetch and inflate blobs in one round trip.
+    pub(crate) fn fetch_blobs(
+        &self,
+        blobs: &[BlobRef],
+        what: &'static str,
+    ) -> Result<Vec<Vec<u8>>, IndexError> {
+        let ranges = blobs.iter().map(BlobRef::range).collect::<Vec<_>>();
+        let stored = self.fetch(&ranges)?;
+        let started = Instant::now();
+        let raw = blobs
+            .iter()
+            .zip(stored)
+            .map(|(blob, bytes)| inflate_blob(blob, bytes, what))
+            .collect();
+        self.charge(started, |profile| &mut profile.section_decode_ms);
+        raw
+    }
+
     pub(crate) fn info(&self) -> &CpuTimelineIndexInfo {
         &self.info
     }
@@ -183,8 +237,16 @@ impl<S: RangeSource> TraceIndex<S> {
         self.manifest.cycle_frequency
     }
 
-    fn incomplete(&self) -> bool {
+    pub(crate) fn incomplete(&self) -> bool {
         self.manifest.completed_scope_count < self.manifest.begin_count
+    }
+
+    /// `[begin, end + 1)`: the whole trace as a half-open range.
+    pub(crate) fn full_range(&self) -> CycleRange {
+        CycleRange::new(
+            self.info.begin_cycle.unwrap_or(0),
+            self.info.end_cycle.unwrap_or(0).saturating_add(1),
+        )
     }
 
     /// Compare the recorded source identity with the trace at `path`.
@@ -231,9 +293,12 @@ impl<S: RangeSource> TraceIndex<S> {
         })
     }
 
-    /// Read, verify and inflate several sections in one round trip. Sections
-    /// absent from the manifest come back as `None`.
-    fn read_sections(&self, kinds: &[SectionKind]) -> Result<Vec<Option<Vec<u8>>>, IndexError> {
+    /// Read, verify and inflate several whole sections in one round trip.
+    /// Sections absent from the manifest come back as `None`.
+    pub(crate) fn read_sections(
+        &self,
+        kinds: &[SectionKind],
+    ) -> Result<Vec<Option<Vec<u8>>>, IndexError> {
         let entries = kinds
             .iter()
             .map(|kind| self.manifest.section(*kind))
@@ -243,13 +308,9 @@ impl<S: RangeSource> TraceIndex<S> {
             .flatten()
             .map(|entry| (entry.offset, entry.stored_len as usize))
             .collect::<Vec<_>>();
-        let mut stored = if ranges.is_empty() {
-            Vec::new()
-        } else {
-            self.fetch(&ranges)?
-        }
-        .into_iter();
-        entries
+        let mut stored = self.fetch(&ranges)?.into_iter();
+        let started = Instant::now();
+        let sections = entries
             .into_iter()
             .map(|entry| {
                 entry
@@ -257,52 +318,40 @@ impl<S: RangeSource> TraceIndex<S> {
                         let bytes = stored.next().ok_or_else(|| {
                             IndexError::malformed("source", "range source returned too few ranges")
                         })?;
-                        let started = Instant::now();
-                        let inflated = inflate_section(entry, bytes);
-                        self.charge(started, |profile| &mut profile.section_decode_ms);
-                        inflated
+                        inflate_section(entry, bytes)
                     })
                     .transpose()
             })
-            .collect()
+            .collect();
+        self.charge(started, |profile| &mut profile.section_decode_ms);
+        sections
     }
 
-    fn require(kind: SectionKind, bytes: Option<Vec<u8>>) -> Result<Vec<u8>, IndexError> {
+    pub(crate) fn read_section(&self, kind: SectionKind) -> Result<Option<Vec<u8>>, IndexError> {
+        Ok(self.read_sections(&[kind])?.pop().flatten())
+    }
+
+    pub(crate) fn require(
+        kind: SectionKind,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, IndexError> {
         bytes.ok_or_else(|| IndexError::malformed("manifest", format!("missing {kind:?} section")))
     }
 
-    /// Load the catalogs and the page directory together, once.
+    /// Load the spec catalog and the page directory together, once.
     pub(crate) fn load_core(&self) -> Result<(&LoadedCatalog, &[DirectoryEntry]), IndexError> {
         if self.catalog.get().is_none() || self.directory.get().is_none() {
-            let mut kinds = Vec::new();
-            if self.catalog.get().is_none() {
-                kinds.extend([
-                    SectionKind::Strings,
-                    SectionKind::SpecCatalog,
-                    SectionKind::MetadataCatalog,
-                ]);
-            }
-            if self.directory.get().is_none() {
-                kinds.push(SectionKind::PageDirectory);
-            }
-            let fetched = self.read_sections(&kinds)?;
+            let fetched =
+                self.read_sections(&[SectionKind::SpecCatalog, SectionKind::PageDirectory])?;
             let started = Instant::now();
-            let mut sections = fetched.into_iter().zip(kinds);
+            let mut fetched = fetched.into_iter();
+            let specs = Self::require(SectionKind::SpecCatalog, fetched.next().flatten())?;
+            let directory = Self::require(SectionKind::PageDirectory, fetched.next().flatten())?;
             if self.catalog.get().is_none() {
-                let (strings, _) = sections.next().expect("requested strings");
-                let (specs, _) = sections.next().expect("requested specs");
-                let (metadata, _) = sections.next().expect("requested metadata");
-                let catalog = self.decode_catalog(
-                    Self::require(SectionKind::Strings, strings)?,
-                    Self::require(SectionKind::SpecCatalog, specs)?,
-                    Self::require(SectionKind::MetadataCatalog, metadata)?,
-                )?;
-                let _ = self.catalog.set(catalog);
+                let _ = self.catalog.set(self.decode_catalog(&specs)?);
             }
             if self.directory.get().is_none() {
-                let (directory, kind) = sections.next().expect("requested directory");
-                let directory = self.decode_directory(&Self::require(kind, directory)?)?;
-                let _ = self.directory.set(directory);
+                let _ = self.directory.set(self.decode_directory(&directory)?);
             }
             self.charge(started, |profile| &mut profile.section_decode_ms);
         }
@@ -312,33 +361,19 @@ impl<S: RangeSource> TraceIndex<S> {
         ))
     }
 
-    fn decode_catalog(
-        &self,
-        strings: Vec<u8>,
-        specs: Vec<u8>,
-        metadata: Vec<u8>,
-    ) -> Result<LoadedCatalog, IndexError> {
-        let spec_count = fixed_count(&specs, SPEC_RECORD_LEN, "SpecCatalog")?;
-        let mut reader = Reader::with_limits(&specs, manifest_limits(specs.len()));
-        let mut spec_rows = Vec::with_capacity(spec_count);
-        for _ in 0..spec_count {
-            spec_rows.push((
-                reader.read_u32("Spec.Id")?,
-                reader.read_u32("Spec.NameOffset")?,
-                reader.read_u32("Spec.NameLen")?,
-            ));
+    fn decode_catalog(&self, bytes: &[u8]) -> Result<LoadedCatalog, IndexError> {
+        let count = self
+            .manifest
+            .section(SectionKind::SpecCatalog)
+            .map_or(0, |section| section.item_count);
+        let mut cursor = Cursor::new(bytes);
+        let capacity = cursor.capacity::<(u32, String)>(count, 8, "SpecCatalog")?;
+        let mut specs = Vec::with_capacity(capacity);
+        for _ in 0..count {
+            specs.push((cursor.u32("Spec.Id")?, cursor.text("Spec.Name")?));
         }
-        let metadata_count = fixed_count(&metadata, METADATA_RECORD_LEN, "MetadataCatalog")?;
-        let mut reader = Reader::with_limits(&metadata, manifest_limits(metadata.len()));
-        let mut metadata_rows = Vec::with_capacity(metadata_count);
-        for _ in 0..metadata_count {
-            let id = reader.read_u32("Metadata.Id")?;
-            let spec_id = reader.read_u32("Metadata.SpecId")?;
-            let offset = reader.read_u32("Metadata.NameOffset")?;
-            let len = reader.read_u32("Metadata.NameLen")?;
-            metadata_rows.push((id, spec_id, (offset != NO_TEXT).then_some((offset, len))));
-        }
-        Ok(LoadedCatalog::new(spec_rows, metadata_rows, strings)?)
+        cursor.finish("SpecCatalog")?;
+        Ok(LoadedCatalog::new(specs)?)
     }
 
     fn decode_directory(&self, bytes: &[u8]) -> Result<Vec<DirectoryEntry>, IndexError> {
@@ -349,10 +384,10 @@ impl<S: RangeSource> TraceIndex<S> {
                 "entry count disagrees with the manifest",
             ));
         }
-        let mut reader = Reader::with_limits(bytes, manifest_limits(bytes.len()));
+        let mut cursor = Cursor::new(bytes);
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            entries.push(decode_directory_entry(&mut reader, self.file_len)?);
+            entries.push(decode_directory_entry(&mut cursor, self.file_len)?);
         }
         Ok(entries)
     }
@@ -369,10 +404,18 @@ impl<S: RangeSource> TraceIndex<S> {
         &self.manifest.threads
     }
 
+    pub(crate) fn thread_pages(&self, thread: &ThreadEntry) -> std::ops::Range<usize> {
+        thread.first_page as usize..(thread.first_page + thread.page_count) as usize
+    }
+
     /// Fetch, verify and decode pages by global ordinal in one round trip.
-    pub(crate) fn load_pages(&self, ordinals: &[usize]) -> Result<Vec<Page>, IndexError> {
+    pub(crate) fn load_pages(&self, ordinals: &[usize]) -> Result<LoadedPages, IndexError> {
+        let mut resolver = Resolver::default();
         if ordinals.is_empty() {
-            return Ok(Vec::new());
+            return Ok(LoadedPages {
+                pages: Vec::new(),
+                resolver,
+            });
         }
         let directory = self.directory()?;
         let entries = ordinals
@@ -385,23 +428,19 @@ impl<S: RangeSource> TraceIndex<S> {
             .collect::<Result<Vec<_>, _>>()?;
         let ranges = entries
             .iter()
-            .map(|entry| (entry.offset, entry.stored_len as usize))
+            .map(|entry| entry.blob.range())
             .collect::<Vec<_>>();
         let stored = self.fetch(&ranges)?;
-        if stored.len() != entries.len() {
-            return Err(IndexError::malformed(
-                "source",
-                "range source returned the wrong number of ranges",
-            ));
-        }
         let started = Instant::now();
-        let pages = entries
-            .iter()
-            .zip(stored)
-            .map(|(entry, bytes)| decode_stored_page(entry, bytes))
-            .collect();
+        let mut pages = Vec::with_capacity(entries.len());
+        for (entry, bytes) in entries.iter().zip(stored) {
+            let body = inflate_blob(&entry.blob, bytes, "page")?;
+            let page = decode_page_body(&body, entry.begin_cycle, entry.end_cycle)?;
+            resolver.extend(&page.metadata);
+            pages.push(page.page);
+        }
         self.charge(started, |profile| &mut profile.page_decode_ms);
-        pages
+        Ok(LoadedPages { pages, resolver })
     }
 
     /// Page ordinals of a thread that a range walk over `[start, end]` needs:
@@ -416,7 +455,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let directory = self.directory()?;
         let first = thread.first_page as usize;
         let pages = directory
-            .get(first..first + thread.page_count as usize)
+            .get(self.thread_pages(thread))
             .ok_or_else(|| IndexError::malformed("Thread", "pages are outside the directory"))?;
         if pages.is_empty() {
             return Ok(first..first);
@@ -431,12 +470,13 @@ impl<S: RangeSource> TraceIndex<S> {
         Ok(first + begin..first + end)
     }
 
-    fn range_threads(
+    /// Pages of every selected thread for a walk over `[start, end]`.
+    pub(crate) fn range_threads(
         &self,
         thread_filter: Option<u16>,
         start_cycle: u64,
         end_cycle: u64,
-    ) -> Result<Vec<PartialThread>, IndexError> {
+    ) -> Result<(Vec<PartialThread>, Resolver), IndexError> {
         let mut windows = Vec::new();
         for thread in &self.manifest.threads {
             if thread_filter.is_some_and(|wanted| wanted != thread.thread_id) {
@@ -451,182 +491,222 @@ impl<S: RangeSource> TraceIndex<S> {
             .iter()
             .flat_map(|(_, window)| window.clone())
             .collect::<Vec<_>>();
-        let mut pages = self.load_pages(&ordinals)?.into_iter();
-        Ok(windows
-            .into_iter()
-            .map(|(thread_id, window)| PartialThread {
-                thread_id,
-                pages: pages.by_ref().take(window.len()).collect(),
-            })
-            .collect())
+        let loaded = self.load_pages(&ordinals)?;
+        let mut pages = loaded.pages.into_iter();
+        Ok((
+            windows
+                .into_iter()
+                .map(|(thread_id, window)| PartialThread {
+                    thread_id,
+                    pages: pages.by_ref().take(window.len()).collect(),
+                })
+                .collect(),
+            loaded.resolver,
+        ))
     }
 
-    fn query_bounds(&self, start: Option<u64>, end: Option<u64>) -> (u64, u64) {
-        let start = start.or(self.info.begin_cycle).unwrap_or(0);
-        let end = end.or(self.info.end_cycle).unwrap_or(start);
-        (start, end)
+    /// CPU intervals overlapping a half-open range, earliest first. Equal to
+    /// the in-memory timeline's half-open query.
+    pub fn intervals(&self, query: &IntervalQuery) -> Result<CpuTimelineQueryResult, IndexError> {
+        self.page_intervals(query, false)
     }
 
-    /// CPU intervals in a range, as `CpuMonotonicTimelineIndex::query`
-    /// (or `query_overview` when `overview`) returns them.
-    pub fn intervals(
+    /// The range query over pages, in list or overview order.
+    pub(crate) fn page_intervals(
         &self,
-        query: &CpuTimelineQuery,
+        query: &IntervalQuery,
         overview: bool,
     ) -> Result<CpuTimelineQueryResult, IndexError> {
-        let (start, end) = self.query_bounds(query.start_cycle, query.end_cycle);
+        let range = query.range.unwrap_or_else(|| self.full_range());
         let catalog = self.catalog()?;
-        let threads = if start > end {
-            Vec::new()
+        let (threads, resolver) = if range.start_cycle > range.end_cycle {
+            (Vec::new(), Resolver::default())
         } else {
-            self.range_threads(query.thread_id, start, end)?
+            self.range_threads(query.thread_id, range.start_cycle, range.end_cycle)?
         };
-        Ok(query_loaded(
+        let timeline_query = CpuTimelineQuery {
+            start_cycle: Some(range.start_cycle),
+            end_cycle: Some(range.end_cycle),
+            thread_id: query.thread_id,
+            search: query.search.clone(),
+            limit: Some(query.limit),
+        };
+        let searching = query.search.is_some();
+        let names = if searching {
+            self.rendered_names(resolver.metadata_ids())?
+        } else {
+            FxHashMap::default()
+        };
+        let metadata = QueryMetadata::new(catalog, &resolver, &names);
+        let mut result = LoadedQuery {
             catalog,
-            &self.info,
-            self.incomplete(),
-            threads,
-            query,
-            overview,
-        )?)
+            metadata: &metadata,
+            info: &self.info,
+            incomplete: self.incomplete(),
+        }
+        .intervals(threads, &timeline_query, overview)?;
+        if !searching {
+            self.patch_interval_names(&mut result)?;
+        }
+        Ok(result)
     }
 
-    /// Timer statistics for a range, as
+    /// Give result rows the rendered names of their metadata timers.
+    pub(crate) fn patch_interval_names(
+        &self,
+        result: &mut CpuTimelineQueryResult,
+    ) -> Result<(), IndexError> {
+        let names = self.rendered_names(
+            result
+                .intervals
+                .iter()
+                .filter_map(|interval| interval.metadata_id),
+        )?;
+        for interval in &mut result.intervals {
+            if let Some(id) = interval.metadata_id {
+                interval.rendered_name = names.get(&id).cloned();
+            }
+        }
+        Ok(())
+    }
+
+    /// Timer statistics for a half-open range, as
     /// `CpuMonotonicTimelineIndex::aggregate_timers` returns them.
     pub fn timer_stats(
         &self,
         query: &CpuTimerStatsQuery,
     ) -> Result<CpuTimerStatsResult, IndexError> {
-        let (start, end) = self.query_bounds(query.start_cycle, query.end_cycle);
+        let full = self.full_range();
+        let start = query.start_cycle.unwrap_or(full.start_cycle);
+        let end = query.end_cycle.unwrap_or(full.end_cycle);
         let catalog = self.catalog()?;
-        let threads = if start >= end {
-            Vec::new()
+        let (threads, resolver) = if start >= end {
+            (Vec::new(), Resolver::default())
         } else {
             self.range_threads(query.thread_id, start, end)?
         };
-        Ok(aggregate_loaded(
+        let query = CpuTimerStatsQuery {
+            start_cycle: Some(start),
+            end_cycle: Some(end),
+            ..query.clone()
+        };
+        let searching = query.search.is_some();
+        let names = if searching {
+            self.rendered_names(resolver.metadata_ids())?
+        } else {
+            FxHashMap::default()
+        };
+        let metadata = QueryMetadata::new(catalog, &resolver, &names);
+        let mut result = LoadedQuery {
             catalog,
-            &self.info,
-            self.incomplete(),
-            threads,
-            query,
-        )?)
+            metadata: &metadata,
+            info: &self.info,
+            incomplete: self.incomplete(),
+        }
+        .timers(threads, &query)?;
+        if !searching {
+            let names =
+                self.rendered_names(result.timers.iter().filter_map(|row| row.metadata_id))?;
+            for row in &mut result.timers {
+                if let Some(id) = row.metadata_id {
+                    row.rendered_name = names.get(&id).cloned();
+                }
+            }
+        }
+        Ok(result)
     }
 
-    pub(crate) fn postings_directory(&self) -> Result<&[PostingsEntry], IndexError> {
-        if let Some(postings) = self.postings.get() {
-            return Ok(postings);
+    fn metadata_blocks(&self) -> Result<&[MetadataBlock], IndexError> {
+        if let Some(blocks) = self.metadata_blocks.get() {
+            return Ok(blocks);
         }
-        let bytes = Self::require(
-            SectionKind::PostingsDirectory,
-            self.read_sections(&[SectionKind::PostingsDirectory])?
-                .pop()
-                .flatten(),
-        )?;
-        let count = fixed_count(&bytes, POSTINGS_ENTRY_LEN, "PostingsDirectory")?;
-        let data_len = self
-            .manifest
-            .section(SectionKind::PostingsData)
-            .map_or(0, |section| section.raw_len);
-        let mut reader = Reader::with_limits(&bytes, manifest_limits(bytes.len()));
-        let mut entries = Vec::with_capacity(count);
+        let bytes = self
+            .read_section(SectionKind::MetadataBlockIndex)?
+            .unwrap_or_default();
+        let count = fixed_count(&bytes, 12 + BLOB_REF_LEN, "MetadataBlockIndex")?;
+        let mut cursor = Cursor::new(&bytes);
+        let mut blocks = Vec::with_capacity(count);
         for _ in 0..count {
-            let entry = PostingsEntry {
-                spec_id: reader.read_u32("Postings.SpecId")?,
-                page_count: reader.read_u32("Postings.PageCount")?,
-                offset: reader.read_u64("Postings.Offset")?,
-                len: reader.read_u32("Postings.Len")?,
-                begin_count: reader.read_u64("Postings.BeginCount")?,
+            let block = MetadataBlock {
+                first_id: cursor.u32("MetadataBlock.FirstId")?,
+                last_id: cursor.u32("MetadataBlock.LastId")?,
+                rows: cursor.u32("MetadataBlock.Rows")?,
+                blob: BlobRef::decode(&mut cursor.reader, self.file_len)?,
             };
-            if entry
-                .offset
-                .checked_add(u64::from(entry.len))
-                .is_none_or(|end| end > data_len)
-                || u64::from(entry.page_count) > self.manifest.page_count
+            if block.first_id > block.last_id
+                || blocks
+                    .last()
+                    .is_some_and(|last: &MetadataBlock| last.last_id >= block.first_id)
             {
                 return Err(IndexError::malformed(
-                    "PostingsDirectory",
-                    "postings location is invalid",
+                    "MetadataBlockIndex",
+                    "blocks are not sorted",
                 ));
             }
-            entries.push(entry);
+            blocks.push(block);
         }
-        if entries
-            .windows(2)
-            .any(|pair| pair[0].spec_id >= pair[1].spec_id)
-        {
-            return Err(IndexError::malformed(
-                "PostingsDirectory",
-                "spec ids are not sorted",
-            ));
-        }
-        let _ = self.postings.set(entries);
-        Ok(self.postings.get().expect("postings loaded"))
+        let _ = self.metadata_blocks.set(blocks);
+        Ok(self.metadata_blocks.get().expect("blocks loaded"))
     }
 
-    /// Sorted, distinct page ordinals listing any of `entries`, read in one
-    /// round trip. The postings data section is stored raw for range reads.
-    pub(crate) fn postings_pages(
+    /// Rendered names of metadata ids, reading only the blocks that hold
+    /// them (one round trip after the block index).
+    pub(crate) fn rendered_names(
         &self,
-        entries: &[PostingsEntry],
-    ) -> Result<Vec<usize>, IndexError> {
-        let Some(section) = self.manifest.section(SectionKind::PostingsData) else {
-            return Err(IndexError::malformed("manifest", "missing postings data"));
-        };
-        if section.codec != Codec::Raw {
-            return Err(IndexError::malformed(
-                "PostingsData",
-                "postings data must be stored raw",
-            ));
+        ids: impl IntoIterator<Item = u32>,
+    ) -> Result<FxHashMap<u32, String>, IndexError> {
+        let mut ids = ids.into_iter().collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(FxHashMap::default());
         }
-        let ranges = entries
-            .iter()
-            .filter(|entry| entry.len > 0)
-            .map(|entry| (section.offset + entry.offset, entry.len as usize))
-            .collect::<Vec<_>>();
-        let lists = if ranges.is_empty() {
-            Vec::new()
-        } else {
-            self.fetch(&ranges)?
-        };
-        let mut pages = Vec::new();
-        for (entry, bytes) in entries.iter().filter(|entry| entry.len > 0).zip(lists) {
-            let mut cursor = 0;
-            let mut ordinal = 0_u64;
-            let mut first = true;
-            for _ in 0..entry.page_count {
-                let delta = read_varint(&bytes, &mut cursor).ok_or_else(|| {
-                    IndexError::malformed("PostingsData", "postings list is truncated")
-                })?;
-                ordinal = if first {
-                    delta
+        ids.sort_unstable();
+        ids.dedup();
+        let blocks = self.metadata_blocks()?;
+        let mut wanted = Vec::new();
+        for id in &ids {
+            let index = blocks.partition_point(|block| block.last_id < *id);
+            if blocks.get(index).is_some_and(|block| block.first_id <= *id)
+                && wanted.last() != Some(&index)
+            {
+                wanted.push(index);
+            }
+        }
+        let raw = self.fetch_blobs(
+            &wanted
+                .iter()
+                .map(|index| blocks[*index].blob)
+                .collect::<Vec<_>>(),
+            "metadata block",
+        )?;
+        let started = Instant::now();
+        let mut names = FxHashMap::default();
+        for (index, bytes) in wanted.iter().zip(raw) {
+            let block = blocks[*index];
+            let mut cursor = Cursor::new(&bytes);
+            let mut id = block.first_id;
+            for row in 0..block.rows {
+                let delta = cursor.varint_u32("Metadata.Id")?;
+                id = if row == 0 {
+                    block.first_id.checked_add(delta)
                 } else {
-                    ordinal
-                        .checked_add(delta)
-                        .filter(|_| delta > 0)
-                        .ok_or_else(|| {
-                            IndexError::malformed("PostingsData", "postings are not increasing")
-                        })?
-                };
-                first = false;
-                if ordinal >= self.manifest.page_count {
-                    return Err(IndexError::malformed(
-                        "PostingsData",
-                        "postings page is out of range",
-                    ));
+                    id.checked_add(delta)
                 }
-                pages.push(ordinal as usize);
+                .ok_or_else(|| IndexError::malformed("Metadata.Id", "id overflows"))?;
+                let _spec = cursor.varint_u32("Metadata.Spec")?;
+                let len = cursor.varint("Metadata.NameLen")?;
+                if len > 0 {
+                    let len = usize::try_from(len - 1)
+                        .map_err(|_| IndexError::malformed("Metadata.Name", "too long"))?;
+                    let name = cursor.reader.read_bytes(len, "Metadata.Name")?;
+                    if ids.binary_search(&id).is_ok() {
+                        names.insert(id, String::from_utf8_lossy(name).into_owned());
+                    }
+                }
             }
-            if cursor != bytes.len() {
-                return Err(IndexError::malformed(
-                    "PostingsData",
-                    "postings list has trailing bytes",
-                ));
-            }
+            cursor.finish("MetadataBlock")?;
         }
-        pages.sort_unstable();
-        pages.dedup();
-        Ok(pages)
+        self.charge(started, |profile| &mut profile.section_decode_ms);
+        Ok(names)
     }
 
     /// Every frame of every type, sorted by type then begin cycle.
@@ -634,20 +714,18 @@ impl<S: RangeSource> TraceIndex<S> {
         if let Some(frames) = self.frames.get() {
             return Ok(frames);
         }
-        let bytes = self
-            .read_sections(&[SectionKind::Frames])?
-            .pop()
-            .flatten()
-            .unwrap_or_default();
-        let count = fixed_count(&bytes, FRAME_RECORD_LEN, "Frames")?;
-        let mut reader = Reader::with_limits(&bytes, manifest_limits(bytes.len()));
+        let bytes = self.read_section(SectionKind::Frames)?.unwrap_or_default();
+        let count = fixed_count(&bytes, 48, "Frames")?;
+        let mut cursor = Cursor::new(&bytes);
         let mut frames = Vec::with_capacity(count);
         for _ in 0..count {
-            let frame_number = reader.read_u64("Frame.Number")?;
-            let begin_cycle = reader.read_u64("Frame.BeginCycle")?;
-            let end_cycle = reader.read_u64("Frame.EndCycle")?;
-            let frame_type = FrameType::from_wire(reader.read_u8("Frame.Type")?);
-            reader.skip(7, "Frame.Padding")?;
+            let frame_number = cursor.u64("Frame.Number")?;
+            let begin_cycle = cursor.u64("Frame.BeginCycle")?;
+            let end_cycle = cursor.u64("Frame.EndCycle")?;
+            let gpu_submitted_work_count = cursor.u64("Frame.GpuWorkCount")?;
+            let gpu_submitted_work_cycles = cursor.u64("Frame.GpuWorkCycles")?;
+            let frame_type = FrameType::from_wire(cursor.u8("Frame.Type")?);
+            cursor.reader.skip(7, "Frame.Padding")?;
             let duration_cycles = end_cycle.saturating_sub(begin_cycle);
             frames.push(FrameRecord {
                 frame_type,
@@ -656,6 +734,8 @@ impl<S: RangeSource> TraceIndex<S> {
                 end_cycle,
                 duration_cycles,
                 duration_ms: cycles_ms(duration_cycles, self.frequency()),
+                gpu_submitted_work_count,
+                gpu_submitted_work_cycles,
             });
         }
         let _ = self.frames.set(frames);
@@ -670,23 +750,20 @@ impl<S: RangeSource> TraceIndex<S> {
     ) -> Result<BookmarksResult, IndexError> {
         if self.bookmarks.get().is_none() {
             let bytes = self
-                .read_sections(&[SectionKind::Bookmarks])?
-                .pop()
-                .flatten()
+                .read_section(SectionKind::Bookmarks)?
                 .unwrap_or_default();
-            let count = self
-                .manifest
-                .section(SectionKind::Bookmarks)
-                .map_or(0, |section| section.item_count);
-            let (records, text) = split_records(&bytes, count, BOOKMARK_RECORD_LEN, "Bookmarks")?;
-            let mut reader = Reader::with_limits(records, manifest_limits(records.len()));
+            let count = self.item_count(SectionKind::Bookmarks);
+            let (records, text) = split_records(&bytes, count, 16, "Bookmarks")?;
+            let mut cursor = Cursor::new(records);
             let mut rows = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let cycle = reader.read_u64("Bookmark.Cycle")?;
-                let offset = reader.read_u32("Bookmark.TextOffset")?;
-                let len = reader.read_u32("Bookmark.TextLen")?;
-                check_text(text, offset, len, "Bookmark.Text")?;
-                rows.push((cycle, (offset, len)));
+                let cycle = cursor.u64("Bookmark.Cycle")?;
+                let reference = (
+                    cursor.u32("Bookmark.TextOffset")?,
+                    cursor.u32("Bookmark.TextLen")?,
+                );
+                check_text(text, reference, "Bookmark.Text")?;
+                rows.push((cycle, reference));
             }
             let _ = self.bookmarks.set((rows, text.to_vec()));
         }
@@ -705,12 +782,18 @@ impl<S: RangeSource> TraceIndex<S> {
             bookmarks: matching
                 .into_iter()
                 .take(limit)
-                .map(|&(cycle, (offset, len))| BookmarkRow {
+                .map(|&(cycle, reference)| BookmarkRow {
                     cycle,
-                    message: text_of(text, offset, len),
+                    message: text_of(text, reference),
                 })
                 .collect(),
         })
+    }
+
+    fn item_count(&self, kind: SectionKind) -> u64 {
+        self.manifest
+            .section(kind)
+            .map_or(0, |section| section.item_count)
     }
 
     /// Log messages in a range (all when `None`), in cycle order.
@@ -721,48 +804,58 @@ impl<S: RangeSource> TraceIndex<S> {
                 .into_iter();
             let points = sections.next().flatten().unwrap_or_default();
             let messages = sections.next().flatten().unwrap_or_default();
-            let point_count = self
-                .manifest
-                .section(SectionKind::LogPoints)
-                .map_or(0, |section| section.item_count);
-            let (records, text) =
-                split_records(&points, point_count, LOG_POINT_RECORD_LEN, "LogPoints")?;
-            let mut reader = Reader::with_limits(records, manifest_limits(records.len()));
+            let point_count = self.item_count(SectionKind::LogPoints);
+            let (records, point_text) = split_records(&points, point_count, 32, "LogPoints")?;
+            let mut cursor = Cursor::new(records);
             let mut point_rows = Vec::with_capacity(point_count as usize);
             for _ in 0..point_count {
-                let _point = reader.read_u64("LogPoint.Id")?;
-                let verbosity = crate::utrace::log_verbosity(reader.read_u8("LogPoint.Verbosity")?);
-                reader.skip(7, "LogPoint.Padding")?;
+                let _point = cursor.u64("LogPoint.Id")?;
+                let verbosity = crate::utrace::log_verbosity(cursor.u8("LogPoint.Verbosity")?);
+                cursor.reader.skip(7, "LogPoint.Padding")?;
                 let category = (
-                    reader.read_u32("LogPoint.CategoryOffset")?,
-                    reader.read_u32("LogPoint.CategoryLen")?,
+                    cursor.u32("LogPoint.CategoryOffset")?,
+                    cursor.u32("LogPoint.CategoryLen")?,
                 );
                 let format = (
-                    reader.read_u32("LogPoint.FormatOffset")?,
-                    reader.read_u32("LogPoint.FormatLen")?,
+                    cursor.u32("LogPoint.FormatOffset")?,
+                    cursor.u32("LogPoint.FormatLen")?,
                 );
-                check_text(text, category.0, category.1, "LogPoint.Category")?;
-                check_text(text, format.0, format.1, "LogPoint.Format")?;
+                check_text(point_text, category, "LogPoint.Category")?;
+                check_text(point_text, format, "LogPoint.Format")?;
                 point_rows.push((verbosity, category, format));
             }
-            let count = fixed_count(&messages, LOG_MESSAGE_RECORD_LEN, "LogMessages")?;
-            let mut reader = Reader::with_limits(&messages, manifest_limits(messages.len()));
-            let mut message_rows = Vec::with_capacity(count);
-            for _ in 0..count {
-                let cycle = reader.read_u64("LogMessage.Cycle")?;
-                let point = reader.read_u32("LogMessage.Point")?;
+            let message_count = self.item_count(SectionKind::LogMessages);
+            let (records, message_text) =
+                split_records(&messages, message_count, 20, "LogMessages")?;
+            let mut cursor = Cursor::new(records);
+            let mut message_rows = Vec::with_capacity(message_count as usize);
+            for _ in 0..message_count {
+                let cycle = cursor.u64("LogMessage.Cycle")?;
+                let point = cursor.u32("LogMessage.Point")?;
+                let text = (
+                    cursor.u32("LogMessage.TextOffset")?,
+                    cursor.u32("LogMessage.TextLen")?,
+                );
                 if point as usize >= point_rows.len() {
                     return Err(IndexError::malformed(
                         "LogMessages",
                         "log point index out of range",
                     ));
                 }
-                message_rows.push((cycle, point));
+                check_text(message_text, text, "LogMessage.Text")?;
+                message_rows.push((cycle, point, text));
+            }
+            if message_rows.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+                return Err(IndexError::malformed(
+                    "LogMessages",
+                    "messages are not sorted by cycle",
+                ));
             }
             let _ = self.logs.set(LoadedLogs {
                 points: point_rows,
                 messages: message_rows,
-                text: text.to_vec(),
+                point_text: point_text.to_vec(),
+                message_text: message_text.to_vec(),
             });
         }
         let logs = self.logs.get().expect("logs loaded");
@@ -770,9 +863,9 @@ impl<S: RangeSource> TraceIndex<S> {
         let (first, last) = range.map_or((0, logs.messages.len()), |range| {
             (
                 logs.messages
-                    .partition_point(|(cycle, _)| *cycle < range.start_cycle),
+                    .partition_point(|(cycle, ..)| *cycle < range.start_cycle),
                 logs.messages
-                    .partition_point(|(cycle, _)| *cycle < range.end_cycle),
+                    .partition_point(|(cycle, ..)| *cycle < range.end_cycle),
             )
         });
         let last = last.max(first);
@@ -783,17 +876,37 @@ impl<S: RangeSource> TraceIndex<S> {
             messages: logs.messages[first..last]
                 .iter()
                 .take(limit)
-                .map(|&(cycle, point)| {
+                .map(|&(cycle, point, text)| {
                     let (verbosity, category, format) = logs.points[point as usize];
                     LogRow {
                         cycle,
-                        category: text_of(&logs.text, category.0, category.1),
+                        category: text_of(&logs.point_text, category),
                         verbosity,
-                        format: text_of(&logs.text, format.0, format.1),
+                        format: text_of(&logs.point_text, format),
+                        message: text_of(&logs.message_text, text),
                     }
                 })
                 .collect(),
         })
+    }
+
+    /// An embedded JSON section (digest, dashboard or inventory), read only
+    /// on request. `None` when the index has no such section.
+    pub fn json_section(&self, kind: SectionKind) -> Result<Option<String>, IndexError> {
+        if !matches!(
+            kind,
+            SectionKind::Digest | SectionKind::Dashboard | SectionKind::Inventory
+        ) {
+            return Err(IndexError::InvalidQuery(format!(
+                "{kind:?} is not a JSON section"
+            )));
+        }
+        self.read_section(kind)?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|_| IndexError::malformed(format!("{kind:?}"), "not UTF-8"))
+            })
+            .transpose()
     }
 }
 
@@ -810,28 +923,11 @@ fn inflate_section(entry: &SectionEntry, stored: Vec<u8>) -> Result<Vec<u8>, Ind
     }
 }
 
-fn inflate(stored: &[u8], raw_len: usize, what: &'static str) -> Result<Vec<u8>, IndexError> {
-    let mut raw = vec![0_u8; raw_len];
-    match lz4_flex::block::decompress_into(stored, &mut raw) {
-        Ok(written) if written == raw_len => Ok(raw),
-        Ok(_) => Err(IndexError::malformed(what, "LZ4 data has the wrong length")),
-        Err(error) => Err(IndexError::malformed(what, error.to_string())),
-    }
-}
-
-fn decode_stored_page(entry: &DirectoryEntry, stored: Vec<u8>) -> Result<Page, IndexError> {
-    if checksum(&stored) != entry.checksum {
-        return Err(IndexError::malformed("page", "checksum mismatch"));
-    }
-    let body = match entry.codec() {
-        Codec::Raw => stored,
-        Codec::Lz4 => inflate(&stored, entry.raw_len as usize, "page")?,
-    };
-    let page = decode_page_body(&body, entry.begin_cycle, entry.end_cycle)?;
-    Ok(page)
-}
-
-fn fixed_count(bytes: &[u8], record_len: usize, what: &'static str) -> Result<usize, IndexError> {
+pub(crate) fn fixed_count(
+    bytes: &[u8],
+    record_len: usize,
+    what: &'static str,
+) -> Result<usize, IndexError> {
     if bytes.len() % record_len != 0 {
         return Err(IndexError::malformed(
             what,
@@ -855,7 +951,7 @@ fn split_records<'a>(
     Ok(bytes.split_at(records))
 }
 
-fn check_text(text: &[u8], offset: u32, len: u32, what: &'static str) -> Result<(), IndexError> {
+fn check_text(text: &[u8], (offset, len): TextRef, what: &'static str) -> Result<(), IndexError> {
     let end = (offset as usize).checked_add(len as usize);
     if end.is_none_or(|end| end > text.len()) {
         return Err(IndexError::malformed(what, "text reference out of range"));
@@ -863,7 +959,7 @@ fn check_text(text: &[u8], offset: u32, len: u32, what: &'static str) -> Result<
     Ok(())
 }
 
-fn text_of(text: &[u8], offset: u32, len: u32) -> String {
+fn text_of(text: &[u8], (offset, len): TextRef) -> String {
     String::from_utf8_lossy(&text[offset as usize..offset as usize + len as usize]).into_owned()
 }
 
