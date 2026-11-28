@@ -6,7 +6,7 @@
 //! values, so disk queries run the exact range query and timer aggregation
 //! code used in memory over only the pages they loaded.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uasset_parser::{ArchiveLimits, Reader};
 
 use super::{
@@ -374,6 +374,15 @@ impl LoadedCatalog {
                 text_at(&self.strings, spec.name).unwrap_or_default(),
             )
         })
+    }
+
+    /// Metadata ids whose spec is in `specs`.
+    pub(crate) fn metadata_ids_of(&self, specs: &FxHashSet<u32>) -> FxHashSet<u32> {
+        self.metadata
+            .iter()
+            .filter(|row| specs.contains(&row.spec_id))
+            .map(|row| row.id)
+            .collect()
     }
 
     /// Resolved spec id only, without allocating a name.

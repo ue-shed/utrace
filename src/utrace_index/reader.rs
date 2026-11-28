@@ -4,8 +4,9 @@
 //! directory, postings and other sections load on first use, and pages load
 //! per query. Every read goes through the caller's [`RangeSource`].
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::path::Path;
+use std::time::Instant;
 
 use serde::Serialize;
 use uasset_parser::Reader;
@@ -65,8 +66,31 @@ pub(crate) struct LoadedLogs {
     text: Vec<u8>,
 }
 
+/// Wall time a reader spent in each phase, cumulative since open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct ReadProfile {
+    /// Waiting for the range source.
+    pub fetch_ms: f64,
+    /// Checksumming, LZ4 inflation and page body decoding.
+    pub page_decode_ms: f64,
+    /// Checksumming, inflating and decoding sections (catalogs, directory).
+    pub section_decode_ms: f64,
+}
+
+impl ReadProfile {
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            fetch_ms: self.fetch_ms - earlier.fetch_ms,
+            page_decode_ms: self.page_decode_ms - earlier.page_decode_ms,
+            section_decode_ms: self.section_decode_ms - earlier.section_decode_ms,
+        }
+    }
+}
+
 /// An opened index. Sections are cached after their first load.
 pub struct TraceIndex<S> {
+    profile: Cell<ReadProfile>,
     source: S,
     file_len: u64,
     manifest: Manifest,
@@ -111,6 +135,7 @@ impl<S: RangeSource> TraceIndex<S> {
             end_cycle: manifest.end_cycle,
         };
         Ok(Self {
+            profile: Cell::new(ReadProfile::default()),
             source,
             file_len,
             manifest,
@@ -122,6 +147,24 @@ impl<S: RangeSource> TraceIndex<S> {
             bookmarks: OnceCell::new(),
             logs: OnceCell::new(),
         })
+    }
+
+    /// Cumulative phase timings of this reader.
+    pub fn profile(&self) -> ReadProfile {
+        self.profile.get()
+    }
+
+    fn charge(&self, started: Instant, phase: impl FnOnce(&mut ReadProfile) -> &mut f64) {
+        let mut profile = self.profile.get();
+        *phase(&mut profile) += started.elapsed().as_secs_f64() * 1_000.0;
+        self.profile.set(profile);
+    }
+
+    fn fetch(&self, ranges: &[(u64, usize)]) -> std::io::Result<Vec<Vec<u8>>> {
+        let started = Instant::now();
+        let fetched = self.source.read_ranges(ranges);
+        self.charge(started, |profile| &mut profile.fetch_ms);
+        fetched
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -203,7 +246,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut stored = if ranges.is_empty() {
             Vec::new()
         } else {
-            self.source.read_ranges(&ranges)?
+            self.fetch(&ranges)?
         }
         .into_iter();
         entries
@@ -214,7 +257,10 @@ impl<S: RangeSource> TraceIndex<S> {
                         let bytes = stored.next().ok_or_else(|| {
                             IndexError::malformed("source", "range source returned too few ranges")
                         })?;
-                        inflate_section(entry, bytes)
+                        let started = Instant::now();
+                        let inflated = inflate_section(entry, bytes);
+                        self.charge(started, |profile| &mut profile.section_decode_ms);
+                        inflated
                     })
                     .transpose()
             })
@@ -239,7 +285,9 @@ impl<S: RangeSource> TraceIndex<S> {
             if self.directory.get().is_none() {
                 kinds.push(SectionKind::PageDirectory);
             }
-            let mut sections = self.read_sections(&kinds)?.into_iter().zip(kinds);
+            let fetched = self.read_sections(&kinds)?;
+            let started = Instant::now();
+            let mut sections = fetched.into_iter().zip(kinds);
             if self.catalog.get().is_none() {
                 let (strings, _) = sections.next().expect("requested strings");
                 let (specs, _) = sections.next().expect("requested specs");
@@ -256,6 +304,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 let directory = self.decode_directory(&Self::require(kind, directory)?)?;
                 let _ = self.directory.set(directory);
             }
+            self.charge(started, |profile| &mut profile.section_decode_ms);
         }
         Ok((
             self.catalog.get().expect("catalog loaded"),
@@ -338,18 +387,21 @@ impl<S: RangeSource> TraceIndex<S> {
             .iter()
             .map(|entry| (entry.offset, entry.stored_len as usize))
             .collect::<Vec<_>>();
-        let stored = self.source.read_ranges(&ranges)?;
+        let stored = self.fetch(&ranges)?;
         if stored.len() != entries.len() {
             return Err(IndexError::malformed(
                 "source",
                 "range source returned the wrong number of ranges",
             ));
         }
-        entries
+        let started = Instant::now();
+        let pages = entries
             .iter()
             .zip(stored)
             .map(|(entry, bytes)| decode_stored_page(entry, bytes))
-            .collect()
+            .collect();
+        self.charge(started, |profile| &mut profile.page_decode_ms);
+        pages
     }
 
     /// Page ordinals of a thread that a range walk over `[start, end]` needs:
@@ -535,7 +587,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let lists = if ranges.is_empty() {
             Vec::new()
         } else {
-            self.source.read_ranges(&ranges)?
+            self.fetch(&ranges)?
         };
         let mut pages = Vec::new();
         for (entry, bytes) in entries.iter().filter(|entry| entry.len > 0).zip(lists) {

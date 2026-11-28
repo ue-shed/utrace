@@ -33,7 +33,7 @@ mod tests;
 pub use build::{BuildOptions, BuildReport, SectionSize, build_index, default_index_path};
 pub use format::{Codec, FORMAT_VERSION, Manifest, SectionEntry, SectionKind, ThreadEntry};
 pub use model::*;
-pub use reader::{SourceCheck, SourceCheckMode, TraceIndex};
+pub use reader::{ReadProfile, SourceCheck, SourceCheckMode, TraceIndex};
 pub use source::{CountingSource, FileSource, MemorySource, RangeSource, ReadStats};
 pub use verify::{VerifyOptions, VerifyReport, verify_trace};
 

@@ -10,7 +10,7 @@ use utrace_parser::utrace::{CpuTimelineQuery, CpuTimerStatsQuery, TimerGrouping}
 use utrace_parser::utrace_index::{
     BuildOptions, ButterflyQuery, CallTreeNode, CallTreeQuery, CountingSource, CycleRange,
     DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord, FrameType, IndexError,
-    InstanceQuery, ReadStats, ScopeSelector, SourceCheck, SourceCheckMode, TraceIndex,
+    InstanceQuery, ReadProfile, ReadStats, ScopeSelector, SourceCheck, SourceCheckMode, TraceIndex,
     VerifyOptions, build_index, default_index_path, verify_trace,
 };
 
@@ -400,6 +400,8 @@ fn write_failure(format: OutputFormat, subcommand: Subcommand, failure: &Failure
 struct IoReport {
     open: ReadStats,
     query: ReadStats,
+    /// Where query time went; the rest is walking and aggregation.
+    query_profile: ReadProfile,
     open_ms: f64,
     query_ms: f64,
 }
@@ -814,6 +816,7 @@ fn render<T: Serialize>(
                 io: IoReport {
                     open,
                     query,
+                    query_profile: index.profile(),
                     open_ms,
                     query_ms,
                 },

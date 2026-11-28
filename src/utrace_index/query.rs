@@ -19,6 +19,7 @@ use super::model::{
 };
 use super::reader::TraceIndex;
 use super::source::RangeSource;
+use crate::utrace_monotonic_timeline::CpuTimerRef;
 use crate::utrace_monotonic_timeline::persist::{
     LoadedCatalog, NextPage, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
 };
@@ -32,7 +33,36 @@ const MAX_EDGE_ROWS: usize = 1_000;
 pub(crate) struct ResolvedScope {
     pub(crate) matched: ScopeMatch,
     pub(crate) entries: Vec<PostingsEntry>,
-    pub(crate) spec_ids: FxHashSet<u32>,
+    pub(crate) targets: TargetSet,
+}
+
+/// Timers that resolve to the selected specs, precomputed so the walk tests
+/// membership without a catalog lookup per scope.
+pub(crate) struct TargetSet {
+    specs: FxHashSet<u32>,
+    metadata: FxHashSet<u32>,
+    /// Unresolved metadata maps to `u32::MAX`; resolve when that is selected.
+    unresolved_selected: bool,
+}
+
+impl TargetSet {
+    fn new(catalog: &LoadedCatalog, specs: FxHashSet<u32>) -> Self {
+        Self {
+            metadata: catalog.metadata_ids_of(&specs),
+            unresolved_selected: specs.contains(&u32::MAX),
+            specs,
+        }
+    }
+
+    fn contains(&self, catalog: &LoadedCatalog, timer: CpuTimerRef) -> bool {
+        match timer {
+            CpuTimerRef::Spec(id) => self.specs.contains(&id),
+            CpuTimerRef::Metadata(id) => {
+                self.metadata.contains(&id)
+                    || (self.unresolved_selected && catalog.resolve_spec(timer) == u32::MAX)
+            }
+        }
+    }
 }
 
 impl<S: RangeSource> TraceIndex<S> {
@@ -92,7 +122,7 @@ impl<S: RangeSource> TraceIndex<S> {
         Ok(ResolvedScope {
             matched,
             entries,
-            spec_ids: spec_ids.into_iter().collect(),
+            targets: TargetSet::new(catalog, spec_ids.into_iter().collect()),
         })
     }
 
@@ -142,7 +172,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let walk_end = self.info().end_cycle.unwrap_or(0);
         let mut visitor = InstanceVisitor {
             catalog,
-            targets: &scope.spec_ids,
+            targets: &scope.targets,
             range,
             thread_id: 0,
             limit,
@@ -152,9 +182,10 @@ impl<S: RangeSource> TraceIndex<S> {
             total: 0,
         };
         let candidates = self.postings_pages(&scope.entries)?;
+        // Plan every thread first so all listed pages arrive in one round trip.
+        let directory = self.directory()?;
+        let mut plans = Vec::new();
         for thread in self.selected_threads(query.thread_id)? {
-            visitor.thread_id = thread.thread_id;
-            let directory = self.directory()?;
             let thread_pages =
                 thread.first_page as usize..(thread.first_page + thread.page_count) as usize;
             // An instance overlapping the range closes in a listed page that
@@ -162,12 +193,12 @@ impl<S: RangeSource> TraceIndex<S> {
             // instances closing there; an instance still open at the range end
             // is on the initial stack of the first listed page after it, and
             // later pages are fetched only while such an instance is open.
-            let in_thread = candidates
+            let mut selected = Vec::new();
+            for ordinal in candidates
                 .iter()
                 .copied()
-                .filter(|ordinal| thread_pages.contains(ordinal));
-            let mut selected = Vec::new();
-            for ordinal in in_thread {
+                .filter(|ordinal| thread_pages.contains(ordinal))
+            {
                 let page = &directory[ordinal];
                 if page.begin_cycle >= range.end_cycle {
                     selected.push(ordinal);
@@ -177,7 +208,16 @@ impl<S: RangeSource> TraceIndex<S> {
                     selected.push(ordinal);
                 }
             }
-            let pages = self.load_pages(&selected)?;
+            plans.push((thread.thread_id, thread_pages, selected));
+        }
+        let all = plans
+            .iter()
+            .flat_map(|(_, _, selected)| selected.iter().copied())
+            .collect::<Vec<_>>();
+        let mut loaded = self.load_pages(&all)?.into_iter();
+        for (thread_id, thread_pages, selected) in plans {
+            visitor.thread_id = thread_id;
+            let pages = loaded.by_ref().take(selected.len()).collect();
             for run in runs(&selected, pages) {
                 let last = run.last_ordinal;
                 let mut prefetched = run.pages.into_iter();
@@ -192,7 +232,7 @@ impl<S: RangeSource> TraceIndex<S> {
                         }
                         let pending = stack.iter().any(|frame| {
                             frame.begin < range.end_cycle
-                                && scope.spec_ids.contains(&catalog.resolve_spec(frame.timer))
+                                && scope.targets.contains(catalog, frame.timer)
                         });
                         if !pending {
                             return Ok(NextPage::Stop(RunEnd::Discard));
@@ -238,7 +278,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let catalog = self.catalog()?;
         let mut visitor = ButterflyVisitor {
             catalog,
-            targets: &scope.spec_ids,
+            targets: &scope.targets,
             range,
             count: 0,
             inclusive: 0,
@@ -247,6 +287,7 @@ impl<S: RangeSource> TraceIndex<S> {
             callees: FxHashMap::default(),
         };
         let candidates = self.postings_pages(&scope.entries)?;
+        let mut plans = Vec::new();
         for thread in self.selected_threads(query.thread_id)? {
             let window = self.window(thread, range.start_cycle, range.end_cycle)?;
             let selected = candidates
@@ -254,7 +295,15 @@ impl<S: RangeSource> TraceIndex<S> {
                 .copied()
                 .filter(|ordinal| window.contains(ordinal))
                 .collect::<Vec<_>>();
-            let pages = self.load_pages(&selected)?;
+            plans.push((window, selected));
+        }
+        let all = plans
+            .iter()
+            .flat_map(|(_, selected)| selected.iter().copied())
+            .collect::<Vec<_>>();
+        let mut loaded = self.load_pages(&all)?.into_iter();
+        for (window, selected) in plans {
+            let pages = loaded.by_ref().take(selected.len()).collect();
             for run in runs(&selected, pages) {
                 // A run that reaches the window end is clipped there; one
                 // followed by an unlisted page cannot hold an open instance.
@@ -449,7 +498,7 @@ impl InstanceCandidate {
 
 struct InstanceVisitor<'a> {
     catalog: &'a LoadedCatalog,
-    targets: &'a FxHashSet<u32>,
+    targets: &'a TargetSet,
     range: CycleRange,
     thread_id: u16,
     limit: usize,
@@ -462,10 +511,10 @@ struct InstanceVisitor<'a> {
 
 impl ScopeVisitor for InstanceVisitor<'_> {
     fn close(&mut self, ancestors: &[WalkFrame], frame: &WalkFrame, end: u64, terminated: bool) {
-        let spec_id = self.catalog.resolve_spec(frame.timer);
-        if !self.targets.contains(&spec_id) {
+        if !self.targets.contains(self.catalog, frame.timer) {
             return;
         }
+        let spec_id = self.catalog.resolve_spec(frame.timer);
         let in_range = self.range.overlaps(frame.begin, end)
             || (frame.begin == end
                 && frame.begin >= self.range.start_cycle
@@ -511,7 +560,7 @@ type EdgeMap = FxHashMap<Option<u32>, (u64, u64)>;
 
 struct ButterflyVisitor<'a> {
     catalog: &'a LoadedCatalog,
-    targets: &'a FxHashSet<u32>,
+    targets: &'a TargetSet,
     range: CycleRange,
     count: u64,
     inclusive: u64,
@@ -525,12 +574,16 @@ impl ScopeVisitor for ButterflyVisitor<'_> {
         if !self.range.overlaps(frame.begin, end) {
             return;
         }
-        let spec_id = self.catalog.resolve_spec(frame.timer);
+        let is_target = self.targets.contains(self.catalog, frame.timer);
+        let parent = ancestors.last().map(|parent| parent.timer);
+        let parent_is_target =
+            parent.is_some_and(|parent| self.targets.contains(self.catalog, parent));
+        if !is_target && !parent_is_target {
+            return;
+        }
         let clipped = self.range.clip(frame.begin, end);
-        let parent = ancestors
-            .last()
-            .map(|parent| self.catalog.resolve_spec(parent.timer));
-        if self.targets.contains(&spec_id) {
+        let parent = parent.map(|parent| self.catalog.resolve_spec(parent));
+        if is_target {
             self.count += 1;
             self.inclusive = self.inclusive.saturating_add(clipped);
             self.self_time = self
@@ -540,7 +593,8 @@ impl ScopeVisitor for ButterflyVisitor<'_> {
             caller.0 += 1;
             caller.1 = caller.1.saturating_add(clipped);
         }
-        if parent.is_some_and(|parent| self.targets.contains(&parent)) {
+        if parent_is_target {
+            let spec_id = self.catalog.resolve_spec(frame.timer);
             let callee = self.callees.entry(Some(spec_id)).or_default();
             callee.0 += 1;
             callee.1 = callee.1.saturating_add(clipped);
