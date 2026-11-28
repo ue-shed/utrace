@@ -23,7 +23,8 @@ cargo run -- utrace timeline query Trace.utix --format json
 cargo run -- utrace coverage Trace.utrace --format json
 cargo run -- utrace html Trace.utrace --output Trace.html
 cargo run -- utrace slice Trace.utrace --output Slice.utrace --window <start_cycle>:<end_cycle> [--window ...] --format json
-cargo run -- utrace digest Trace.utrace --format json [--from-bookmark <text>] [--to-bookmark <text>]
+cargo run -- utrace digest Trace.utrace --format json [--from-bookmark <text>] [--to-bookmark <text>] [--rows top|complete]
+cargo run -- utrace diff Baseline.digest.json Candidate.digest.json [--format json]
 cargo run -- utrace bundle Trace.utrace --output RunBundle [--from-bookmark <text>] [--to-bookmark <text>]
 ```
 
@@ -32,6 +33,10 @@ capture, slices the windows the digest selected, and writes `bundle.json`,
 `digest.json` and `slice.utrace` into one directory. The web app opens the
 bundle at `/utrace/run?bundle=<url of bundle.json>` or from local files. See
 [`docs/utrace-run-bundle.md`](docs/utrace-run-bundle.md).
+
+`utrace digest` also lists findings (candidate problems with the numbers,
+thresholds and falsifiers behind them), and `utrace diff` compares two digests
+of the same benchmark; see [`docs/utrace-digest.md`](docs/utrace-digest.md).
 
 `utrace slice` writes a much smaller `.utrace` that keeps full detail only for
 the given half-open cycle windows. CPU scopes, GPU breadcrumbs and work,
