@@ -70,7 +70,7 @@ Options:
   --limit <n>                          Rows returned (default 20; results say when truncated).
   --index <path>                       Use this index for a trace target.
   --source-check sampled|full|none     Staleness check (default: sampled, about 68 KiB read).
-  --no-compress, --page-merge <n>, --row-cap <n>   Build options.
+  --no-compress, --no-digest, --page-merge <n>, --row-cap <n>   Build options.
   --format text|json                   Output format (default: text).
 
 Every query reports the range requests, bytes and time it needed. Exit code
@@ -268,6 +268,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "--index" => options.index = Some(PathBuf::from(take(&mut index)?)),
             "-o" | "--output" => options.output = Some(PathBuf::from(take(&mut index)?)),
             "--no-compress" => options.build.compress = false,
+            "--no-digest" => options.build.embed_digest = false,
             "--page-merge" => {
                 options.build.page_merge = number::<usize>(&take(&mut index)?, flag)?.clamp(1, 16);
             }

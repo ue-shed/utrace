@@ -49,6 +49,8 @@ const METADATA_BLOCK_BYTES: usize = 32 * 1024;
 const LEVEL_BASE: u64 = 256;
 const LEVEL_RATIO: u64 = 16;
 const MIN_LEVEL_ROWS: u64 = 64;
+/// Scope directory records per block.
+const SCOPE_DIRECTORY_BLOCK: usize = 256;
 /// Pages compressed together before writing, bounding build memory.
 const PAGE_BATCH: usize = 512;
 
@@ -60,6 +62,8 @@ pub struct BuildOptions {
     pub page_merge: usize,
     /// Specs with at most this many instances store every instance.
     pub scope_row_cap: u32,
+    /// Compute and embed the digest (a second CPU pass during the build).
+    pub embed_digest: bool,
 }
 
 impl Default for BuildOptions {
@@ -68,6 +72,7 @@ impl Default for BuildOptions {
             compress: true,
             page_merge: 1,
             scope_row_cap: 8_192,
+            embed_digest: true,
         }
     }
 }
@@ -136,7 +141,7 @@ pub(crate) struct Decoded {
 /// Decode a trace file once: stream it through a progressive session with
 /// the exact CPU timeline. Annotations and the digest are computed from the
 /// decoded streams on a second thread while the dashboard pass runs.
-pub(crate) fn decode_trace(path: &Path) -> Result<Decoded, IndexError> {
+pub(crate) fn decode_trace(path: &Path, embed_digest: bool) -> Result<Decoded, IndexError> {
     let started = Instant::now();
     let sample_hash = sample_hash(&FileSource::open(path)?)?;
     #[cfg(feature = "utrace-parallel")]
@@ -158,18 +163,30 @@ pub(crate) fn decode_trace(path: &Path) -> Result<Decoded, IndexError> {
     let started = Instant::now();
     let (dashboard, inventory, timeline, gpu, (annotations, digest)) = session
         .finish_for_trace_index(|header, decoded, frame_timing, source_identity| {
-            let annotations = timestamped_annotations(header, decoded);
-            let digest = digest_from_parts(
-                &DigestTransport {
-                    header,
-                    decoded,
-                    frame_timing,
-                    source_identity,
-                },
-                &DigestOptions::default(),
-            )
-            .map_err(|error| error.to_string());
-            (annotations, digest)
+            // The digest and the annotation pass each read the streams; run
+            // them side by side, next to the dashboard pass.
+            std::thread::scope(|scope| {
+                let digest = scope.spawn(|| {
+                    if !embed_digest {
+                        return Err("not requested (--no-digest)".to_owned());
+                    }
+                    digest_from_parts(
+                        &DigestTransport {
+                            header,
+                            decoded,
+                            frame_timing,
+                            source_identity,
+                        },
+                        &DigestOptions::default(),
+                    )
+                    .map_err(|error| error.to_string())
+                });
+                let annotations = timestamped_annotations(header, decoded);
+                let digest = digest
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                (annotations, digest)
+            })
         })?;
     let finish_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let info = timeline.info();
@@ -201,7 +218,7 @@ pub fn build_index(
     output: &Path,
     options: BuildOptions,
 ) -> Result<BuildReport, IndexError> {
-    let decoded = decode_trace(trace)?;
+    let decoded = decode_trace(trace, options.embed_digest)?;
     let mut report = write_index_file(&decoded.write_input(), options, output)?;
     report.decode_ms = decoded.decode_ms;
     report.finish_ms = decoded.finish_ms;
@@ -968,11 +985,30 @@ pub(crate) fn write_index<W: Write>(
         if has_rows {
             instance_rows += spec_stats.row_count;
         }
-        scope_directory.put_u32(*spec);
-        scope_directory.put_u32(u32::from(has_rows) | (u32::from(big) << 1));
-        scope_directory.put_u64(spec_stats.count);
-        blob.encode(&mut scope_directory);
+        let mut record = Vec::with_capacity(40);
+        record.put_u32(*spec);
+        record.put_u32(u32::from(has_rows) | (u32::from(big) << 1));
+        record.put_u64(spec_stats.count);
+        blob.encode(&mut record);
+        scope_directory.push((*spec, record));
     }
+    // The scope directory is paged too: a small block index, and blocks of
+    // directory records stored with the blobs.
+    let mut scope_index = Vec::new();
+    for block in scope_directory.chunks(SCOPE_DIRECTORY_BLOCK) {
+        let raw = block
+            .iter()
+            .flat_map(|(_, record)| record.iter().copied())
+            .collect::<Vec<_>>();
+        let stored = deflate(&raw, compress);
+        let blob = out.blob(&stored, raw.len())?;
+        scope_raw += raw.len() as u64;
+        scope_index.put_u32(block[0].0);
+        scope_index.put_u32(block[block.len() - 1].0);
+        scope_index.put_u32(block.len() as u32);
+        blob.encode(&mut scope_index);
+    }
+    let scope_directory = scope_index;
     sections.push(out.region(SectionKind::ScopeBlobs, scope_start, spec_ids.len() as u64));
     sizes.push(SectionSize {
         name: "ScopeBlobs".into(),

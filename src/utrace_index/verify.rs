@@ -85,7 +85,7 @@ type MemoryIndex<'a> = TraceIndex<CountingSource<MemorySource<&'a [u8]>>>;
 
 pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport, IndexError> {
     let started = Instant::now();
-    let decoded = decode_trace(path)?;
+    let decoded = decode_trace(path, true)?;
     let build = options.build.unwrap_or_default();
     let mut bytes = Vec::new();
     write_index(&decoded.write_input(), build, &mut bytes)?;
@@ -713,7 +713,7 @@ fn scope_queries(
         ));
     }
     if let Some(frequent) = index
-        .scope_directory()?
+        .all_scope_entries()?
         .iter()
         .filter(|entry| !entry.has_rows && catalog.has_spec(entry.spec_id))
         .min_by_key(|entry| entry.count)

@@ -455,10 +455,10 @@ fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
         max_ancestors: 0,
     })
     .unwrap();
-    // Catalog and directory, scope directory, one blob, then only the page
-    // or two holding the shown instance's ancestors.
+    // Catalog and directory, the scope block index and one block, one blob,
+    // then only the page or two holding the shown instance's ancestors.
     let read = rows.source().stats().since(before);
-    assert!(read.requests <= 6, "{read:?}");
+    assert!(read.requests <= 7, "{read:?}");
 }
 
 #[test]

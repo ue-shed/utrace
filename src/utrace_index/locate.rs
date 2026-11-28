@@ -154,7 +154,7 @@ pub fn open_for_trace(
     }
     notify(&reason, &beside);
     let started = Instant::now();
-    let decoded = decode_trace(trace)?;
+    let decoded = decode_trace(trace, options.build.embed_digest)?;
     let input = decoded.write_input();
     let (path, used_cache_directory, mut report) =
         match write_index_file(&input, options.build, &beside) {

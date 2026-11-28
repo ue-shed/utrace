@@ -45,6 +45,15 @@ pub(crate) struct ScopeEntry {
     pub(crate) blob: BlobRef,
 }
 
+/// One block of the scope directory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScopeBlock {
+    first_spec: u32,
+    last_spec: u32,
+    rows: u32,
+    blob: BlobRef,
+}
+
 /// Where one frequent spec's page list lives inside the postings data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PostingsEntry {
@@ -253,35 +262,108 @@ fn add_edge(edges: &mut EdgeMap, key: Option<u32>, count: u64, inclusive: u64) {
 }
 
 impl<S: RangeSource> TraceIndex<S> {
-    pub(crate) fn scope_directory(&self) -> Result<&[ScopeEntry], IndexError> {
-        if let Some(entries) = self.scope_directory.get() {
-            return Ok(entries);
+    fn scope_index(&self) -> Result<&[ScopeBlock], IndexError> {
+        if let Some(blocks) = self.scope_index.get() {
+            return Ok(blocks);
         }
         let bytes = self
             .read_section(SectionKind::ScopeDirectory)?
             .unwrap_or_default();
-        let count = fixed_count(&bytes, 16 + BLOB_REF_LEN, "ScopeDirectory")?;
+        let count = fixed_count(&bytes, 12 + BLOB_REF_LEN, "ScopeDirectory")?;
         let mut cursor = Cursor::new(&bytes);
-        let mut entries: Vec<ScopeEntry> = Vec::with_capacity(count);
+        let mut blocks: Vec<ScopeBlock> = Vec::with_capacity(count);
         for _ in 0..count {
-            let spec_id = cursor.u32("Scope.Spec")?;
-            let flags = cursor.u32("Scope.Flags")?;
-            let entry = ScopeEntry {
-                spec_id,
-                has_rows: flags & 1 != 0,
-                count: cursor.u64("Scope.Count")?,
+            let block = ScopeBlock {
+                first_spec: cursor.u32("ScopeBlock.FirstSpec")?,
+                last_spec: cursor.u32("ScopeBlock.LastSpec")?,
+                rows: cursor.u32("ScopeBlock.Rows")?,
                 blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
             };
-            if entries.last().is_some_and(|last| last.spec_id >= spec_id) {
+            if block.first_spec > block.last_spec
+                || blocks
+                    .last()
+                    .is_some_and(|last| last.last_spec >= block.first_spec)
+            {
                 return Err(IndexError::malformed(
                     "ScopeDirectory",
-                    "spec ids are not sorted",
+                    "scope blocks are not sorted",
                 ));
             }
-            entries.push(entry);
+            blocks.push(block);
         }
-        let _ = self.scope_directory.set(entries);
-        Ok(self.scope_directory.get().expect("scope directory loaded"))
+        let _ = self.scope_index.set(blocks);
+        Ok(self.scope_index.get().expect("scope index loaded"))
+    }
+
+    /// Directory entries of the given sorted specs, reading only their blocks.
+    pub(crate) fn scope_entries(&self, spec_ids: &[u32]) -> Result<Vec<ScopeEntry>, IndexError> {
+        let blocks = self.scope_index()?;
+        let mut wanted = spec_ids
+            .iter()
+            .filter_map(|id| {
+                let index = blocks.partition_point(|block| block.last_spec < *id);
+                blocks
+                    .get(index)
+                    .filter(|block| block.first_spec <= *id)
+                    .map(|_| index)
+            })
+            .collect::<Vec<_>>();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let entries = self.decode_scope_blocks(&wanted)?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| spec_ids.binary_search(&entry.spec_id).is_ok())
+            .collect())
+    }
+
+    /// Every directory entry (verification).
+    pub(crate) fn all_scope_entries(&self) -> Result<Vec<ScopeEntry>, IndexError> {
+        let count = self.scope_index()?.len();
+        self.decode_scope_blocks(&(0..count).collect::<Vec<_>>())
+    }
+
+    fn decode_scope_blocks(&self, wanted: &[usize]) -> Result<Vec<ScopeEntry>, IndexError> {
+        let blocks = self.scope_index()?;
+        let raw = self.fetch_blobs(
+            &wanted
+                .iter()
+                .map(|index| blocks[*index].blob)
+                .collect::<Vec<_>>(),
+            "scope directory block",
+        )?;
+        let mut entries: Vec<ScopeEntry> = Vec::new();
+        for (index, bytes) in wanted.iter().zip(raw) {
+            let block = blocks[*index];
+            if fixed_count(&bytes, 16 + BLOB_REF_LEN, "ScopeBlock")? != block.rows as usize {
+                return Err(IndexError::malformed(
+                    "ScopeBlock",
+                    "row count disagrees with the index",
+                ));
+            }
+            let mut cursor = Cursor::new(&bytes);
+            for _ in 0..block.rows {
+                let spec_id = cursor.u32("Scope.Spec")?;
+                let flags = cursor.u32("Scope.Flags")?;
+                let entry = ScopeEntry {
+                    spec_id,
+                    has_rows: flags & 1 != 0,
+                    count: cursor.u64("Scope.Count")?,
+                    blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
+                };
+                if spec_id < block.first_spec
+                    || spec_id > block.last_spec
+                    || entries.last().is_some_and(|last| last.spec_id >= spec_id)
+                {
+                    return Err(IndexError::malformed(
+                        "ScopeBlock",
+                        "spec ids are not sorted",
+                    ));
+                }
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 
     pub(crate) fn scope_blobs(&self, entries: &[ScopeEntry]) -> Result<Vec<ScopeBlob>, IndexError> {
@@ -339,16 +421,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 spec_ids.len()
             )));
         }
-        let directory = self.scope_directory()?;
-        let entries = spec_ids
-            .iter()
-            .filter_map(|id| {
-                directory
-                    .binary_search_by_key(id, |entry| entry.spec_id)
-                    .ok()
-                    .map(|index| directory[index])
-            })
-            .collect::<Vec<_>>();
+        let entries = self.scope_entries(&spec_ids)?;
         Ok(ResolvedScope {
             matched: ScopeMatch {
                 names: spec_ids.iter().map(|id| catalog.spec_name(*id)).collect(),
