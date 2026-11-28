@@ -144,12 +144,14 @@ const report = {
       "Connected Chromium through context/page creation, navigation, visible file input, and two animation frames. Retained as a diagnostic and excluded from application comparisons.",
     browser_load_to_dashboard_paint:
       "File selection through stream, WASM analysis, state commit, and two animation frames.",
+    browser_analysis_to_data_ready:
+      "Parser session creation through completed analysis data, ending at the start of final JSON serialization. Includes file-read waits, ingestion, timer aggregation, and index completion; excludes WASM initialization and rendering. Elapsed worker-clock interval, not a sum of overlapping phases. Broader workload than Unreal's analysis timer.",
     browser_timers_tab_paint:
-      "Timers click handler through Solid mount and two animation frames. Includes chart and frame-table construction.",
+      "Frames-panel click handler through Solid mount and two animation frames. Legacy timers_tab_paint key retained after the workspace redesign; the frame chart is already mounted.",
     browser_timeline_load:
       "Worst-marker handler through retained query, state commit, and two animation frames for the SVG timeline.",
     browser_application_through_first_timeline_paint:
-      "Sum of the in-page file-load, Timers-tab-paint, and timeline-load spans. Browser startup plus automation intervals between handlers are excluded.",
+      "Sum of the in-page file-load, Frames-panel-paint, and timeline-load spans. Browser startup plus automation intervals between handlers are excluded.",
     unreal_analysis:
       "Unreal Insights' own 'Analysis has completed in' duration; excludes process startup.",
     unreal_process_to_timers_ready_diagnostic:
@@ -171,6 +173,7 @@ const reportPath = resolve(outputDirectory, "comparison.json");
 await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 
 console.log(`Browser file → dashboard median: ${formatMs(browserApplication.load_to_dashboard_paint)}`);
+console.log(`Browser analysis → data ready median (includes timer aggregation): ${formatMs(browserApplication.analysis_to_data_ready)}`);
 if (browserApplication.wasm_finish_phases) {
   console.log(
     `  finish dispatch ${formatMs(browserApplication.wasm_finish_phases.normal_event_dispatch)}, ` +
@@ -179,7 +182,7 @@ if (browserApplication.wasm_finish_phases) {
   );
 }
 console.log(
-  `Browser Timers tab paint median: ${formatMs(browserApplication.timers_tab_paint)}`,
+  `Browser Frames panel paint median: ${formatMs(browserApplication.timers_tab_paint)}`,
 );
 console.log(
   `Browser timeline query → paint median: ${formatMs(browserApplication.frame_to_timeline_paint)}`,
@@ -294,6 +297,7 @@ function requireBrowserReport(value) {
   }
   const requiredApplicationMedians = [
     "load_to_dashboard_paint",
+    "analysis_to_data_ready",
     "timers_tab_paint",
     "frame_to_timeline_paint",
   ];

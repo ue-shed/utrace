@@ -260,7 +260,7 @@ pub fn slice_trace(source: &[u8], options: &SliceOptions) -> Result<TraceSlice, 
     let header_len = usize::try_from(header.packet_stream_offset).unwrap();
     let decoded = read_packets(&mut reader)?;
     let events = read_event_registry(&header, &decoded.streams)?;
-    let importants = read_known_important_events(&header, &decoded.streams, &events)?;
+    let importants = read_known_important_events(&header, &decoded.streams, &events, None)?;
     let prologue = importants.prologue.as_ref();
     let cycle_frequency = prologue
         .map(|prologue| prologue.cycle_frequency)

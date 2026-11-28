@@ -10,6 +10,10 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::utrace_callstacks::{CallstackId, CallstackProvider, decode_callstack_spec};
+pub use crate::utrace_csv_capture::{
+    CsvCaptureDashboard, CsvCaptureEnd, CsvCaptureSummary, CsvEventDashboard, CsvEventEntry,
+    CsvMetadataDashboard, CsvMetadataEntry,
+};
 use crate::utrace_format_args::{format_arg_display_strings, render_format_message};
 use crate::utrace_framing::{
     decode_known_scope_cycle, normal_event_layouts, parse_protocol5_normal_event,
@@ -43,7 +47,9 @@ pub use crate::utrace_timeline::{
     DEFAULT_MAX_INDEXED_INTERVALS, SourceFingerprint, SourceIdentity, TimelineIndexBuild,
     TimelineIndexError, TimelineIndexRequest, query_cpu_timeline_index, visit_cpu_timeline_index,
 };
-pub use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow};
+pub use crate::utrace_timer_stats::{
+    CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow, TimerGrouping,
+};
 use crate::{ArchiveError, ArchiveErrorKind, Reader};
 
 #[cfg(feature = "utrace-parallel")]
@@ -97,6 +103,7 @@ pub struct TraceDashboard {
     pub io_store: IoStoreDashboard,
     pub platform_file: PlatformFileDashboard,
     pub trace_timing: TraceTimingDashboard,
+    pub trace_stats: crate::utrace_trace_stats::TraceStatsDashboard,
     pub memory: MemoryDashboard,
     pub callstacks: CallstackDashboard,
     pub modules: ModuleDashboard,
@@ -862,6 +869,12 @@ pub struct CsvDashboard {
     pub duration_samples: Vec<CsvDurationSample>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub value_samples: Vec<CsvValueSample>,
+    #[serde(skip_serializing_if = "CsvCaptureDashboard::is_empty")]
+    pub captures: CsvCaptureDashboard,
+    #[serde(skip_serializing_if = "CsvMetadataDashboard::is_empty")]
+    pub metadata: CsvMetadataDashboard,
+    #[serde(skip_serializing_if = "CsvEventDashboard::is_empty")]
+    pub events: CsvEventDashboard,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1790,8 +1803,15 @@ pub enum FieldFamily {
     DefinitionId,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct SessionMetadata {
+    pub prologue: Option<TracePrologue>,
+    pub threads: Vec<TraceThreadInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DecodedStreams {
+    pub session_metadata: Option<SessionMetadata>,
     pub(super) summary: PacketSummary,
     pub(super) streams: BTreeMap<u16, Vec<u8>>,
     pub(super) serial_dispatch_hint: Option<crate::utrace_dispatch::SerialDispatchHint>,
@@ -1881,7 +1901,12 @@ pub fn inspect(source: &[u8]) -> Result<TraceInspect, TraceError> {
     let header = read_header(&mut reader)?;
     let decoded = read_packets(&mut reader)?;
     let events = read_event_registry(&header, &decoded.streams)?;
-    let decoded_importants = read_known_important_events(&header, &decoded.streams, &events)?;
+    let decoded_importants = read_known_important_events(
+        &header,
+        &decoded.streams,
+        &events,
+        decoded.session_metadata.as_ref(),
+    )?;
     Ok(TraceInspect {
         header,
         packets: decoded.summary,
@@ -2114,6 +2139,24 @@ pub const EVENT_COVERAGE: &[EventCoverage] = &[
         note: "Per-thread base timestamp catalog.",
     },
     EventCoverage {
+        logger: "$Trace",
+        event: "BandwidthStats",
+        status: DecodeStatus::Partial,
+        note: "TraceLog bandwidth: event count, total and peak bytes sent/emitted, first/last cycle; per-sample deltas kept only as up to 128 strided sample points.",
+    },
+    EventCoverage {
+        logger: "$Trace",
+        event: "MemoryStats",
+        status: DecodeStatus::Partial,
+        note: "TraceLog memory: sample count, first/last cycle, min/max/latest of each size field and BlockPoolUsage; per-sample values kept only as up to 128 strided sample points.",
+    },
+    EventCoverage {
+        logger: "RenderTrace",
+        event: "CommandListCreatedMessage",
+        status: DecodeStatus::Partial,
+        note: "Command lists created, immediate count, first/last timestamp; CmdListID is not retained.",
+    },
+    EventCoverage {
         logger: "CpuProfiler",
         event: "EventSpec",
         status: DecodeStatus::Decoded,
@@ -2226,6 +2269,30 @@ pub const EVENT_COVERAGE: &[EventCoverage] = &[
         event: "CustomStatFloat",
         status: DecodeStatus::Partial,
         note: "CSV float custom-stat samples (bounded).",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "BeginCapture",
+        status: DecodeStatus::Partial,
+        note: "CSV capture start: cycle, render/RHI thread ids, enable-counts flag, and file name (≤4 KiB raw); ≤64 captures retained, all counted.",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "EndCapture",
+        status: DecodeStatus::Partial,
+        note: "CSV capture end cycle paired with the open capture; ends with no open capture counted.",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "Metadata",
+        status: DecodeStatus::Partial,
+        note: "CSV capture metadata key/value strings; all counted, ≤256 pairs and ≤64 KiB of text retained (≤4 KiB raw per string).",
+    },
+    EventCoverage {
+        logger: "CsvProfiler",
+        event: "Event",
+        status: DecodeStatus::Partial,
+        note: "CSV event cycle, category (name resolved from RegisterCategory), and text; all counted, ≤512 events and ≤64 KiB of text retained (≤4 KiB raw per string).",
     },
     EventCoverage {
         logger: "TaskTrace",
@@ -3169,6 +3236,7 @@ pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, Tr
     summary.threads = threads.into_values().collect();
     summary.thread_count = summary.threads.len();
     Ok(DecodedStreams {
+        session_metadata: None,
         summary,
         streams,
         serial_dispatch_hint: None,
@@ -3314,6 +3382,7 @@ struct DecodedDashboardEvents {
     io_store: IoStoreDashboard,
     platform_file: PlatformFileDashboard,
     trace_timing: TraceTimingDashboard,
+    trace_stats: crate::utrace_trace_stats::TraceStatsDashboard,
     memory: MemoryDashboard,
     callstacks: CallstackDashboard,
     modules: ModuleDashboard,
@@ -3547,7 +3616,12 @@ fn dashboard_from_decoded_with_timeline_builder(
         &mut phase_complete,
         crate::utrace_session::ProgressiveFinishPhase::EventRegistry,
     );
-    let decoded_importants = read_known_important_events(&header, &decoded.streams, &events)?;
+    let decoded_importants = read_known_important_events(
+        &header,
+        &decoded.streams,
+        &events,
+        decoded.session_metadata.as_ref(),
+    )?;
     notify_finish_phase(
         &mut phase_complete,
         crate::utrace_session::ProgressiveFinishPhase::ImportantEvents,
@@ -3630,6 +3704,7 @@ fn dashboard_from_decoded_with_timeline_builder(
         io_store: dashboard.io_store,
         platform_file: dashboard.platform_file,
         trace_timing: dashboard.trace_timing,
+        trace_stats: dashboard.trace_stats,
         memory: dashboard.memory,
         callstacks: dashboard.callstacks,
         modules: dashboard.modules,
@@ -3706,8 +3781,13 @@ pub fn build_cpu_timeline_index_with_source_identity(
     let decoded = read_packets(&mut reader).map_err(trace_error_to_timeline_index_error)?;
     let events = read_event_registry(&header, &decoded.streams)
         .map_err(trace_error_to_timeline_index_error)?;
-    let decoded_importants = read_known_important_events(&header, &decoded.streams, &events)
-        .map_err(trace_error_to_timeline_index_error)?;
+    let decoded_importants = read_known_important_events(
+        &header,
+        &decoded.streams,
+        &events,
+        decoded.session_metadata.as_ref(),
+    )
+    .map_err(trace_error_to_timeline_index_error)?;
     let cycle_frequency = decoded_importants
         .prologue
         .as_ref()
@@ -3745,7 +3825,7 @@ pub(crate) fn stream_cpu_scope_events(
     catalog: &mut dyn CpuTimelineCatalogSink,
     scope_events: &mut dyn CpuMonotonicTimelineSink,
 ) -> Result<CpuDashboard, TraceError> {
-    let decoded_importants = read_known_important_events(header, &decoded.streams, events)?;
+    let decoded_importants = read_known_important_events(header, &decoded.streams, events, None)?;
     let provider_events = read_dashboard_events(
         header,
         &decoded.streams,
@@ -3830,6 +3910,7 @@ pub(crate) fn read_known_important_events(
     header: &TraceHeader,
     streams: &BTreeMap<u16, Vec<u8>>,
     events: &[EventTypeInfo],
+    cached: Option<&SessionMetadata>,
 ) -> Result<DecodedImportantEvents, TraceError> {
     if header.protocol < 5 {
         return Ok(DecodedImportantEvents::default());
@@ -3887,7 +3968,41 @@ pub(crate) fn read_known_important_events(
         }
     }
 
+    // Newer engines emit session metadata as ordinary no-sync events.
+    // Decode it before providers so every adapter sees the same clock.
+    if let Some(cached) = cached {
+        decoded.prologue = cached.prologue.clone().or(decoded.prologue);
+        decoded.thread_info.extend(cached.threads.iter().cloned());
+    } else if events.iter().any(|event| {
+        !event.flags.important
+            && event.logger == "$Trace"
+            && matches!(event.event.as_str(), "NewTrace" | "ThreadInfo")
+    }) {
+        for (&thread_id, stream) in streams.range(2..) {
+            crate::utrace_dispatch::visit_normal_thread_events(
+                thread_id,
+                stream,
+                &registry,
+                |raw| {
+                    let Some(event) = registry.get(&raw.uid) else {
+                        return Ok(());
+                    };
+                    match (event.logger.as_str(), event.event.as_str()) {
+                        ("$Trace", "NewTrace") => {
+                            decoded.prologue = Some(decode_new_trace(event, raw.data, 0)?)
+                        }
+                        ("$Trace", "ThreadInfo") => decoded
+                            .thread_info
+                            .push(decode_thread_info(event, raw.data, 0)?),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
     decoded.thread_info.sort_by_key(|thread| thread.thread_id);
+    decoded.thread_info.dedup_by_key(|thread| thread.thread_id);
     decoded.thread_groups = thread_groups.dashboard();
     Ok(decoded)
 }
@@ -3909,12 +4024,14 @@ enum DashboardEventKind {
     Counters,
     StatsEventBatch2,
     CsvProfilerStat,
+    CsvProfilerCapture(crate::utrace_csv_capture::CsvCaptureRoute),
     TaskTrace,
     LoggingLogMessage,
     LoadTime,
     IoStore,
     PlatformFile,
     TraceThreadTiming,
+    TraceStats(crate::utrace_trace_stats::TraceStatsRoute),
     MemoryScope,
     MemoryCallstackSpec,
     MemoryAlloc,
@@ -4060,12 +4177,27 @@ fn derive_dashboard_event_kind(event: &EventTypeInfo) -> DashboardEventKind {
         ("CsvProfiler", "BeginStat" | "EndStat" | "CustomStatInt" | "CustomStatFloat") => {
             DashboardEventKind::CsvProfilerStat
         }
+        ("CsvProfiler", "BeginCapture" | "EndCapture" | "Metadata" | "Event") => {
+            crate::utrace_csv_capture::CsvCaptureRoute::resolve(event).map_or(
+                DashboardEventKind::Ignored,
+                DashboardEventKind::CsvProfilerCapture,
+            )
+        }
         ("TaskTrace", _) => DashboardEventKind::TaskTrace,
         ("Logging", "LogMessage") => DashboardEventKind::LoggingLogMessage,
         ("LoadTime", _) => DashboardEventKind::LoadTime,
         ("IoStore", _) => DashboardEventKind::IoStore,
         ("PlatformFile", _) => DashboardEventKind::PlatformFile,
         ("$Trace", "ThreadTiming") => DashboardEventKind::TraceThreadTiming,
+        ("$Trace", "BandwidthStats") => DashboardEventKind::TraceStats(
+            crate::utrace_trace_stats::TraceStatsRoute::bandwidth(event),
+        ),
+        ("$Trace", "MemoryStats") => DashboardEventKind::TraceStats(
+            crate::utrace_trace_stats::TraceStatsRoute::memory(event),
+        ),
+        ("RenderTrace", "CommandListCreatedMessage") => DashboardEventKind::TraceStats(
+            crate::utrace_trace_stats::TraceStatsRoute::command_list_created(event),
+        ),
         ("Memory", "MemoryScope") => DashboardEventKind::MemoryScope,
         ("Memory", "CallstackSpec") => DashboardEventKind::MemoryCallstackSpec,
         (
@@ -4179,6 +4311,7 @@ fn read_dashboard_events(
     let mut io_store = IoStoreState::default();
     let mut platform_file = PlatformFileProvider::default();
     let mut trace_thread_timing = BTreeMap::<u16, TraceThreadTimingSummary>::new();
+    let mut trace_stats = crate::utrace_trace_stats::TraceStatsProvider::default();
     let mut cpu_end_threads = Vec::<CpuEndThreadSummary>::new();
     let mut memory = MemoryProvider::default();
     let mut callstacks = CallstackProvider::default();
@@ -4233,6 +4366,15 @@ fn read_dashboard_events(
                     event,
                     raw_event.data,
                     thread_id,
+                )?;
+                continue;
+            }
+            if let DashboardEventKind::CsvProfilerCapture(route) = kind {
+                csv_samples.record_capture_event(
+                    route,
+                    raw_event.data,
+                    thread_id,
+                    raw_event.offset + 4,
                 )?;
                 continue;
             }
@@ -4665,6 +4807,9 @@ fn read_dashboard_events(
                 DashboardEventKind::CsvProfilerStat => {
                     csv_samples.record_event(event, raw_event.data, thread_id, &csv_stats, 0)?;
                 }
+                DashboardEventKind::CsvProfilerCapture(route) => {
+                    csv_samples.record_capture_event(route, raw_event.data, thread_id, 0)?;
+                }
                 DashboardEventKind::TaskTrace => {
                     tasks.record_event(event, raw_event.data, thread_id, 0)?;
                 }
@@ -4707,6 +4852,9 @@ fn read_dashboard_events(
                 DashboardEventKind::TraceThreadTiming => {
                     let timing = decode_trace_thread_timing(event, raw_event.data, 0, thread_id)?;
                     trace_thread_timing.insert(timing.thread_id, timing);
+                }
+                DashboardEventKind::TraceStats(route) => {
+                    trace_stats.record(route, raw_event.data);
                 }
                 DashboardEventKind::CpuProfilerEndThread => {
                     cpu_end_threads.push(decode_cpu_end_thread(
@@ -4922,6 +5070,7 @@ fn read_dashboard_events(
     decoded.io_store = io_store.dashboard();
     decoded.platform_file = platform_file.dashboard();
     decoded.trace_timing = trace_timing_dashboard(trace_thread_timing);
+    decoded.trace_stats = trace_stats.dashboard();
     decoded.memory = memory.dashboard();
     decoded.metadata_stack = metadata_stack.dashboard();
     decoded.slate = slate_dashboard(slate_widgets);
@@ -6617,6 +6766,9 @@ fn csv_dashboard(
         stat_defs,
         duration_samples: Vec::new(),
         value_samples: Vec::new(),
+        captures: CsvCaptureDashboard::default(),
+        metadata: CsvMetadataDashboard::default(),
+        events: CsvEventDashboard::default(),
     }
 }
 
@@ -8975,7 +9127,7 @@ fn read_protocol5_normal_events(
     Ok(events)
 }
 
-fn decode_cpu_event_spec(
+pub(super) fn decode_cpu_event_spec(
     event: &EventTypeInfo,
     data: &[u8],
     base_offset: u64,
@@ -9125,6 +9277,26 @@ pub(super) struct ProgressiveCpuTimelineDecoder {
 }
 
 impl ProgressiveCpuTimelineDecoder {
+    pub(super) fn register_spec(&mut self, id: u32, name: &str) {
+        self.builder.register_spec(id, name);
+    }
+    pub(super) fn register_metadata(&mut self, id: u32, spec_id: u32) {
+        self.builder.register_metadata(id, spec_id, None);
+    }
+    pub(super) fn query(
+        &self,
+        query: &CpuTimelineQuery,
+        frequency: Option<u64>,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.builder.query(query, frequency)
+    }
+    pub(super) fn aggregate_timers(
+        &self,
+        query: &crate::utrace_timer_stats::CpuTimerStatsQuery,
+        frequency: Option<u64>,
+    ) -> Result<crate::utrace_timer_stats::CpuTimerStatsResult, TimelineIndexError> {
+        self.builder.aggregate_timers(query, frequency)
+    }
     pub(super) fn new() -> Self {
         Self {
             builder: CpuMonotonicTimelineBuilder::new(),
@@ -10801,7 +10973,7 @@ pub(crate) fn parse_protocol5_aux(
     Ok(aux)
 }
 
-struct Protocol5AuxFields<'a> {
+pub(crate) struct Protocol5AuxFields<'a> {
     data: &'a [u8],
     cursor: usize,
     base_offset: u64,
@@ -10809,7 +10981,7 @@ struct Protocol5AuxFields<'a> {
 }
 
 impl<'a> Protocol5AuxFields<'a> {
-    const fn new(data: &'a [u8], event_data_size: usize, base_offset: u64) -> Self {
+    pub(crate) const fn new(data: &'a [u8], event_data_size: usize, base_offset: u64) -> Self {
         Self {
             data,
             cursor: event_data_size,
@@ -10818,7 +10990,7 @@ impl<'a> Protocol5AuxFields<'a> {
         }
     }
 
-    fn next_field(&mut self) -> Result<Option<(u8, &'a [u8])>, TraceError> {
+    pub(crate) fn next_field(&mut self) -> Result<Option<(u8, &'a [u8])>, TraceError> {
         if self.finished || self.cursor >= self.data.len() {
             return Ok(None);
         }
@@ -14190,6 +14362,31 @@ mod tests {
                 num_primitives: None,
             })
         );
+    }
+
+    #[test]
+    fn trace_stats_events_route_to_trace_stats_provider() {
+        use crate::utrace_trace_stats::TraceStatsRoute;
+        for (logger, name, route) in [
+            (
+                "$Trace",
+                "BandwidthStats",
+                TraceStatsRoute::bandwidth as fn(&EventTypeInfo) -> TraceStatsRoute,
+            ),
+            ("$Trace", "MemoryStats", TraceStatsRoute::memory),
+            (
+                "RenderTrace",
+                "CommandListCreatedMessage",
+                TraceStatsRoute::command_list_created,
+            ),
+        ] {
+            let event = test_event_type(9, logger, name, &[regular_field(0, 8, UINT64, "Cycle")]);
+            assert_eq!(decode_status_for(&event), DecodeStatus::Partial);
+            assert_eq!(
+                derive_dashboard_event_kind(&event),
+                DashboardEventKind::TraceStats(route(&event))
+            );
+        }
     }
 
     #[test]

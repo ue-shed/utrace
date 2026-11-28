@@ -1,23 +1,37 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import {
+  For,
+  Show,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+} from "solid-js";
+import {
+  TimerStatistics,
+  type TimerIdentity,
+  type TimerRange,
+} from "../components/utrace/TimerStatistics";
+import { WorkspaceSplitter } from "../components/utrace/WorkspaceSplitter";
+import { markerSelectionBounds } from "../lib/workspace-range";
+import "../components/utrace/workspace.css";
 import { DropZone } from "../components/DropZone";
 import { FrameBrowser } from "../components/FrameBrowser";
-import { ScopeTimeline, type TimelineLaneInterval } from "../components/ScopeTimeline";
-import { FrameCostBrushChart, HorizontalBars, type FrameYMetric } from "../components/Charts";
+import {
+  ScopeTimeline,
+  type TimelineLaneInterval,
+} from "../components/ScopeTimeline";
+import { FrameCostBrushChart, type FrameYMetric } from "../components/Charts";
 import {
   AnnotationsPanel,
   CapturePanel,
   ConcurrencyPanel,
-  CpuPanel,
   GpuPanel,
   IoPanel,
   MemoryPanel,
   MetricsPanel,
   OverviewPanel,
 } from "../components/utrace/AnalysisPanels";
-import {
-  FramePercentileTable,
-} from "../components/utrace/FramePercentileTable";
-import { StatCard } from "../components/utrace/SortableTable";
+import { FramePercentileTable } from "../components/utrace/FramePercentileTable";
 import {
   analysisWindowFromSelection,
   cyclesToMs,
@@ -29,11 +43,13 @@ import type { FrameSelection } from "../lib/frame-selection";
 import { triageFrameMarkers } from "../lib/frame-marker-triage";
 import {
   filterFramesByType,
-  frameTypeLabel,
   type TraceFrameTypeFilter,
 } from "../lib/frame-type";
 import { createLatestValuePublisher } from "../lib/latest-value-publisher";
-import { liveFrameFromPatch, mergeLiveFrameTiming } from "../lib/live-frame-timing";
+import {
+  liveFrameFromPatch,
+  mergeLiveFrameTiming,
+} from "../lib/live-frame-timing";
 import {
   buildFrameDisplayMap,
   formatCaptureElapsed,
@@ -61,12 +77,7 @@ import {
   queryUtraceGpuTimelineWithWasm,
   queryUtraceTimelineWithWasm,
 } from "../lib/wasm-worker-client";
-import {
-  formatCompact,
-  formatGpuCost,
-  formatNumber,
-  gpuCostUnit,
-} from "../lib/format";
+import { formatNumber } from "../lib/format";
 import type {
   CorrelatedFrameSummary,
   FrameTimingSummary,
@@ -92,19 +103,28 @@ type WorkbenchTab =
 const MAX_LIVE_CHART_FRAMES = Number.MAX_SAFE_INTEGER;
 const LIVE_FRAME_RENDER_POINT_BUDGET = 600;
 
-function progressTotal(event: UtraceProgressEvent | null, fallback: number): number {
-  return event && event.type !== "failed" ? (event.progress.total_bytes ?? fallback) : fallback;
+function progressTotal(
+  event: UtraceProgressEvent | null,
+  fallback: number,
+): number {
+  return event && event.type !== "failed"
+    ? (event.progress.total_bytes ?? fallback)
+    : fallback;
 }
 
 function progressPhase(event: UtraceProgressEvent | null): string {
   if (!event) return "Preparing capture";
   if (event.type === "failed") return "Parsing failed";
   if (event.progress.phase === "reading") return "Reading capture";
-  if (event.progress.phase === "analyzing") return "Building analysis and CPU index";
+  if (event.progress.phase === "analyzing")
+    return "Building analysis and CPU index";
   return "Analysis complete";
 }
 
-function progressPercent(event: UtraceProgressEvent | null, fallback: number): string {
+function progressPercent(
+  event: UtraceProgressEvent | null,
+  fallback: number,
+): string {
   if (!event || event.type === "failed") return "Preparing capture";
   if (event.progress.phase === "analyzing") return "Finalizing analysis";
   const total = progressTotal(event, fallback);
@@ -114,7 +134,9 @@ function progressPercent(event: UtraceProgressEvent | null, fallback: number): s
 }
 
 export default function UtracePage() {
-  onMount(() => { void prepareUtraceWasm(); });
+  onMount(() => {
+    void prepareUtraceWasm();
+  });
   const [busy, setBusy] = createSignal(false);
   const [timelineBusy, setTimelineBusy] = createSignal(false);
   const [gpuBusy, setGpuBusy] = createSignal(false);
@@ -124,39 +146,50 @@ export default function UtracePage() {
   const [dashboard, setDashboard] = createSignal<UtraceDashboard | null>(null);
   const [inventory, setInventory] = createSignal<UtraceInventory | null>(null);
   const [selectedFrame, setSelectedFrame] = createSignal<number | null>(null);
-  const [selectedMarker, setSelectedMarker] = createSignal<FrameTimingSummary | null>(null);
-  const [timelineDetail, setTimelineDetail] = createSignal<UtraceTimelineQuery | null>(
-    null,
-  );
+  const [selectedMarker, setSelectedMarker] =
+    createSignal<FrameTimingSummary | null>(null);
+  const [timelineDetail, setTimelineDetail] =
+    createSignal<UtraceTimelineQuery | null>(null);
   const [timelineSessionId, setTimelineSessionId] = createSignal<string>();
-  const [gpuTimeline, setGpuTimeline] = createSignal<GpuTimelineDashboard | null>(null);
+  const [gpuTimeline, setGpuTimeline] =
+    createSignal<GpuTimelineDashboard | null>(null);
   const [rangeStart, setRangeStart] = createSignal("");
   const [rangeEnd, setRangeEnd] = createSignal("");
   const [threadFilter, setThreadFilter] = createSignal("");
   const [scopeSearch, setScopeSearch] = createSignal("");
-  const [tab, setTab] = createSignal<WorkbenchTab>("overview");
+  const [tab, setTab] = createSignal<WorkbenchTab>("cpu");
+  const [timingHeight, setTimingHeight] = createSignal(320);
+  const [timerRange, setTimerRange] = createSignal<TimerRange | null>(null);
+  const [focusedTimer, setFocusedTimer] = createSignal<TimerIdentity | null>(
+    null,
+  );
+  const [draftSelection, setDraftSelection] = createSignal<
+    FrameSelection | null | undefined
+  >();
   const [analysisSelection, setAnalysisSelection] =
     createSignal<AnalysisSelection | null>(null);
   const [frameMetric, setFrameMetric] = createSignal<FrameYMetric>("frame_ms");
   const [frameTypeFilter, setFrameTypeFilter] =
     createSignal<TraceFrameTypeFilter>("game");
-  const [frameLabelMode, setFrameLabelMode] =
-    createSignal<FrameLabelMode>("relative");
+  const [frameLabelMode] = createSignal<FrameLabelMode>("relative");
   const [targetFps, setTargetFps] = createSignal(60);
   const [loadTiming, setLoadTiming] = createSignal<{
     dashboard?: ParseTiming;
     inventory?: ParseTiming;
     wall_ms: number;
   } | null>(null);
-  const [timelineTiming, setTimelineTiming] = createSignal<ParseTiming | null>(
-    null,
-  );
-  const [gpuTiming, setGpuTiming] = createSignal<ParseTiming | null>(null);
-  const [decodeProgress, setDecodeProgress] = createSignal<UtraceProgressEvent | null>(null);
-  const [liveFrameTiming, setLiveFrameTiming] = createSignal<FrameTimingSummary[]>([]);
-  const [streamedBootstrap, setStreamedBootstrap] = createSignal<
-    Extract<UtraceProgressEvent, { type: "bootstrap" }>["bootstrap"]
-  >();
+  const [decodeProgress, setDecodeProgress] =
+    createSignal<UtraceProgressEvent | null>(null);
+  const [liveFrameTiming, setLiveFrameTiming] = createSignal<
+    FrameTimingSummary[]
+  >([]);
+  const [streamedBootstrap, setStreamedBootstrap] =
+    createSignal<
+      Extract<UtraceProgressEvent, { type: "bootstrap" }>["bootstrap"]
+    >();
+  const [liveRevision, setLiveRevision] = createSignal(0);
+  let lastLiveQuery = 0;
+  let initialRangeShown = false;
   let latestLiveFrameTiming: FrameTimingSummary[] = [];
   const liveFramePublisher = createLatestValuePublisher({
     publish: setLiveFrameTiming,
@@ -200,6 +233,9 @@ export default function UtracePage() {
   });
 
   const dash = createMemo(() => dashboard()?.dashboard ?? null);
+  const cycleFrequency = () =>
+    dash()?.prologue?.cycle_frequency ??
+    streamedBootstrap()?.prologue?.cycle_frequency;
   const frames = createMemo(() => dash()?.frame_correlation.frames ?? []);
   const chartFrames = createMemo((): FrameTimingSummary[] => {
     const completed = dash()?.frame_timing?.frames;
@@ -209,7 +245,7 @@ export default function UtracePage() {
   const frameDisplays = createMemo(() =>
     buildFrameDisplayMap({
       frames: frames(),
-      cycleFrequency: dash()?.prologue?.cycle_frequency,
+      cycleFrequency: cycleFrequency(),
     }),
   );
   const presentFrame = (frame: CorrelatedFrameSummary) => {
@@ -236,7 +272,7 @@ export default function UtracePage() {
   };
   const markerCaption = (frame: FrameTimingSummary) => {
     const firstCycle = chartFrames()[0]?.begin_cycle;
-    const frequency = dash()?.prologue?.cycle_frequency;
+    const frequency = cycleFrequency();
     const elapsed =
       firstCycle != null && frequency != null && frequency > 0
         ? (frame.begin_cycle - firstCycle) / frequency
@@ -249,20 +285,17 @@ export default function UtracePage() {
     analysisWindowFromSelection(frames(), analysisSelection()),
   );
   const chartSelection = createMemo((): FrameSelection | null =>
-    frameSelectionForAnalysisSelection(
-      chartFrames(),
-      analysisWindow().selection,
-    ),
+    draftSelection() !== undefined
+      ? draftSelection()!
+      : frameSelectionForAnalysisSelection(chartFrames(), analysisSelection()),
   );
   const visibleFrames = createMemo(() => analysisWindow().frames);
   const analysisWindowDuration = createMemo(() => {
-    const window = analysisWindow();
+    const selected = analysisSelection();
+    const window = selected?.kind === "cycles" ? selected : analysisWindow();
     if (window.startCycle == null || window.endCycle == null) return null;
     const durationCycles = Math.max(0, window.endCycle - window.startCycle);
-    const milliseconds = cyclesToMs(
-      durationCycles,
-      dash()?.prologue?.cycle_frequency,
-    );
+    const milliseconds = cyclesToMs(durationCycles, cycleFrequency());
     return milliseconds == null
       ? `${formatNumber(durationCycles, 0)} cycles`
       : `${formatNumber(milliseconds, 2)} ms`;
@@ -271,23 +304,19 @@ export default function UtracePage() {
   const triage = createMemo(() =>
     triageFrameMarkers({
       frames: chartFrames(),
-      cycleFrequency: dash()?.prologue?.cycle_frequency,
+      cycleFrequency: cycleFrequency(),
       budgetMs: frameBudgetMs(),
     }),
   );
-
-  const selectedSummary = createMemo((): CorrelatedFrameSummary | null => {
-    const frame = selectedFrame();
-    if (frame == null) return null;
-    return frames().find((row) => row.frame_number === frame) ?? null;
-  });
 
   const threadNames = createMemo(() => {
     const map = new Map<number, string>();
     for (const thread of dash()?.cpu.threads ?? []) {
       map.set(thread.thread_id, thread.name ?? `thread ${thread.thread_id}`);
     }
-    for (const info of dash()?.thread_info ?? []) {
+    for (const info of dash()?.thread_info ??
+      streamedBootstrap()?.thread_info ??
+      []) {
       if (info.name && !map.has(info.thread_id)) {
         map.set(info.thread_id, info.name);
       }
@@ -301,34 +330,12 @@ export default function UtracePage() {
       .sort((a, b) => a.name.localeCompare(b.name)),
   );
 
-  const cycleFrequency = () => dash()?.prologue?.cycle_frequency;
-  const perFrameScopes = createMemo(
-    () =>
-      selectedSummary()?.top_cpu_scopes?.slice(0, 12).map((scope) => ({
-        name: scope.name,
-        value: scope.total_seconds ?? scope.total_cycles,
-      })) ?? [],
-  );
-
-  const perFrameGpu = createMemo(() => {
-    const freq = cycleFrequency();
-    return (
-      selectedSummary()?.top_gpu_breadcrumbs?.slice(0, 12).map((crumb) => ({
-        name: crumb.name,
-        value:
-          freq != null && freq > 0
-            ? (crumb.total_cycles / freq) * 1000
-            : crumb.total_cycles,
-      })) ?? []
-    );
-  });
-
   const cpuTimelineIntervals = createMemo((): TimelineLaneInterval[] => {
     const timeline = timelineDetail()?.timeline;
     if (!timeline) return [];
     const names = threadNames();
-    return timeline.intervals.map((interval, index) => ({
-      id: `cpu-${index}-${interval.thread_id}-${interval.start_cycle}`,
+    return timeline.intervals.map((interval) => ({
+      id: `cpu-${interval.thread_id}-${interval.start_cycle}-${interval.spec_id}-${interval.metadata_id ?? ""}`,
       lane: names.get(interval.thread_id) ?? `thread ${interval.thread_id}`,
       label: interval.rendered_name ?? interval.name,
       sourceLabel: interval.name,
@@ -346,36 +353,36 @@ export default function UtracePage() {
 
   const applyChartSelection = (
     selection: FrameSelection | null,
-  ): AnalysisWindow => {
-    const next: AnalysisSelection | null =
-      selection == null ? null : { kind: "frames", range: selection };
-    const nextWindow = analysisWindowFromSelection(frames(), next);
+  ): ReturnType<typeof markerSelectionBounds> => {
+    invalidateDetailRequests();
+    setTimerRange(null);
+    setFocusedTimer(null);
+    const bounds = markerSelectionBounds(chartFrames(), selection);
+    const next: AnalysisSelection | null = bounds
+      ? { kind: "cycles", ...bounds }
+      : null;
     setAnalysisSelection(next);
     setSelectedFrame(null);
     setSelectedMarker(null);
     setTimelineDetail(null);
     setGpuTimeline(null);
-    setTimelineTiming(null);
-    setGpuTiming(null);
-    setRangeStart(nextWindow.startCycle == null ? "" : String(nextWindow.startCycle));
-    setRangeEnd(nextWindow.endCycle == null ? "" : String(nextWindow.endCycle));
-    return nextWindow;
+
+    setRangeStart(bounds == null ? "" : String(bounds.startCycle));
+    setRangeEnd(bounds == null ? "" : String(bounds.endCycle));
+    return bounds;
   };
 
   const onChartSelectionChange = (selection: FrameSelection | null) => {
-    applyChartSelection(selection);
+    setDraftSelection(selection);
   };
 
   const onChartSelectionCommit = (selection: FrameSelection | null) => {
-    const nextWindow = applyChartSelection(selection);
-    if (
-      nextWindow.active &&
-      nextWindow.startCycle != null &&
-      nextWindow.endCycle != null
-    ) {
+    setDraftSelection(undefined);
+    const bounds = applyChartSelection(selection);
+    if (bounds) {
       void loadCaptureTimeline({
-        start_cycle: nextWindow.startCycle,
-        end_cycle: nextWindow.endCycle,
+        start_cycle: bounds.startCycle,
+        end_cycle: bounds.endCycle,
         thread: parseOptionalUnsigned(threadFilter()),
         search: scopeSearch().trim() || undefined,
       });
@@ -383,6 +390,11 @@ export default function UtracePage() {
   };
 
   const clearAnalysisSelection = () => {
+    invalidateDetailRequests();
+    setTimerRange(null);
+    setFocusedTimer(null);
+    setDraftSelection(undefined);
+    setThreadFilter("");
     setAnalysisSelection(null);
     setSelectedFrame(null);
     setSelectedMarker(null);
@@ -390,24 +402,22 @@ export default function UtracePage() {
     setGpuTimeline(null);
     setRangeStart("");
     setRangeEnd("");
-    setTimelineTiming(null);
-    setGpuTiming(null);
   };
 
   const tabDefs = createMemo(() => {
     const body = dash();
-    if (!body) return [];
+    if (!body) return [{ id: "cpu" as const, label: "Timers", badge: null }];
     const window = analysisWindow();
     return [
       { id: "overview" as const, label: "Overview", badge: null },
       {
         id: "frames" as const,
-        label: "Timers",
+        label: "Frames",
         badge: String(window.frames.length),
       },
       {
         id: "cpu" as const,
-        label: "CPU",
+        label: "Timers",
         badge: String(body.cpu.scopes.length),
       },
       {
@@ -417,8 +427,10 @@ export default function UtracePage() {
       },
       {
         id: "metrics" as const,
-        label: "Metrics",
-        badge: String(body.counters.counters.length + (body.stats.samples?.length ?? 0)),
+        label: "Counters",
+        badge: String(
+          body.counters.counters.length + (body.stats.samples?.length ?? 0),
+        ),
       },
       {
         id: "memory" as const,
@@ -455,7 +467,7 @@ export default function UtracePage() {
       },
       {
         id: "annotations" as const,
-        label: "Marks",
+        label: "Logs & bookmarks",
         badge:
           body.annotations.bookmarks.events + body.logging.messages > 0
             ? String(
@@ -507,6 +519,9 @@ export default function UtracePage() {
     const interrupted = loadAbort !== null;
     const previousSession = timelineSessionId();
     setBusy(true);
+    initialRangeShown = false;
+    lastLiveQuery = 0;
+    setLiveRevision(0);
     cancelActiveLoad();
     invalidateDetailRequests();
     if (interrupted) cancelWasmParsing();
@@ -539,13 +554,12 @@ export default function UtracePage() {
     setRangeEnd("");
     setThreadFilter("");
     setScopeSearch("");
-    setTab("overview");
+    setTab("cpu");
     clearAnalysisSelection();
     setFrameMetric("frame_ms");
     setFrameTypeFilter("game");
     setLoadTiming(null);
-    setTimelineTiming(null);
-    setGpuTiming(null);
+
     setDashboard(null);
     setInventory(null);
     setDecodeProgress({
@@ -558,13 +572,17 @@ export default function UtracePage() {
     setStreamedBootstrap(undefined);
     const wallStarted = performance.now();
     try {
-      if (!interrupted && previousSession) await releaseUtraceSessionWithWasm(previousSession);
+      if (!interrupted && previousSession)
+        await releaseUtraceSessionWithWasm(previousSession);
       abortController.signal.throwIfAborted();
       let latestSequence = -1;
       const dashResult = await parseUtraceProgressWithWasm({
         file: next,
         options: { max_frames: RETAIN_ALL_UTRACE_FRAMES },
         parentSpan: loadSpan,
+        onSession: (id) => {
+          if (loadAbort === abortController) setTimelineSessionId(id);
+        },
         onEvent: (event) => {
           if (loadAbort !== abortController) return;
           if (event.sequence <= latestSequence) return;
@@ -574,6 +592,31 @@ export default function UtracePage() {
             setStreamedBootstrap(event.bootstrap);
           }
           updateLiveFrames(event);
+          if (
+            event.type === "snapshot" &&
+            event.patch.type === "frames" &&
+            timelineSessionId()
+          ) {
+            const now = performance.now();
+            if (!initialRangeShown && event.patch.frames.length) {
+              const marker =
+                event.patch.frames.find((frame) => frame.frame_type === 0) ??
+                event.patch.frames[0];
+              initialRangeShown = true;
+              liveFramePublisher.flush();
+              void loadMarkerTimeline(liveFrameFromPatch(marker));
+              lastLiveQuery = now;
+            } else if (now - lastLiveQuery > 1000 && !timelineBusy()) {
+              lastLiveQuery = now;
+              setLiveRevision(event.progress.bytes_consumed);
+              const range = timerRange();
+              if (range)
+                void loadCaptureTimeline(
+                  { ...range, search: scopeSearch().trim() || undefined },
+                  true,
+                );
+            }
+          }
           if (event.type === "complete" || event.type === "failed") {
             liveFramePublisher.flush();
           }
@@ -594,6 +637,19 @@ export default function UtracePage() {
       });
       setDashboard(dashResult.data);
       setTimelineSessionId(dashResult.sessionId);
+      setLiveRevision((value) => value + 1);
+      if (timerRange())
+        void loadCaptureTimeline(
+          { ...timerRange()!, search: scopeSearch().trim() || undefined },
+          true,
+        );
+      else if (!initialRangeShown) {
+        const marker = chartFrames()[0];
+        if (marker) {
+          initialRangeShown = true;
+          void loadMarkerTimeline(marker);
+        }
+      }
       setLoadTiming({
         dashboard: dashResult.timing,
         wall_ms: Math.round(performance.now() - wallStarted),
@@ -611,7 +667,8 @@ export default function UtracePage() {
       await afterNextPaint();
       endUtraceSpan(paintSpan, {
         attributes: {
-          "utrace.frame_count": dashResult.data.dashboard.frame_timing?.total_frame_count ?? 0,
+          "utrace.frame_count":
+            dashResult.data.dashboard.frame_timing?.total_frame_count ?? 0,
           "render.svg_count": document.querySelectorAll("svg").length,
         },
       });
@@ -635,14 +692,29 @@ export default function UtracePage() {
     }
   };
 
-  const loadCaptureTimeline = async (query: {
+  const loadCaptureTimeline = async (
+    query: {
       start_cycle: number;
       end_cycle: number;
       thread?: number;
       search?: string;
     },
+    refresh = false,
   ) => {
     const request = ++timelineRequest;
+    if (!refresh) {
+      setDraftSelection(undefined);
+      gpuRequest += 1;
+      setGpuBusy(false);
+      setGpuTimeline(null);
+      setTimerRange({
+        start_cycle: query.start_cycle,
+        end_cycle: query.end_cycle,
+        thread: query.thread,
+      });
+      setFocusedTimer(null);
+      setTimelineDetail(null);
+    }
     const querySpan = beginUtraceSpan({
       name: UTRACE_SPAN.timelineLoad,
       domain: "browser",
@@ -679,7 +751,7 @@ export default function UtracePage() {
         parent: querySpan,
       });
       setTimelineDetail(detail.data);
-      setTimelineTiming(detail.timing);
+
       if (detail.sessionId) setTimelineSessionId(detail.sessionId);
       endUtraceSpan(stateSpan);
 
@@ -693,7 +765,8 @@ export default function UtracePage() {
         attributes: {
           "utrace.interval_count": detail.data.timeline.interval_count,
           "utrace.returned_intervals": detail.data.timeline.intervals.length,
-          "render.timeline_bar_count": document.querySelectorAll(".timer-bar").length,
+          "render.timeline_bar_count":
+            document.querySelectorAll(".timer-bar").length,
         },
       });
       endQuerySpan();
@@ -701,7 +774,7 @@ export default function UtracePage() {
       endQuerySpan({ error: err });
       if (request !== timelineRequest) return;
       setTimelineDetail(null);
-      setTimelineTiming(null);
+
       if (err instanceof ParseRequestError) {
         setError(err.body.stderr || err.message);
       } else {
@@ -745,7 +818,7 @@ export default function UtracePage() {
         parent: querySpan,
       });
       setGpuTimeline(detail.data.timeline);
-      setGpuTiming(detail.timing);
+
       endUtraceSpan(stateSpan);
       if (detail.data.timeline.interval_count === 0) {
         setError(`No GPU timeline retained for frame ${frameNumber}.`);
@@ -759,7 +832,9 @@ export default function UtracePage() {
       endUtraceSpan(paintSpan, {
         attributes: {
           "utrace.interval_count": detail.data.timeline.interval_count,
-          "render.gpu_row_count": document.querySelectorAll("[data-utrace-gpu-timeline] tbody tr").length,
+          "render.gpu_row_count": document.querySelectorAll(
+            "[data-utrace-gpu-timeline] tbody tr",
+          ).length,
         },
       });
       endQuerySpan();
@@ -767,7 +842,7 @@ export default function UtracePage() {
       endQuerySpan({ error: err });
       if (request !== gpuRequest) return;
       setGpuTimeline(null);
-      setGpuTiming(null);
+
       if (err instanceof ParseRequestError) {
         setError(err.body.stderr || err.message);
       } else {
@@ -790,6 +865,8 @@ export default function UtracePage() {
       (frame) => frame.frame_number === frameNumber,
     );
     if (summary?.cpu_begin_cycle == null || summary.cpu_end_cycle == null) {
+      invalidateDetailRequests();
+      setTimerRange(null);
       setSelectedFrame(frameNumber);
       setSelectedMarker(null);
       setTimelineDetail(null);
@@ -818,7 +895,6 @@ export default function UtracePage() {
     });
     setRangeStart(String(marker.begin_cycle));
     setRangeEnd(String(marker.end_cycle));
-    setTab("frames");
     await loadCaptureTimeline({
       start_cycle: marker.begin_cycle,
       end_cycle: marker.end_cycle,
@@ -828,7 +904,6 @@ export default function UtracePage() {
   };
 
   const onSelectFrame = async (frameNumber: number) => {
-    setTab("frames");
     await loadFrameTimeline(frameNumber);
   };
 
@@ -838,11 +913,13 @@ export default function UtracePage() {
     const endCycle = parseOptionalUnsigned(rangeEnd());
     const thread = parseOptionalUnsigned(threadFilter());
     if (startCycle == null || endCycle == null) {
-      setError("Enter both CPU cycle bounds to query the capture-wide timeline.");
+      setError(
+        "Enter both CPU cycle bounds to query the capture-wide timeline.",
+      );
       return;
     }
-    if (startCycle > endCycle) {
-      setError("The range start must not exceed the range end.");
+    if (startCycle >= endCycle) {
+      setError("The range end must be after its start.");
       return;
     }
     if (thread != null && thread > 65_535) {
@@ -852,7 +929,6 @@ export default function UtracePage() {
     setSelectedFrame(null);
     setSelectedMarker(null);
     setAnalysisSelection({ kind: "cycles", startCycle, endCycle });
-    setTab("frames");
     await loadCaptureTimeline({
       start_cycle: startCycle,
       end_cycle: endCycle,
@@ -867,7 +943,6 @@ export default function UtracePage() {
     setSelectedFrame(null);
     setSelectedMarker(null);
     setAnalysisSelection({ kind: "cycles", startCycle: start, endCycle: end });
-    setTab("frames");
     await loadCaptureTimeline({
       start_cycle: start,
       end_cycle: end,
@@ -876,82 +951,193 @@ export default function UtracePage() {
     });
   };
 
-  const queryThread = async (threadId: number) => {
-    setThreadFilter(String(threadId));
-    setTab("frames");
-    const startCycle = parseOptionalUnsigned(rangeStart());
-    const endCycle = parseOptionalUnsigned(rangeEnd());
-    if (startCycle == null || endCycle == null) return;
-    await loadCaptureTimeline({
-      start_cycle: startCycle,
-      end_cycle: endCycle,
-      thread: threadId,
-      search: scopeSearch().trim() || undefined,
-    });
+  const selectedMarkerIndex = createMemo(() => {
+    const marker = selectedMarker();
+    return marker
+      ? chartFrames().findIndex(
+          (frame) =>
+            frame.frame_number === marker.frame_number &&
+            frame.frame_type === marker.frame_type,
+        )
+      : -1;
+  });
+  const stepFrame = (delta: number) => {
+    const index = selectedMarkerIndex();
+    const marker = chartFrames()[index < 0 ? 0 : index + delta];
+    if (marker) void loadMarkerTimeline(marker);
+  };
+  const readingPercent = () => {
+    const event = decodeProgress();
+    return event &&
+      event.type !== "failed" &&
+      event.progress.phase === "reading"
+      ? Math.min(
+          100,
+          (100 * event.progress.bytes_consumed) /
+            Math.max(1, file()?.size ?? 0),
+        )
+      : undefined;
   };
 
   return (
-    <section class="page page-wide">
-      <Show when={!dashboard()}>
-        <header class="page-head analyzer-intro">
-          <p class="eyebrow">Trace analysis</p>
-          <h1>Find the frame. Follow the work.</h1>
-          <p class="lede">
-            Start with frame outliers, then move into CPU, GPU, allocation, and task
-            evidence without uploading the capture.
-          </p>
-        </header>
+    <section class="page page-wide insights-workspace">
+      <header class="workspace-sessionbar">
+        <div class="workspace-session-title">
+          <span class="workspace-app-icon" aria-hidden="true">
+            ▥
+          </span>
+          <div>
+            <p class="eyebrow">Timing Insights</p>
+            <h1>{fileName() ?? "UTrace workspace"}</h1>
+          </div>
+          <Show when={dashboard()}>
+            <span class="session-ready" data-utrace-dashboard-ready>
+              Ready
+            </span>
+          </Show>
+        </div>
+        <div class="workspace-session-actions">
+          <Show when={loadTiming()}>
+            {(timing) => (
+              <span
+                class="workspace-load-time"
+                title={
+                  timing().dashboard
+                    ? formatParseTiming(timing().dashboard!)
+                    : undefined
+                }
+              >
+                Opened in {(timing().wall_ms / 1000).toFixed(2)} s
+              </span>
+            )}
+          </Show>
+          <a class="btn ghost compact" href="/utrace/compare">
+            Compare captures ↗
+          </a>
+          <Show when={file()}>
+            <DropZone
+              accept=".utrace"
+              label="Open capture"
+              hint=""
+              compact
+              onFile={onFile}
+            />
+          </Show>
+        </div>
+      </header>
+      <Show when={!file()}>
+        <section class="workspace-welcome">
+          <div class="welcome-copy">
+            <p class="eyebrow">Your capture. Your machine.</p>
+            <h2>See where the time goes.</h2>
+            <p>
+              Explore frames, follow CPU scopes, and inspect GPU work. Open a
+              trace to start profiling, entirely in your browser.
+            </p>
+            <div class="welcome-steps">
+              <span>
+                <b>01</b> Open a capture
+              </span>
+              <span>
+                <b>02</b> Select a slow frame
+              </span>
+              <span>
+                <b>03</b> Follow its timers
+              </span>
+            </div>
+          </div>
+          <DropZone
+            accept=".utrace"
+            label="Open a .utrace capture"
+            hint="Drop a file here or click to browse. Files stay on your device."
+            busy={busy()}
+            onFile={onFile}
+          />
+        </section>
       </Show>
-
-      <DropZone
-        accept=".utrace"
-        label="Drop a .utrace"
-        hint="Frame timing appears while the browser reads the capture. CPU ranges then query the in-browser index without another upload."
-        busy={busy() || timelineBusy() || gpuBusy()}
-        compact={!!dashboard()}
-        onFile={onFile}
-      />
-
       <Show when={error()}>
         <div class="banner error" role="alert">
-          <strong>Parse failed</strong>
+          <strong>Unable to complete this operation</strong>
           <pre>{error()}</pre>
         </div>
       </Show>
-
-      <Show
-        when={!dashboard() && (dash()?.frame_timing?.frames ?? liveFrameTiming()).length > 0}
-      >
-        <section class="panel">
-          <div class="chart-frame-head" style={{ "margin-bottom": "0.75rem" }}>
-            <div class="chart-frame-titles">
-              <p class="eyebrow">
-                {dashboard() ? "Frame-marker timing" : "Frame-marker timing · streaming"}
-              </p>
-            </div>
-            <div class="chart-metric-controls">
-              <label class="chart-metric-select">
-                <span>Frame type</span>
+      <Show when={busy()}>
+        <section class="workspace-progress" role="status" aria-live="polite">
+          <div>
+            <strong>{progressPhase(decodeProgress())}</strong>
+            <span>{progressPercent(decodeProgress(), file()?.size ?? 0)}</span>
+          </div>
+          <Show
+            when={readingPercent() != null}
+            fallback={<progress max={100} />}
+          >
+            <progress max={100} value={readingPercent() ?? 0} />
+          </Show>
+          <button
+            class="btn compact"
+            onClick={() => cancelActiveLoad({ flushLiveFrames: true })}
+          >
+            Cancel
+          </button>
+        </section>
+      </Show>
+      <Show when={dashboard() || liveFrameTiming().length > 0}>
+        <section class="workspace-navigator" aria-label="Capture navigator">
+          <div class="workspace-panel-heading">
+            <h2>Frames</h2>
+            <span class="muted">
+              {chartFrames().length.toLocaleString()} markers
+            </span>
+            <div class="workspace-controls">
+              <label>
+                Frame type{" "}
                 <select
                   value={frameTypeFilter()}
-                  onChange={(event) =>
-                    setFrameTypeFilter(event.currentTarget.value as TraceFrameTypeFilter)
-                  }
+                  onChange={(event) => {
+                    clearAnalysisSelection();
+                    setFrameTypeFilter(
+                      event.currentTarget.value as TraceFrameTypeFilter,
+                    );
+                  }}
                 >
-                  <option value="game">Game (Insights default)</option>
+                  <option value="game">Game</option>
                   <option value="rendering">Rendering</option>
-                  <option value="all">All types mixed</option>
+                  <option value="all">All types</option>
                 </select>
               </label>
+              <label>
+                Budget{" "}
+                <select
+                  value={targetFps()}
+                  onChange={(event) =>
+                    setTargetFps(Number(event.currentTarget.value))
+                  }
+                >
+                  <option value="30">30 FPS</option>
+                  <option value="60">60 FPS</option>
+                  <option value="120">120 FPS</option>
+                  <option value="144">144 FPS</option>
+                </select>
+              </label>
+              <button
+                class="btn compact worst-frame-button"
+                disabled={!timelineSessionId() || !triage().worst}
+                onClick={() => {
+                  const worst = triage().worst;
+                  if (worst) void loadMarkerTimeline(worst.frame);
+                }}
+              >
+                Worst marker{" "}
+                <Show when={triage().worst}>
+                  {(worst) => <span>{worst().frameMs.toFixed(2)} ms ↗</span>}
+                </Show>
+              </button>
             </div>
           </div>
           <FrameCostBrushChart
             frames={chartFrames()}
-            cycleFrequency={dash()?.prologue?.cycle_frequency ?? streamedBootstrap()?.prologue?.cycle_frequency}
-            frameLabel={(frame) =>
-              frameTypeFilter() === "all"
-                ? `${frameTypeLabel(frame.frame_type)} #${frame.frame_number}`
-                : `#${frame.frame_number}`
+            cycleFrequency={
+              cycleFrequency() ?? streamedBootstrap()?.prologue?.cycle_frequency
             }
             selection={chartSelection()}
             onSelectionChange={onChartSelectionChange}
@@ -959,633 +1145,284 @@ export default function UtracePage() {
             onSelectionClear={clearAnalysisSelection}
             metric={frameMetric()}
             onMetricChange={setFrameMetric}
-            height={300}
+            height={130}
             renderPointBudget={LIVE_FRAME_RENDER_POINT_BUDGET}
           />
         </section>
       </Show>
-
-      <Show when={file() && !dashboard()}>
-        <div class="panel-stack" aria-live="polite">
-          <div class="capture-bar">
-            <div class="capture-identity">
-              <span class="capture-state status-partial" />
-              <div>
-                <strong>{fileName()}</strong>
-                <span>{progressPhase(decodeProgress())}</span>
-              </div>
-            </div>
-            <div class="capture-utilities">
-              <span>{progressPercent(decodeProgress(), file()!.size)}</span>
+      <Show when={dashboard() || liveFrameTiming().length > 0}>
+        <section class="workspace-timing" aria-label="Timing view">
+          <div class="workspace-panel-heading">
+            <h2>Timing view</h2>
+            <Show when={busy()}>
+              <span class="workspace-notice" data-live-analysis>
+                Partial results · analysis continues
+              </span>
+            </Show>
+            <span class="muted">
+              {analysisWindowDuration() ?? "Select a range to inspect"}
+            </span>
+            <div class="workspace-controls">
               <button
-                type="button"
                 class="btn ghost compact"
-                onClick={() => cancelActiveLoad({ flushLiveFrames: true })}
+                aria-label="Previous frame"
+                disabled={selectedMarkerIndex() <= 0}
+                onClick={() => stepFrame(-1)}
               >
-                Cancel
+                ←
+              </button>
+              <button
+                class="btn ghost compact"
+                aria-label="Next frame"
+                disabled={
+                  chartFrames().length === 0 ||
+                  selectedMarkerIndex() >= chartFrames().length - 1
+                }
+                onClick={() => stepFrame(1)}
+              >
+                →
+              </button>
+              <label>
+                Thread{" "}
+                <select
+                  disabled={!timerRange()}
+                  value={threadFilter()}
+                  onChange={(event) => {
+                    setThreadFilter(event.currentTarget.value);
+                    const range = timerRange();
+                    if (range)
+                      void loadCaptureTimeline({
+                        ...range,
+                        thread: parseOptionalUnsigned(
+                          event.currentTarget.value,
+                        ),
+                      });
+                  }}
+                >
+                  <option value="">All threads</option>
+                  <For each={threadOptions()}>
+                    {(thread) => (
+                      <option value={thread.id}>
+                        {thread.name} ({thread.id})
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
+              <Show when={timerRange()}>
+                <button
+                  class="btn ghost compact"
+                  onClick={clearAnalysisSelection}
+                >
+                  Full capture
+                </button>
+              </Show>
+              <Show when={timelineBusy()}>
+                <span role="status">Loading tracks…</span>
+              </Show>
+            </div>
+          </div>
+          <Show when={analysisSelection()}>
+            <div class="workspace-selection" data-analysis-range>
+              <span>Selected range</span>
+              <strong>
+                {selectedMarker()
+                  ? markerCaption(selectedMarker()!)
+                  : selectedFrame() != null
+                    ? frameCaption(selectedFrame()!)
+                    : analysisWindowDuration()}
+              </strong>
+              <span>
+                {analysisWindow().frames.length.toLocaleString()} correlated
+                frames
+              </span>
+              <button
+                class="btn ghost compact"
+                onClick={clearAnalysisSelection}
+              >
+                Clear range
               </button>
             </div>
-          </div>
-          <Show when={streamedBootstrap()} keyed>
-            {(bootstrap) => (
-              <section class="panel">
-                <p class="eyebrow">Capture metadata streaming</p>
-                <h2>{bootstrap.header.magic} · protocol {bootstrap.header.protocol}</h2>
-                <div class="stat-grid">
-                  <StatCard label="Packets decoded" value={String((bootstrap.packets.count as number | undefined) ?? 0)} />
-                  <StatCard label="Threads discovered" value={`${bootstrap.thread_info.length}${bootstrap.thread_info_truncated ? "+" : ""}`} />
-                  <StatCard label="Event types" value={String(bootstrap.declared_event_types)} />
-                  <StatCard
-                    label="Cycle frequency"
-                    value={bootstrap.prologue?.cycle_frequency ? formatCompact(bootstrap.prologue.cycle_frequency) : "—"}
-                  />
-                </div>
-                <Show when={bootstrap.thread_info.length > 0}>
-                  <p class="muted">
-                    {bootstrap.thread_info.slice(0, 6).map((thread) => thread.name).join(" · ")}
-                  </p>
-                </Show>
-              </section>
-            )}
           </Show>
-        </div>
-      </Show>
-
-      <Show when={dashboard()} keyed>
-        {(dashResult) => (
-          <>
-            <div class="capture-bar" data-utrace-dashboard-ready>
-              <div class="capture-identity">
-                <span class={`capture-state status-${dashResult.status}`} />
-                <div>
-                  <strong>{fileName()}</strong>
-                  <span>
-                    {dashResult.dashboard.session?.project_name ||
-                      dashResult.dashboard.session?.app_name ||
-                      "Unreal capture"}
-                    {dashResult.dashboard.session?.configuration
-                      ? ` · ${dashResult.dashboard.session.configuration}`
-                      : ""}
-                  </span>
+          <div
+            class="workspace-track-scroll"
+            style={{ height: `${timingHeight()}px` }}
+          >
+            <Show
+              when={timelineDetail()?.timeline}
+              fallback={
+                <div class="workspace-empty-tracks">
+                  <span aria-hidden="true">↔</span>
+                  <h3>
+                    {timelineBusy()
+                      ? "Loading CPU tracks…"
+                      : "Choose a time range"}
+                  </h3>
+                  <p>
+                    Select frames above, jump to the worst marker, or choose a
+                    frame in the Frames panel.
+                  </p>
                 </div>
-              </div>
-              <div class="capture-controls">
-                <label class="budget-control">
-                  <span>Frame budget</span>
-                  <select
-                    value={targetFps()}
-                    onChange={(event) => setTargetFps(Number(event.currentTarget.value))}
-                  >
-                    <option value={30}>33.33 ms · 30 FPS</option>
-                    <option value={60}>16.67 ms · 60 FPS</option>
-                    <option value={90}>11.11 ms · 90 FPS</option>
-                    <option value={120}>8.33 ms · 120 FPS</option>
-                  </select>
-                </label>
-                <div class="frame-label-control">
-                  <span>Frame labels</span>
-                  <div class="toggle-group" role="group" aria-label="Frame label mode">
-                    <button
-                      type="button"
-                      class="toggle-btn"
-                      classList={{ active: frameLabelMode() === "relative" }}
-                      onClick={() => setFrameLabelMode("relative")}
-                    >
-                      0-based
-                    </button>
-                    <button
-                      type="button"
-                      class="toggle-btn"
-                      classList={{ active: frameLabelMode() === "capture" }}
-                      onClick={() => setFrameLabelMode("capture")}
-                    >
-                      Capture IDs
-                    </button>
-                  </div>
-                </div>
-              </div>
-              <div class="capture-utilities">
-                <Show when={timelineBusy() || gpuBusy()}>
-                  <span class="capture-working">Analyzing selection…</span>
-                </Show>
-                <span title={loadTiming()?.dashboard ? formatParseTiming(loadTiming()!.dashboard!) : ""}>
-                  {dashResult.dashboard.frame_timing?.total_frame_count ?? frames().length} frame timings
-                </span>
-              </div>
-            </div>
-
-            <Show when={loadTiming()}>
-              {(timing) => (
-                <section class="parse-performance" aria-label="Parse performance">
-                  <div class="parse-performance-title">
-                    <span>Parse performance</span>
-                    <strong>streaming parser</strong>
-                  </div>
-                  <Show when={timing().dashboard}>
-                    {(dashboardTiming) => (
-                      <div class="parse-performance-metric">
-                        <span>Dashboard</span>
-                        <strong title={formatParseTiming(dashboardTiming())}>
-                          {formatPerformanceSummary(dashboardTiming())}
-                        </strong>
-                      </div>
-                    )}
-                  </Show>
-                  <Show when={timing().inventory}>
-                    {(inventoryTiming) => (
-                      <div class="parse-performance-metric">
-                        <span>Inventory</span>
-                        <strong title={formatParseTiming(inventoryTiming())}>
-                          {formatPerformanceSummary(inventoryTiming())}
-                        </strong>
-                      </div>
-                    )}
-                  </Show>
-                  <div class="parse-performance-metric total">
-                    <span>Combined wall time</span>
-                    <strong>{(timing().wall_ms / 1000).toFixed(2)}s</strong>
-                  </div>
-                </section>
-              )}
-            </Show>
-
-            <div class="status-row analyzer-filters">
-              <span class={`pill status-${dashResult.status}`}>{dashResult.status}</span>
-              <span class="mono">{fileName()}</span>
-              <span class="muted">
-                {dashResult.dashboard.header.magic} · protocol{" "}
-                {dashResult.dashboard.header.protocol}
-              </span>
-              <Show when={dashResult.dashboard.session}>
-                {(session) => (
-                  <span class="muted">
-                    {session().project_name || session().app_name} ·{" "}
-                    {session().configuration}
-                  </span>
-                )}
-              </Show>
-            <Show when={timelineBusy()}>
-              <span class="pill status-partial">loading CPU timeline…</span>
-            </Show>
-            <Show when={gpuBusy()}>
-              <span class="pill status-partial">loading GPU timeline…</span>
-            </Show>
-            <Show when={loadTiming()}>
-              {(timing) => (
-                <span
-                  class="pill timing-pill"
-                  title={[
-                    timing().dashboard
-                      ? `dashboard: ${formatParseTiming(timing().dashboard!)}`
-                      : null,
-                    timing().inventory
-                      ? `inventory: ${formatParseTiming(timing().inventory!)}`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join("\n")}
-                >
-                  load {(timing().wall_ms / 1000).toFixed(2)}s
-                </span>
-              )}
-            </Show>
-            <Show when={timelineTiming()}>
-              {(timing) => (
-                <span class="pill timing-pill" title={formatParseTiming(timing())}>
-                  timeline {formatParseTiming(timing())}
-                </span>
-              )}
-            </Show>
-            <Show when={gpuTiming()}>
-              {(timing) => (
-                <span class="pill timing-pill" title={formatParseTiming(timing())}>
-                  gpu {formatParseTiming(timing())}
-                </span>
+              }
+            >
+              {(timeline) => (
+                <ScopeTimeline
+                  title="CPU tracks"
+                  begin={timeline().begin_cycle}
+                  end={timeline().end_cycle}
+                  cycleFrequency={cycleFrequency()}
+                  truncated={timeline().truncated || timeline().index.truncated}
+                  totalIntervalCount={timeline().interval_count}
+                  intervals={cpuTimelineIntervals()}
+                  focusedTimer={focusedTimer()}
+                  onSelectTimer={setFocusedTimer}
+                  onSelectRange={(begin, end) =>
+                    void jumpToCycles(Math.round(begin), Math.round(end))
+                  }
+                  empty="No CPU intervals match this range and thread."
+                />
               )}
             </Show>
           </div>
-
-          <div class="analyzer-layout">
-          <nav class="workbench-tabs" aria-label="Analysis sections">
-              <For each={tabDefs()}>
-                {(item) => (
-                  <button
-                    type="button"
-                    class="workbench-tab"
-                    classList={{ active: tab() === item.id }}
-                    onClick={() => selectWorkbenchTab(item.id)}
-                  >
-                    <span>{item.label}</span>
-                    <Show when={item.badge}>
-                      <span class="tab-badge">{item.badge}</span>
-                    </Show>
-                  </button>
-                )}
-              </For>
-            </nav>
-
-            <main class="analyzer-workspace">
-            <Show when={analysisWindow().selection}>
-              {(selection) => {
-                const selectionLabel = () => {
-                  const value = selection();
-                  return value.kind === "frames"
-                    ? `Frames ${formatNumber(value.range.startFrame, 0)}–${formatNumber(value.range.endFrame, 0)}`
-                    : `Cycles ${formatNumber(value.startCycle, 0)}–${formatNumber(value.endCycle, 0)}`;
-                };
-                return (
-                  <section
-                    class="analysis-range-bar"
-                    aria-label="Shared analysis range"
-                    aria-live="polite"
-                    data-analysis-range
-                  >
-                    <div class="analysis-range-signal" aria-hidden="true" />
-                    <div class="analysis-range-copy">
-                      <span>
-                        Shared {selection().kind === "frames" ? "frame" : "cycle"} range
-                      </span>
-                      <strong>{selectionLabel()}</strong>
-                    </div>
-                    <div class="analysis-range-context">
-                      <span>
-                        {analysisWindow().frames.length} correlated{" "}
-                        {analysisWindow().frames.length === 1 ? "frame" : "frames"}
-                      </span>
-                      <Show when={analysisWindowDuration()}>
-                        {(duration) => <span>{duration()}</span>}
-                      </Show>
-                    </div>
-                    <button
-                      type="button"
-                      class="btn ghost compact"
-                      onClick={clearAnalysisSelection}
-                    >
-                      Clear range
-                    </button>
-                  </section>
-                );
-              }}
-            </Show>
-            <Show when={tab() === "overview" && dash()}>
-              <div class="panel-stack">
-                <FramePercentileTable
-                  frames={visibleFrames()}
-                  cycleFrequency={dashResult.dashboard.prologue?.cycle_frequency}
+          <details class="workspace-exact-range">
+            <summary>Exact CPU cycle range</summary>
+            <form class="timeline-query-fields" onSubmit={onTimelineQuery}>
+              <label>
+                Start cycle
+                <input
+                  aria-label="Start cycle"
+                  inputmode="numeric"
+                  value={rangeStart()}
+                  onInput={(event) => setRangeStart(event.currentTarget.value)}
                 />
-                <OverviewPanel
-                  dash={() => dash()!}
-                  window={analysisWindow}
-                  inventory={inventory}
-                  onOpenFrames={() => selectWorkbenchTab("frames")}
+              </label>
+              <label>
+                End cycle
+                <input
+                  aria-label="End cycle"
+                  inputmode="numeric"
+                  value={rangeEnd()}
+                  onInput={(event) => setRangeEnd(event.currentTarget.value)}
                 />
-              </div>
+              </label>
+              <button
+                class="btn compact"
+                disabled={timelineBusy()}
+                type="submit"
+              >
+                Query range
+              </button>
+            </form>
+          </details>
+        </section>
+        <WorkspaceSplitter height={timingHeight()} onHeight={setTimingHeight} />
+        <section class="workspace-details" aria-label="Analysis details">
+          <nav class="workspace-detail-tabs" aria-label="Analysis sections">
+            <For each={tabDefs()}>
+              {(item) => (
+                <button
+                  type="button"
+                  classList={{ active: tab() === item.id }}
+                  aria-pressed={tab() === item.id}
+                  onClick={() => selectWorkbenchTab(item.id)}
+                >
+                  {item.label}
+                  <Show when={item.badge}>
+                    <span>{item.badge}</span>
+                  </Show>
+                </button>
+              )}
+            </For>
+          </nav>
+          <div class="workspace-detail-body">
+            <Show when={tab() === "cpu"}>
+              <TimerStatistics
+                sessionId={timelineSessionId()}
+                range={timerRange()}
+                scopes={dash()?.cpu.scopes ?? []}
+                revision={liveRevision()}
+                partial={busy()}
+                cycleFrequency={cycleFrequency()}
+                selected={focusedTimer()}
+                onSelect={setFocusedTimer}
+              />
             </Show>
-
             <Show when={tab() === "frames"}>
-              <div class="panel-stack" data-utrace-timers-tab>
-                <section class="panel frame-chart-panel">
-                  <div class="chart-frame-head" style={{ "margin-bottom": "0.75rem" }}>
-                    <div class="chart-frame-titles">
-                      <p class="eyebrow">Capture navigator</p>
-                    </div>
-                    <div class="chart-metric-controls">
-                      <label class="chart-metric-select">
-                        <span>Frame type</span>
-                        <select
-                          value={frameTypeFilter()}
-                          onChange={(event) =>
-                            setFrameTypeFilter(
-                              event.currentTarget.value as TraceFrameTypeFilter,
-                            )
-                          }
-                        >
-                          <option value="game">Game (Insights default)</option>
-                          <option value="rendering">Rendering</option>
-                          <option value="all">All types mixed</option>
-                        </select>
-                      </label>
-                    </div>
-                  </div>
-                  <FrameCostBrushChart
-                    frames={chartFrames()}
-                    cycleFrequency={dashResult.dashboard.prologue?.cycle_frequency}
-                    frameLabel={(frame) =>
-                      frameTypeFilter() === "all"
-                        ? `${frameTypeLabel(frame.frame_type)} #${frame.frame_number}`
-                        : `#${frame.frame_number}`
-                    }
-                    selection={chartSelection()}
-                    onSelectionChange={onChartSelectionChange}
-                    onSelectionCommit={onChartSelectionCommit}
-                    onSelectionClear={clearAnalysisSelection}
-                    metric={frameMetric()}
-                    onMetricChange={setFrameMetric}
-                    height={300}
-                    renderPointBudget={LIVE_FRAME_RENDER_POINT_BUDGET}
-                  />
-                </section>
-
-                <section class="triage-strip timer-triage" aria-label="Performance triage summary">
-                  <div class="triage-primary">
-                    <span>Markers over {frameBudgetMs().toFixed(2)} ms</span>
-                    <strong>{triage().overBudget.length}</strong>
-                    <em>{triage().overBudgetPercent.toFixed(1)}% of capture</em>
-                  </div>
-                  <button
-                    type="button"
-                    class="triage-finding"
-                    disabled={!triage().worst}
-                    onClick={() => {
-                      const worst = triage().worst;
-                      if (worst) void loadMarkerTimeline(worst.frame);
-                    }}
-                  >
-                    <span>Worst marker</span>
-                    <strong>
-                      {triage().worst
-                        ? markerCaption(triage().worst!.frame)
-                        : "—"}
-                    </strong>
-                    <em>
-                      {triage().worst
-                        ? `${triage().worst!.frameMs.toFixed(2)} ms marker duration · open CPU window →`
-                        : "No timing data"}
-                    </em>
-                  </button>
-                  <div class="triage-split">
-                    <span>Chart source</span>
-                    <strong>Frame markers</strong>
-                    <em>same IDs and durations as the chart</em>
-                  </div>
-                </section>
-
-                <Show when={timelineDetail()?.timeline}>
-                  {(timeline) => (
-                    <ScopeTimeline
-                      title={
-                        selectedMarker() != null
-                          ? `CPU timers · ${markerCaption(selectedMarker()!)}`
-                          : selectedFrame() != null
-                          ? `CPU timers · ${frameCaption(selectedFrame()!)}`
-                          : "CPU timers · capture range"
-                      }
-                      subtitle={
-                        timeline().duration_seconds != null
-                          ? `${(timeline().duration_seconds! * 1000).toFixed(2)} ms window · nested spans from the browser index`
-                          : `${timeline().interval_count} matching spans from the browser index`
-                      }
-                      begin={timeline().begin_cycle}
-                      end={timeline().end_cycle}
-                      cycleFrequency={dashResult.dashboard.prologue?.cycle_frequency}
-                      truncated={timeline().truncated}
-                      totalIntervalCount={timeline().interval_count}
-                      intervals={cpuTimelineIntervals()}
-                      empty="No CPU intervals match this capture range and filter."
-                    />
-                  )}
-                </Show>
-
-                <div class="stat-grid">
-                  <StatCard
-                    label="Selected timer window"
-                    value={
-                      selectedMarker() != null
-                        ? markerCaption(selectedMarker()!)
-                        : selectedFrame() != null
-                          ? frameCaption(selectedFrame()!)
-                          : "—"
-                    }
-                  />
-                  <StatCard
-                    label="Frames listed"
-                    value={String(visibleFrames().length)}
-                    hint="full correlated set"
-                  />
-                  <StatCard
-                    label="CPU intervals"
-                    value={String(timelineDetail()?.timeline.interval_count ?? "—")}
-                  />
-                  <StatCard
-                    label="Window"
-                    value={
-                      timelineDetail()?.timeline.duration_seconds != null
-                        ? `${(timelineDetail()!.timeline.duration_seconds! * 1000).toFixed(2)} ms`
-                        : "—"
-                    }
-                  />
-                </div>
-
+              <div data-utrace-timers-tab>
                 <FrameBrowser
                   frames={visibleFrames()}
                   selectedFrame={selectedFrame()}
                   onSelect={onSelectFrame}
                   presentFrame={presentFrame}
                 />
-
-                <form class="panel timeline-query" onSubmit={onTimelineQuery}>
-                  <div>
-                    <p class="eyebrow">Capture-wide query</p>
-                    <h2>Navigate CPU scopes by cycle range</h2>
-                    <p class="muted datatable-meta">
-                      Frame clicks fill this range. Narrow the window, pick a thread,
-                      or search scope names — the browser index answers without reparsing.
-                    </p>
-                  </div>
-                  <div class="timeline-query-fields">
-                    <label>
-                      <span>Start cycle</span>
-                      <input
-                        inputmode="numeric"
-                        value={rangeStart()}
-                        onInput={(event) => setRangeStart(event.currentTarget.value)}
-                        placeholder="e.g. 1280000"
-                      />
-                    </label>
-                    <label>
-                      <span>End cycle</span>
-                      <input
-                        inputmode="numeric"
-                        value={rangeEnd()}
-                        onInput={(event) => setRangeEnd(event.currentTarget.value)}
-                        placeholder="e.g. 1296000"
-                      />
-                    </label>
-                    <label>
-                      <span>Thread</span>
-                      <select
-                        value={threadFilter()}
-                        onChange={(event) => setThreadFilter(event.currentTarget.value)}
-                      >
-                        <option value="">all threads</option>
-                        <For each={threadOptions()}>
-                          {(thread) => (
-                            <option value={String(thread.id)}>
-                              {thread.name} ({thread.id})
-                            </option>
-                          )}
-                        </For>
-                      </select>
-                    </label>
-                    <label class="scope-search">
-                      <span>Scope search</span>
-                      <input
-                        value={scopeSearch()}
-                        onInput={(event) => setScopeSearch(event.currentTarget.value)}
-                        placeholder="render, tick, physics…"
-                      />
-                    </label>
-                    <button
-                      class="btn compact"
-                      type="submit"
-                      disabled={timelineBusy()}
-                    >
-                      Query range
-                    </button>
-                  </div>
-                </form>
-
-                <Show when={selectedSummary()}>
-                  {(summary) => (
-                    <div class="chart-grid">
-                      <HorizontalBars
-                        title={`Frame ${frameCaption(summary().frame_number)} · top CPU scopes`}
-                        subtitle="From frame correlation (available before timeline reload)"
-                        data={perFrameScopes()}
-                        valueLabel="cost"
-                      />
-                      <Show
-                        when={perFrameGpu().length > 0}
-                        fallback={
-                          <section class="panel frame-summary">
-                            <p class="eyebrow">Frame summary</p>
-                            <h2>Frame {frameCaption(summary().frame_number)}</h2>
-                            <dl class="kv">
-                              <div>
-                                <dt>CPU metadata</dt>
-                                <dd>
-                                  {summary().cpu_metadata_seconds?.toFixed(4) ?? "—"} s ·{" "}
-                                  {summary().cpu_metadata_count} scopes
-                                </dd>
-                              </div>
-                              <div>
-                                <dt>GPU work</dt>
-                                <dd>
-                                  {formatGpuCost(
-                                    summary().gpu_work_cycles,
-                                    cycleFrequency(),
-                                  )}{" "}
-                                  · {summary().gpu_work_count} events
-                                </dd>
-                              </div>
-                              <div>
-                                <dt>GPU breadcrumbs</dt>
-                                <dd>
-                                  {formatGpuCost(
-                                    summary().gpu_breadcrumb_cycles,
-                                    cycleFrequency(),
-                                  )}{" "}
-                                  · {summary().gpu_breadcrumb_count} events
-                                </dd>
-                              </div>
-                              <div>
-                                <dt>Actions</dt>
-                                <dd>
-                                  <button
-                                    type="button"
-                                    class="btn ghost compact"
-                                    disabled={gpuBusy()}
-                                    onClick={() => {
-                                      void loadGpuFrameTimeline(summary().frame_number);
-                                    }}
-                                  >
-                                    Load GPU timeline
-                                  </button>
-                                </dd>
-                              </div>
-                            </dl>
-                          </section>
-                        }
-                      >
-                        <HorizontalBars
-                          title={`Frame ${frameCaption(summary().frame_number)} · top GPU breadcrumbs`}
-                          data={perFrameGpu()}
-                          valueLabel={gpuCostUnit(cycleFrequency())}
-                        />
-                      </Show>
-                    </div>
-                  )}
-                </Show>
-
               </div>
             </Show>
-
-            <Show when={tab() === "cpu" && dash()}>
-              <CpuPanel
+            <Show when={tab() === "overview"}>
+              <FramePercentileTable
+                frames={visibleFrames()}
+                cycleFrequency={cycleFrequency()}
+              />
+              <OverviewPanel
                 dash={() => dash()!}
                 window={analysisWindow}
-                onQueryThread={queryThread}
+                inventory={inventory}
+                onOpenFrames={() => selectWorkbenchTab("frames")}
               />
             </Show>
-
-            <Show when={tab() === "gpu" && dash()}>
+            <Show when={tab() === "gpu"}>
               <GpuPanel
                 dash={() => dash()!}
                 window={analysisWindow}
                 gpuTimeline={gpuTimeline}
                 gpuBusy={gpuBusy}
-                onLoadGpuFrame={(frameNumber) => {
-                  void loadGpuFrameTimeline(frameNumber);
-                }}
+                onLoadGpuFrame={(number) => void loadGpuFrameTimeline(number)}
               />
             </Show>
-
-            <Show when={tab() === "metrics" && dash()}>
+            <Show when={tab() === "metrics"}>
               <MetricsPanel dash={() => dash()!} window={analysisWindow} />
             </Show>
-
-            <Show when={tab() === "memory" && dash()}>
+            <Show when={tab() === "memory"}>
               <MemoryPanel dash={() => dash()!} window={analysisWindow} />
             </Show>
-
-            <Show when={tab() === "io" && dash()}>
+            <Show when={tab() === "io"}>
               <IoPanel dash={() => dash()!} window={analysisWindow} />
             </Show>
-
-            <Show when={tab() === "concurrency" && dash()}>
+            <Show when={tab() === "concurrency"}>
               <ConcurrencyPanel
                 dash={() => dash()!}
                 window={analysisWindow}
                 onJumpCycles={jumpToCycles}
               />
             </Show>
-
-            <Show when={tab() === "annotations" && dash()}>
+            <Show when={tab() === "annotations"}>
               <AnnotationsPanel
                 dash={() => dash()!}
                 window={analysisWindow}
                 onJumpCycles={jumpToCycles}
               />
             </Show>
-
-            <Show when={tab() === "capture" && dash()}>
+            <Show when={tab() === "capture"}>
               <CapturePanel dash={() => dash()!} inventory={inventory} />
             </Show>
-            </main>
           </div>
-          </>
-        )}
+        </section>
+        <footer class="workspace-status">
+          <span class="session-ready-dot" />
+          Local capture
+          <span>
+            {file() ? (file()!.size / 1_000_000).toFixed(1) + " MB" : ""}
+          </span>
+          <span>
+            {(dash()?.cpu.scopes.length ?? 0).toLocaleString()} timers
+          </span>
+          <span>
+            {triage().overBudget.length.toLocaleString()} frames over budget
+          </span>
+          <span class="workspace-status-end">Files stay on this device</span>
+        </footer>
       </Show>
     </section>
   );
-}
-
-function formatPerformanceSummary(timing: ParseTiming): string {
-  const seconds = (milliseconds: number) => `${(milliseconds / 1000).toFixed(2)}s`;
-  const parser = timing.parse_ms;
-  return parser == null
-    ? `browser ${seconds(timing.client_ms)}`
-    : `browser ${seconds(timing.client_ms)} · parse ${seconds(parser)}`;
 }
 
 function parseOptionalUnsigned(value: string): number | undefined {

@@ -189,6 +189,7 @@ export async function parseUtraceProgressWithWasm(
     file: File;
     options: UtraceDashboardQuery;
     onEvent: (event: UtraceProgressEvent) => void;
+    onSession?: (sessionId: UtraceSessionId) => void;
     signal?: AbortSignal;
     parentSpan?: UtraceSpanHandle;
   },
@@ -228,6 +229,7 @@ export async function parseUtraceProgressWithWasm(
     },
     parentSpan: input.parentSpan,
   })).timing;
+  input.onSession?.(String(sessionId) as UtraceSessionId);
   const fileSpan = beginUtraceSpan({
     name: UTRACE_SPAN.fileStream,
     domain: "browser",
@@ -390,6 +392,7 @@ export async function queryUtraceTimerStatsWithWasm(
       thread?: number;
       search?: string;
       limit?: number;
+      group_by?: "identity" | "timer";
     };
     parentSpan?: UtraceSpanHandle;
   },

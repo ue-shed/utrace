@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { analysisToDataReadyMs } from "../src/lib/analysis-timing";
 import {
   UTRACE_SPAN,
   type ChromeTraceEvent,
@@ -109,7 +110,7 @@ test.describe("UTrace browser performance", () => {
         await page.goto(benchmarkUrl);
         const fileInput = page.locator('input[type="file"]');
         await expect(fileInput).toHaveCount(1);
-        await expect(page.getByRole("button", { name: /Drop a \.utrace/ })).toBeVisible();
+        await expect(page.getByRole("button", { name: /Open a \.utrace capture/ })).toBeVisible();
         await waitForTwoAnimationFrames(page);
         const appReadyAt = performance.now();
         const preparationSnapshot = await browserSnapshot(page);
@@ -120,9 +121,10 @@ test.describe("UTrace browser performance", () => {
           .poll(async () => completedSpanCount(await browserSnapshot(page), UTRACE_SPAN.load))
           .toBe(1);
         const dashboardReadyAt = performance.now();
+        await page.locator("[data-analysis-range]").getByRole("button", { name: "Clear range" }).click();
 
         const timersTabRequestedAt = performance.now();
-        await page.getByRole("button", { name: /^Timers/ }).click();
+        await page.getByRole("button", { name: /^Frames/ }).click();
         const worstMarker = page.getByRole("button", { name: /Worst marker/ });
         await expect(worstMarker).toBeEnabled();
         await expect
@@ -139,12 +141,13 @@ test.describe("UTrace browser performance", () => {
         ).toBeVisible();
 
         const markerRequestedAt = performance.now();
+        const markerRequestedUnixMs = Date.now();
         await worstMarker.click();
         await expect(page.locator("[data-utrace-timeline-ready]")).toBeVisible();
         const firstTimerBar = page.locator(".timer-bar").first();
         await expect(firstTimerBar).toBeVisible();
         await expect
-          .poll(async () => completedSpanCount(await browserSnapshot(page), UTRACE_SPAN.timelineLoad))
+          .poll(async () => (await browserSnapshot(page)).spans.filter(span => span.name === UTRACE_SPAN.timelineLoad && span.start_time_unix_ms >= markerRequestedUnixMs).length)
           .toBe(1);
         const timelineReadyAt = performance.now();
 
@@ -161,11 +164,14 @@ test.describe("UTrace browser performance", () => {
         await expect(inspector.getByText(/Showing 2,500 of [\d,]+ matching spans/)).toBeVisible();
         await expect(firstTimerBar).toHaveAttribute("aria-pressed", "true");
         const nextOccurrence = inspector.getByRole("button", { name: /Next/ });
-        await expect(nextOccurrence).toBeEnabled();
-        await nextOccurrence.click();
-        await expect(inspector.getByText(/occurrence 2 of \d+/)).toBeVisible();
-        await inspector.getByRole("button", { name: /Previous/ }).click();
-        await expect(inspector.getByText(/occurrence 1 of \d+/)).toBeVisible();
+        if (await nextOccurrence.isEnabled()) {
+          await nextOccurrence.click();
+          await expect(inspector.getByText(/occurrence 2 of \d+/)).toBeVisible();
+          await inspector.getByRole("button", { name: /Previous/ }).click();
+          await expect(inspector.getByText(/occurrence 1 of \d+/)).toBeVisible();
+        } else {
+          await expect(inspector.getByText(/occurrence 1 of 1/)).toBeVisible();
+        }
         await inspector.getByRole("button", { name: "Focus span" }).click();
         await expect(page.getByRole("button", { name: "Fit window" })).toBeVisible();
         await expect(inspector).toBeInViewport();
@@ -183,7 +189,7 @@ test.describe("UTrace browser performance", () => {
           .toBe(statSync(tracePath!).size);
         lastSnapshot = snapshot;
         const runtime = await page.evaluate(() => {
-          const chromiumPerformance = performance as Performance & {
+          const chromiumPerformance = globalThis.performance as typeof globalThis.performance & {
             memory?: {
               usedJSHeapSize: number;
               totalJSHeapSize: number;
@@ -228,12 +234,13 @@ test.describe("UTrace browser performance", () => {
           dashboard_paint_ms: onlyDuration(snapshot, UTRACE_SPAN.dashboardPaint),
           timers_tab_paint_ms: onlyDuration(snapshot, UTRACE_SPAN.timersTabPaint),
           file_stream_ms: onlyDuration(snapshot, UTRACE_SPAN.fileStream),
+          analysis_to_data_ready_ms: analysisToDataReadyMs(snapshot.spans),
           wasm_push_ms: summedDuration(snapshot, UTRACE_SPAN.sessionPush),
           wasm_finish_and_serialize_ms: onlyDuration(snapshot, UTRACE_SPAN.sessionFinish),
           wasm_finish_phases_ms: finishPhaseDurations(snapshot),
-          frame_to_timeline_paint_ms: onlyDuration(snapshot, UTRACE_SPAN.timelineLoad),
-          timeline_query_and_serialize_ms: onlyDuration(snapshot, UTRACE_SPAN.timelineQuery),
-          timeline_paint_ms: onlyDuration(snapshot, UTRACE_SPAN.timelinePaint),
+          frame_to_timeline_paint_ms: onlyDuration({ ...snapshot, spans: snapshot.spans.filter(span => span.start_time_unix_ms >= markerRequestedUnixMs) }, UTRACE_SPAN.timelineLoad),
+          timeline_query_and_serialize_ms: onlyDuration({ ...snapshot, spans: snapshot.spans.filter(span => span.start_time_unix_ms >= markerRequestedUnixMs) }, UTRACE_SPAN.timelineQuery),
+          timeline_paint_ms: onlyDuration({ ...snapshot, spans: snapshot.spans.filter(span => span.start_time_unix_ms >= markerRequestedUnixMs) }, UTRACE_SPAN.timelinePaint),
           ...runtime,
         });
 
@@ -328,6 +335,7 @@ test.describe("UTrace browser performance", () => {
         timers_tab_paint: median(samples.map((sample) => sample.timers_tab_paint_ms)),
         file_stream: median(samples.map((sample) => sample.file_stream_ms)),
         wasm_push: median(samples.map((sample) => sample.wasm_push_ms)),
+        analysis_to_data_ready: median(samples.map((sample) => sample.analysis_to_data_ready_ms)),
         wasm_finish_and_serialize: median(
           samples.map((sample) => sample.wasm_finish_and_serialize_ms),
         ),
@@ -420,6 +428,7 @@ type BrowserPerformanceSample = {
   timers_tab_paint_ms: number;
   file_stream_ms: number;
   wasm_push_ms: number;
+  analysis_to_data_ready_ms: number;
   wasm_finish_and_serialize_ms: number;
   wasm_finish_phases_ms: WasmFinishPhaseDurations;
   frame_to_timeline_paint_ms: number;
@@ -454,6 +463,7 @@ type BrowserPerformanceReport = {
     timers_tab_paint: number;
     file_stream: number;
     wasm_push: number;
+    analysis_to_data_ready: number;
     wasm_finish_and_serialize: number;
     wasm_finish_phases: WasmFinishPhaseDurations;
     frame_to_timeline_paint: number;

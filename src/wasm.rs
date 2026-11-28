@@ -241,6 +241,8 @@ fn dashboard_options(options_json: &str) -> Result<crate::utrace::DashboardOptio
 
 #[derive(serde::Deserialize, Default)]
 struct TimerStatsQueryInput {
+    #[serde(default)]
+    group_by: crate::utrace_timer_stats::TimerGrouping,
     start_cycle: Option<u64>,
     end_cycle: Option<u64>,
     thread: Option<u16>,
@@ -417,10 +419,6 @@ impl ProgressiveUtraceSession {
             )));
         }
         let options = dashboard_options(options_json)?;
-        #[cfg(feature = "utrace-parallel")]
-        let session =
-            crate::utrace::ProgressiveDashboardSession::new_with_parallel_cpu_timeline(options);
-        #[cfg(not(feature = "utrace-parallel"))]
         let session =
             crate::utrace::ProgressiveDashboardSession::new_with_eager_cpu_timeline(options);
         Ok(Self {
@@ -449,7 +447,7 @@ impl ProgressiveUtraceSession {
         self.chunk_count += 1;
         self.snapshot_cadence.pushed(bytes.len());
         let mut events = Vec::new();
-        if !self.bootstrap_emitted {
+        if !self.bootstrap_emitted || self.chunk_count % 16 == 0 {
             if let Some((progress, bootstrap)) = session.bootstrap(Some(self.total_bytes)) {
                 events.push(WasmProgressEvent::Bootstrap {
                     protocol_version: PROGRESS_PROTOCOL_VERSION,
@@ -556,18 +554,19 @@ impl ProgressiveUtraceSession {
     pub fn query_timeline(&self, options_json: &str) -> Result<String, JsValue> {
         let input: TimelineQueryInput = serde_json::from_str(options_json)
             .map_err(|error| JsValue::from_str(&format!("invalid timeline query: {error}")))?;
-        let timeline = self
-            .timeline_index
-            .as_ref()
-            .ok_or_else(|| JsValue::from_str("timeline index is not ready"))?
-            .query(&crate::utrace::CpuTimelineQuery {
-                start_cycle: input.start_cycle,
-                end_cycle: input.end_cycle,
-                thread_id: input.thread,
-                search: input.search,
-                limit: input.limit,
-            })
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let query = crate::utrace::CpuTimelineQuery {
+            start_cycle: input.start_cycle,
+            end_cycle: input.end_cycle,
+            thread_id: input.thread,
+            search: input.search,
+            limit: input.limit,
+        };
+        let timeline = match (&self.timeline_index, &self.inner) {
+            (Some(index), _) => index.query_overview(&query),
+            (_, Some(session)) => session.query_live_timeline(&query),
+            _ => return Err(JsValue::from_str("timeline index is not ready")),
+        }
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
         json(&UtraceOutput {
             schema_version: UTRACE_SCHEMA_VERSION,
             status: "ok",
@@ -579,18 +578,20 @@ impl ProgressiveUtraceSession {
     pub fn query_timer_stats(&self, options_json: &str) -> Result<String, JsValue> {
         let input: TimerStatsQueryInput = serde_json::from_str(options_json)
             .map_err(|error| JsValue::from_str(&format!("invalid timer stats query: {error}")))?;
-        let timer_stats = self
-            .timeline_index
-            .as_ref()
-            .ok_or_else(|| JsValue::from_str("timeline index is not ready"))?
-            .aggregate_timers(&crate::utrace_timer_stats::CpuTimerStatsQuery {
-                start_cycle: input.start_cycle,
-                end_cycle: input.end_cycle,
-                thread_id: input.thread,
-                search: input.search,
-                limit: input.limit,
-            })
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let query = crate::utrace_timer_stats::CpuTimerStatsQuery {
+            start_cycle: input.start_cycle,
+            end_cycle: input.end_cycle,
+            thread_id: input.thread,
+            search: input.search,
+            limit: input.limit,
+            group_by: input.group_by,
+        };
+        let timer_stats = match (&self.timeline_index, &self.inner) {
+            (Some(index), _) => index.aggregate_timers(&query),
+            (_, Some(session)) => session.query_live_timers(&query),
+            _ => return Err(JsValue::from_str("timeline index is not ready")),
+        }
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
         json(&UtraceOutput {
             schema_version: UTRACE_SCHEMA_VERSION,
             status: "ok",

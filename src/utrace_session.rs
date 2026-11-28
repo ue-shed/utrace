@@ -409,6 +409,42 @@ impl ProgressiveDashboardSession {
         self.progressive_frame_revision
     }
 
+    pub fn query_live_timeline(
+        &self,
+        query: &crate::utrace::CpuTimelineQuery,
+    ) -> Result<crate::utrace::CpuTimelineQueryResult, crate::utrace::TimelineIndexError> {
+        match &self.progressive_cpu_timeline {
+            CpuTimelineDecode::Eager(decoder) => decoder.query(
+                query,
+                self.bootstrap_prologue
+                    .as_ref()
+                    .map(|p| p.cycle_frequency)
+                    .filter(|f| *f > 0),
+            ),
+            _ => Err(crate::utrace::TimelineIndexError::InvalidQuery(
+                "live timeline is not enabled".into(),
+            )),
+        }
+    }
+    pub fn query_live_timers(
+        &self,
+        query: &crate::utrace_timer_stats::CpuTimerStatsQuery,
+    ) -> Result<crate::utrace_timer_stats::CpuTimerStatsResult, crate::utrace::TimelineIndexError>
+    {
+        match &self.progressive_cpu_timeline {
+            CpuTimelineDecode::Eager(decoder) => decoder.aggregate_timers(
+                query,
+                self.bootstrap_prologue
+                    .as_ref()
+                    .map(|p| p.cycle_frequency)
+                    .filter(|f| *f > 0),
+            ),
+            _ => Err(crate::utrace::TimelineIndexError::InvalidQuery(
+                "live timeline is not enabled".into(),
+            )),
+        }
+    }
+
     /// Transport-only finish for callers that run their own provider passes
     /// over the decoded streams (the digest). Frame timing is the same
     /// exhaustive progressive list that `finish` attaches to the dashboard.
@@ -498,6 +534,13 @@ impl ProgressiveDashboardSession {
         Ok((
             header,
             DecodedStreams {
+                // A bounded live bootstrap must never replace the full final catalog.
+                session_metadata: (!self.bootstrap_threads_truncated).then_some(
+                    crate::utrace::SessionMetadata {
+                        prologue: self.bootstrap_prologue,
+                        threads: self.bootstrap_threads,
+                    },
+                ),
                 summary: self.summary,
                 streams: self.streams,
                 serial_dispatch_hint,
@@ -678,6 +721,7 @@ impl ProgressiveDashboardSession {
         let stream = self.streams.get(&thread_id).expect("stream was inserted");
         let mut cursor = *self.important_cursors.get(&thread_id).unwrap_or(&0);
         let mut frame_markers = Vec::new();
+        let mut cpu_specs = Vec::new();
         while stream.len().saturating_sub(cursor) >= 4 {
             let event_offset = cursor;
             let uid = u16::from_le_bytes([stream[event_offset], stream[event_offset + 1]]);
@@ -719,6 +763,13 @@ impl ProgressiveDashboardSession {
                 self.bootstrap_registry.insert(declaration.uid, declaration);
             } else if let Some(event) = self.bootstrap_registry.get(&uid) {
                 match (event.logger.as_str(), event.event.as_str()) {
+                    ("CpuProfiler", "EventSpec") => {
+                        cpu_specs.push(crate::utrace::decode_cpu_event_spec(
+                            event,
+                            data,
+                            u64::try_from(event_offset + 4).unwrap(),
+                        )?);
+                    }
                     ("$Trace", "NewTrace") => {
                         self.bootstrap_prologue = Some(decode_new_trace(
                             event,
@@ -777,6 +828,11 @@ impl ProgressiveDashboardSession {
             cursor = event_end;
         }
         self.important_cursors.insert(thread_id, cursor);
+        if let CpuTimelineDecode::Eager(decoder) = &mut self.progressive_cpu_timeline {
+            for spec in cpu_specs {
+                decoder.register_spec(spec.id, &spec.name);
+            }
+        }
         for marker in frame_markers {
             self.record_frame_marker(marker);
         }
@@ -1059,6 +1115,34 @@ impl ProgressiveDashboardSession {
 
     fn record_live_event(&mut self, event: LiveEvent) {
         match event {
+            LiveEvent::NewTrace(prologue) => {
+                let frequency = prologue.cycle_frequency;
+                self.bootstrap_prologue = Some(prologue);
+                if frequency > 0 {
+                    for frame in &mut self.progressive_frames {
+                        frame.duration_seconds =
+                            Some(frame.duration_cycles as f64 / frequency as f64);
+                    }
+                    self.progressive_frame_revision += 1;
+                }
+            }
+            LiveEvent::ThreadInfo(info) => {
+                if self.bootstrap_threads.len() < MAX_BOOTSTRAP_THREADS {
+                    self.bootstrap_threads.push(info);
+                } else {
+                    self.bootstrap_threads_truncated = true;
+                }
+            }
+            LiveEvent::CpuSpec { id, name } => {
+                if let CpuTimelineDecode::Eager(decoder) = &mut self.progressive_cpu_timeline {
+                    decoder.register_spec(id, &name);
+                }
+            }
+            LiveEvent::CpuMetadata { id, spec_id } => {
+                if let CpuTimelineDecode::Eager(decoder) = &mut self.progressive_cpu_timeline {
+                    decoder.register_metadata(id, spec_id);
+                }
+            }
             LiveEvent::Frame(marker) => self.record_frame_marker(marker),
             LiveEvent::GpuBeginWork {
                 queue_id,
