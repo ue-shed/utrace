@@ -25,6 +25,7 @@ uasset utrace index logs       <target> [RANGE]
 uasset utrace index gpu        <target> [--gpu-start <ts> --gpu-end <ts>] [--queue <id>]
 uasset utrace index gpu-frame  <target> --gpu-frame <n>
 uasset utrace index digest|dashboard|inventory <target>
+uasset utrace index findings   <target>
 uasset utrace index build      <trace> [-o <index>] [--no-compress] [--no-digest] [--page-merge <n>] [--row-cap <n>]
 uasset utrace index verify     <trace> [--scope <name>]... [--max-frames <n>]
 ```
