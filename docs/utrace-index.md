@@ -216,3 +216,82 @@ Every count read from the index is checked against format limits and the
 bytes remaining before allocating; blobs and sections are checksummed; the
 manifest is checksummed. Truncated or damaged indexes produce errors, never
 panics (see `src/utrace_index/tests.rs`).
+
+## Reading an index in the browser
+
+The web run view (`/utrace/run?index=<url>`, or a local `.utidx` chosen in
+the page; see [`utrace-run-bundle.md`](utrace-run-bundle.md#web-run-view))
+reads an index without the capture and without downloading the whole index.
+
+**WASM module.** `IndexSession` is bound in `src/wasm_index.rs` as
+`UtraceIndexSession` (`run(request_json)`, `supply(offset, bytes)`,
+`release()`, `stats()`), built as its own module (feature `wasm-index`,
+`web/src/generated/wasm-index`). Index views load it instead of the trace
+parser, and visitors who never open an index never download it. Requests
+are JSON with a `kind` (`manifest`, `frames`, `overview`, `intervals`,
+`timer_stats`, `instances`, `butterfly`, `bookmarks`, `logs`,
+`gpu_intervals`, `gpu_frame`, `digest`, `dashboard`, `inventory`) and the
+fields of the matching query; answers are `{"type":"need","ranges":[...]}` or
+`{"type":"done","kind":...,"result":...}`. Embedded JSON sections are spliced
+in as JSON, not re-escaped. Supplied bytes must lie inside the index, and one
+request may hold at most 1 GiB of supplied bytes. Timer statistics need an
+explicit range. The manifest answer adds `source_fingerprint` as
+`fnv1a64:<hex>`, because a 64-bit hash does not survive a JSON number in
+JavaScript.
+
+**Byte source.** `web/src/lib/utrace-index/range-source.ts` reads ranges from
+a `File` (`slice`) or a URL (HTTP `Range`). For each session round it drops
+ranges it already holds, coalesces the rest (gaps up to 16 KiB over HTTP,
+4 KiB locally, never across bytes it already holds, at most 16 MiB per
+read), and issues the reads in parallel. It keeps a 96 MiB least-recently-used
+cache, so a timer query after a track query for the same range reads nothing
+new. Opening a URL reads the last 16 KiB with one suffix request, which
+yields the size (from `Content-Range`) and usually the trailer and manifest.
+A server that answers a range request with `200` and the whole body is
+stopped at the headers with an error saying so (a whole body is accepted only
+when it fits in that first 16 KiB). The source also refuses compressed
+responses, a hidden `Content-Range` (cross-origin hosts must send
+`Access-Control-Expose-Headers: Content-Range`), short reads, and an ETag
+or Last-Modified that changes while the index is open. Each query has a byte
+budget (24 MiB by default); over it, the query fails before reading more and
+the page offers to load it anyway. Requests on one session run one at a
+time in the Worker, and navigation or a new range aborts the reads of the
+abandoned query.
+
+**Timing workspace.** The workspace asks a `TimingDataProvider`
+(`web/src/lib/timing-data.ts`) for range data: the WASM session that parsed a
+capture or slice, or the index. The index provider answers tracks with the
+overview query (the longest visible intervals with exact totals, from
+overview levels for wide ranges and pages for narrow ones), so a 70 s range
+reads a bounded number of level chunks. Zooming the tracks re-queries the
+visible range and adds the shorter spans it can now show. Timer statistics
+read every page of the range, so the budget applies to them. The **Scope**
+panel (index only) lists a scope's instances longest first with their call
+stacks, and its callers and callees, over the selected range or the whole
+capture; an instance opens on the timeline. The capture-wide panels (frames
+list, GPU, counters, memory, I/O, tasks, logs, capture) come from the
+embedded dashboard, loaded on request (2.2 MB on the Hex capture). GPU work
+is available per GPU frame through that panel; GPU intervals for a CPU range
+are not shown, because GPU timestamps are not mapped to the CPU clock.
+
+**Measurements.** Chromium on the same machine, index served by
+`web/scripts/range-server.mjs` on localhost (no network latency), from
+`web/e2e/utrace-index-real.spec.ts`:
+
+| Step | Hex 30 s (index 85.9 MB) | MBResearch 120 s (index 233.5 MB) |
+| --- | --- | --- |
+| overview usable (from navigation) | 0.47 s, 4 requests, 235 KB | 0.47 s, 4 requests, 292 KB |
+| longest frame's tracks | 0.51 s, 68 requests, 4.07 MB (an 11.3 s loading frame) | 0.53 s, 57 requests, 1.99 MB (2.4 s) |
+| ... and its timer rows | +0.12 s, no further reads | +0.07 s, no further reads |
+| a scope's instances over the whole capture | 0.70 s, 4 requests, 134 KB (`Multicast_BroadcastEnemyKilledEvent`, 2,929) | 0.89 s, 21 requests, 590 KB (`FEngineLoop::Tick`, 3,523) |
+| the first finding's window | 0.52 s, 79 requests, 1.13 MB | 0.52 s, 61 requests, 825 KB |
+
+For comparison, the run view on the Hex run bundle served from memory showed
+its overview at 0.75 s and the worst-frame window's first tracks 0.75 s after
+the click (slice fully parsed at 1.6 s), after downloading a 21 MB slice that
+covers 5 windows; any other frame is not available there.
+
+Run the measurement with `UTRACE_RANGE_LOCAL_ROOT=<directory holding the
+index>` and `UTRACE_INDEX_REAL=<file name>` (optionally
+`UTRACE_INDEX_REAL_SCOPE` and `UTRACE_INDEX_SCREENSHOTS=<directory>`), then
+`npx playwright test e2e/utrace-index-real.spec.ts` in `web/`.

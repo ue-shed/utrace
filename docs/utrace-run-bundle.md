@@ -20,6 +20,7 @@ The command reads the source once, runs `utrace digest` (see
 | `bundle.json` | the manifest below (pretty-printed) |
 | `digest.json` | byte-identical to `uasset utrace digest --format json` |
 | `slice.utrace` | a valid `.utrace` with full detail inside the windows |
+| `index.utidx` | only with `--index`: the whole-capture index ([`utrace-index.md`](utrace-index.md)) |
 
 The manifest is written last, so a directory with `bundle.json` is complete.
 Gzip the files for upload if you like; the web view detects gzip by its magic
@@ -42,6 +43,7 @@ windows[]        the digest's windows: start_cycle, end_cycle, window, duration_
                  frames[], includes_following_frame, reasons[{kind, ...}]
 files.digest     path, bytes, fingerprint, schema, schema_version
 files.slice      path, bytes, fingerprint, packet_compression
+files.index      optional: path, bytes, format_version   (written by --index)
 slice            kept_windows[{start_cycle, end_cycle}]  (merged by the slicer)
                  kept_ms, events_kept, events_dropped,
                  cpu{scopes_kept, scopes_dropped, open_scopes_*, records_*, metadata_*, ...},
@@ -54,6 +56,12 @@ slice            kept_windows[{start_cycle, end_cycle}]  (merged by the slicer)
 - `bytes` and `fingerprint` describe the plain file. Fingerprints are
   `fnv1a64:<16 hex digits>`, the same FNV-1a 64 the digest uses for the
   source (`SourceFingerprint` in `src/utrace_timeline.rs`).
+- `files.index` names a `.utidx` index of the whole source. It has no
+  fingerprint of its own, because checking one would mean downloading the
+  index; a reader checks `bytes` and that the index manifest's source
+  fingerprint equals `source.fingerprint`. `uasset utrace bundle --index`
+  builds it (a second pass over the capture, so it needs a file, not stdin)
+  before writing the manifest.
 - `windows` repeat the digest so a reader can describe the slice before the
   digest arrives. `slice.kept_windows` are the slicer's merged windows:
   touching windows become one.
@@ -65,13 +73,37 @@ slice            kept_windows[{start_cycle, end_cycle}]  (merged by the slicer)
 
 ## Web run view
 
-`/utrace/run` opens a bundle:
+`/utrace/run` opens a bundle, or a capture index on its own:
 
 - by URL: `/utrace/run?bundle=<url of bundle.json>`. Relative URLs resolve
   against the page. The other files are fetched next to the manifest; a
   cross-origin host must send `Access-Control-Allow-Origin`.
 - from local files: choose or drop `bundle.json`, `digest.json` and
   `slice.utrace` (any of them `.gz`), or their folder.
+- an index: `/utrace/run?index=<url of .utidx>`, or choose a local `.utidx`.
+  See [Reading an index in the browser](utrace-index.md#reading-an-index-in-the-browser).
+
+When the bundle names an index (`files.index`), the view opens the index
+after the digest, checks its size and source fingerprint against the
+manifest, and drills in through it: every frame and range of the run opens at
+full detail, and the slice is not downloaded. If the index is missing, does
+not match, or its server does not answer range requests, the view says why
+and falls back to the slice.
+
+### Findings
+
+The digest's findings come first after the frame-time chart, most severe
+first. Each card shows the severity, kind and score, the statement (regimes
+and frames counted from 1, as the chart labels them; the digest counts from
+0), the facts specific to its kind (the attributed scopes of a regime shift,
+the waiting scopes, worker cores per regime, ...), and where to look: thread,
+scopes and window. Hovering a card marks its window on the chart. **Look at
+the scope** opens the window in the timing workspace with the first scope
+selected and the Scope panel showing its instances; regime findings also
+offer the regimes' typical frames, and outlier findings each worst frame.
+"Why this is a finding" lists the thresholds passed and what would disprove
+it. Without an index, a look target outside the slice's kept windows is
+disabled and says so.
 
 The overview renders from the manifest and digest alone: the frame-time series
 with regimes and windows marked, summary statistics, the regime table,
