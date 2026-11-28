@@ -11,102 +11,13 @@
 
 use serde::Serialize;
 
-use crate::utrace::{EventTypeInfo, FieldFamily};
+use crate::utrace::EventTypeInfo;
+use crate::utrace_declared_field::NumericField;
 
 /// Sample points retained per series. When the buffer fills, every other
 /// point is dropped and the sampling stride doubles, so the retained points
 /// stay spread across the whole capture instead of clustering at the start.
 const MAX_SAMPLE_POINTS: usize = 128;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NumericKind {
-    Unsigned,
-    Signed,
-    Float,
-}
-
-/// One fixed-size numeric field, resolved from the event declaration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NumericField {
-    offset: u16,
-    width: u8,
-    kind: NumericKind,
-}
-
-impl NumericField {
-    fn resolve(event: &EventTypeInfo, name: &str) -> Option<Self> {
-        let field = event.fields.iter().find(|field| field.name == name)?;
-        if field.family != FieldFamily::Regular {
-            return None;
-        }
-        let width = u8::try_from(field.size).ok()?;
-        let type_name = field.type_name.as_str();
-        let kind = if type_name.starts_with("uint") {
-            NumericKind::Unsigned
-        } else if type_name.starts_with("int") {
-            NumericKind::Signed
-        } else if type_name.starts_with("float") {
-            NumericKind::Float
-        } else {
-            return None;
-        };
-        let valid_width = match kind {
-            NumericKind::Float => matches!(width, 4 | 8),
-            NumericKind::Unsigned | NumericKind::Signed => matches!(width, 1 | 2 | 4 | 8),
-        };
-        valid_width.then_some(Self {
-            offset: field.offset,
-            width,
-            kind,
-        })
-    }
-
-    /// Resolves a field that must hold an unsigned integer of any width.
-    fn unsigned(event: &EventTypeInfo, name: &str) -> Option<Self> {
-        Self::resolve(event, name).filter(|field| field.kind == NumericKind::Unsigned)
-    }
-
-    fn end(self) -> u32 {
-        u32::from(self.offset) + u32::from(self.width)
-    }
-
-    fn bytes(self, data: &[u8]) -> Option<&[u8]> {
-        let start = usize::from(self.offset);
-        data.get(start..start + usize::from(self.width))
-    }
-
-    fn read_raw(self, data: &[u8]) -> Option<u64> {
-        let bytes = self.bytes(data)?;
-        let mut buffer = [0_u8; 8];
-        buffer[..bytes.len()].copy_from_slice(bytes);
-        Some(u64::from_le_bytes(buffer))
-    }
-
-    /// Reads an unsigned field. Only meaningful for fields resolved through
-    /// [`NumericField::unsigned`].
-    fn read_u64(self, data: &[u8]) -> Option<u64> {
-        self.read_raw(data)
-    }
-
-    fn read_f64(self, data: &[u8]) -> Option<f64> {
-        match self.kind {
-            NumericKind::Unsigned => self.read_raw(data).map(|value| value as f64),
-            NumericKind::Signed => {
-                let shift = 64 - 8 * u32::from(self.width);
-                self.read_raw(data)
-                    .map(|value| (((value << shift) as i64) >> shift) as f64)
-            }
-            NumericKind::Float => {
-                let bytes = self.bytes(data)?;
-                match bytes.len() {
-                    4 => Some(f64::from(f32::from_le_bytes(bytes.try_into().ok()?))),
-                    8 => Some(f64::from_le_bytes(bytes.try_into().ok()?)),
-                    _ => None,
-                }
-            }
-        }
-    }
-}
 
 /// Minimum payload length covering every resolved field.
 fn payload_len(fields: &[Option<NumericField>]) -> u32 {
@@ -464,13 +375,13 @@ impl BandwidthState {
             return;
         }
         summary.events = summary.events.saturating_add(1);
-        let cycle = layout.cycle.and_then(|field| field.read_u64(data));
+        let cycle = layout.cycle.and_then(|field| field.read_bits(data));
         let sent = layout
             .delta_bytes_sent
-            .and_then(|field| field.read_u64(data));
+            .and_then(|field| field.read_bits(data));
         let emitted = layout
             .delta_bytes_emitted
-            .and_then(|field| field.read_u64(data));
+            .and_then(|field| field.read_bits(data));
         if let Some(cycle) = cycle {
             summary.first_cycle.get_or_insert(cycle);
             summary.last_cycle = Some(cycle);
@@ -525,7 +436,7 @@ impl MemoryState {
             return;
         }
         summary.samples = summary.samples.saturating_add(1);
-        let read = |field: Option<NumericField>| field.and_then(|field| field.read_u64(data));
+        let read = |field: Option<NumericField>| field.and_then(|field| field.read_bits(data));
         let cycle = read(layout.cycle);
         let block_pool_usage = layout
             .block_pool_usage
@@ -593,11 +504,11 @@ impl CommandListState {
             return;
         }
         summary.created = summary.created.saturating_add(1);
-        if let Some(timestamp) = layout.timestamp.and_then(|field| field.read_u64(data)) {
+        if let Some(timestamp) = layout.timestamp.and_then(|field| field.read_bits(data)) {
             summary.first_timestamp.get_or_insert(timestamp);
             summary.last_timestamp = Some(timestamp);
         }
-        if let Some(immediate) = layout.immediate.and_then(|field| field.read_u64(data)) {
+        if let Some(immediate) = layout.immediate.and_then(|field| field.read_bits(data)) {
             let count = summary.immediate.get_or_insert(0);
             if immediate != 0 {
                 *count = count.saturating_add(1);
@@ -644,7 +555,7 @@ impl TraceStatsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utrace::FieldInfo;
+    use crate::utrace::{FieldFamily, FieldInfo};
 
     fn event(logger: &str, name: &str, fields: &[(&str, u16, u16, &str)]) -> EventTypeInfo {
         EventTypeInfo {

@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::utrace::{EventTypeInfo, FieldInfo, Protocol5AuxFields, TraceError, TraceErrorKind};
+use crate::utrace::{
+    EventTypeInfo, FieldInfo, Protocol5AuxFields, TraceError, TraceErrorKind, event_data_size,
+};
+use crate::utrace_declared_field::NumericField;
 
 /// Retained capture rows. A CSV profiler run normally records one capture.
 const MAX_CAPTURES: usize = 64;
@@ -25,67 +28,6 @@ const MAX_STRING_BYTES: usize = 4 * 1_024;
 const MAX_METADATA_STRING_BYTES: usize = 64 * 1_024;
 /// Decoded UTF-8 bytes retained across all event texts.
 const MAX_EVENT_STRING_BYTES: usize = 64 * 1_024;
-
-/// Integer interpretation of a declared fixed field.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum IntSign {
-    Signed,
-    Unsigned,
-}
-
-/// A declared fixed-size integer field (1, 2, 4 or 8 bytes, little endian).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct IntField {
-    offset: u16,
-    width: u8,
-    sign: IntSign,
-}
-
-impl IntField {
-    fn resolve(event: &EventTypeInfo, name: &str) -> Option<Self> {
-        let field = declared_field(event, name)?.1;
-        let width = match field.size {
-            1 => 1,
-            2 => 2,
-            4 => 4,
-            8 => 8,
-            _ => return None,
-        };
-        let sign = if field.type_name.starts_with("int") {
-            IntSign::Signed
-        } else if field.type_name.starts_with("uint") {
-            IntSign::Unsigned
-        } else {
-            return None;
-        };
-        Some(Self {
-            offset: field.offset,
-            width,
-            sign,
-        })
-    }
-
-    /// Little-endian bits, zero-extended to 64 bits.
-    fn read_bits(self, data: &[u8]) -> Option<u64> {
-        let start = usize::from(self.offset);
-        let bytes = data.get(start..start.checked_add(usize::from(self.width))?)?;
-        let mut buffer = [0_u8; 8];
-        buffer[..bytes.len()].copy_from_slice(bytes);
-        Some(u64::from_le_bytes(buffer))
-    }
-
-    /// Value widened to `i128` honouring the declared signedness.
-    fn read_wide(self, data: &[u8]) -> Option<i128> {
-        let bits = self.read_bits(data)?;
-        Some(match self.sign {
-            IntSign::Unsigned => i128::from(bits),
-            IntSign::Signed => {
-                let shift = 64 - u32::from(self.width) * 8;
-                i128::from(((bits << shift) as i64) >> shift)
-            }
-        })
-    }
-}
 
 /// Wire encoding of a declared string field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,28 +70,23 @@ fn declared_field<'a>(event: &'a EventTypeInfo, name: &str) -> Option<(usize, &'
 
 /// Fixed-part size from the declaration: aux data starts after it.
 fn fixed_size(event: &EventTypeInfo) -> u32 {
-    event
-        .fields
-        .iter()
-        .map(|field| u32::from(field.offset) + u32::from(field.size))
-        .max()
-        .unwrap_or(0)
+    u32::try_from(event_data_size(event)).unwrap_or(u32::MAX)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BeginCaptureLayout {
     fixed_size: u32,
-    cycle: Option<IntField>,
-    render_thread_id: Option<IntField>,
-    rhi_thread_id: Option<IntField>,
-    enable_counts: Option<IntField>,
+    cycle: Option<NumericField>,
+    render_thread_id: Option<NumericField>,
+    rhi_thread_id: Option<NumericField>,
+    enable_counts: Option<NumericField>,
     file_name: Option<StringField>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EndCaptureLayout {
     fixed_size: u32,
-    cycle: Option<IntField>,
+    cycle: Option<NumericField>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,8 +99,8 @@ pub(crate) struct MetadataLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CsvEventLayout {
     fixed_size: u32,
-    cycle: Option<IntField>,
-    category_index: Option<IntField>,
+    cycle: Option<NumericField>,
+    category_index: Option<NumericField>,
     text: Option<StringField>,
 }
 
@@ -185,15 +122,15 @@ impl CsvCaptureRoute {
         Some(match event.event.as_str() {
             "BeginCapture" => Self::BeginCapture(BeginCaptureLayout {
                 fixed_size,
-                cycle: IntField::resolve(event, "Cycle"),
-                render_thread_id: IntField::resolve(event, "RenderThreadId"),
-                rhi_thread_id: IntField::resolve(event, "RHIThreadId"),
-                enable_counts: IntField::resolve(event, "EnableCounts"),
+                cycle: NumericField::integer(event, "Cycle"),
+                render_thread_id: NumericField::integer(event, "RenderThreadId"),
+                rhi_thread_id: NumericField::integer(event, "RHIThreadId"),
+                enable_counts: NumericField::integer(event, "EnableCounts"),
                 file_name: StringField::resolve(event, "FileName"),
             }),
             "EndCapture" => Self::EndCapture(EndCaptureLayout {
                 fixed_size,
-                cycle: IntField::resolve(event, "Cycle"),
+                cycle: NumericField::integer(event, "Cycle"),
             }),
             "Metadata" => Self::Metadata(MetadataLayout {
                 fixed_size,
@@ -202,8 +139,8 @@ impl CsvCaptureRoute {
             }),
             "Event" => Self::Event(CsvEventLayout {
                 fixed_size,
-                cycle: IntField::resolve(event, "Cycle"),
-                category_index: IntField::resolve(event, "CategoryIndex"),
+                cycle: NumericField::integer(event, "Cycle"),
+                category_index: NumericField::integer(event, "CategoryIndex"),
                 text: StringField::resolve(event, "Text"),
             }),
             _ => return None,
@@ -507,7 +444,7 @@ impl CsvCaptureProvider {
             cycle: layout.cycle.and_then(|field| field.read_bits(data)),
             category_index: layout
                 .category_index
-                .and_then(|field| field.read_wide(data))
+                .and_then(|field| field.read_integer(data))
                 .and_then(|value| i32::try_from(value).ok()),
             category: None,
             text: text.map(|text| text.text),
@@ -538,9 +475,9 @@ impl CsvCaptureProvider {
     }
 }
 
-fn read_u32(field: Option<IntField>, data: &[u8]) -> Option<u32> {
+fn read_u32(field: Option<NumericField>, data: &[u8]) -> Option<u32> {
     field
-        .and_then(|field| field.read_wide(data))
+        .and_then(|field| field.read_integer(data))
         .and_then(|value| u32::try_from(value).ok())
 }
 
