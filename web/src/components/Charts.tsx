@@ -7,7 +7,10 @@ import { For, Show, createMemo, createSignal, type JSX } from "solid-js";
 import { cyclesToMs } from "../lib/analysis-range";
 import { downsampleMinMax } from "../lib/chart-downsampling";
 import type { FrameSelection } from "../lib/frame-selection";
-import { FrameNavigatorPlot } from "./utrace/FrameNavigatorPlot";
+import {
+  FrameNavigatorPlot,
+  type NavigatorSegment,
+} from "./utrace/FrameNavigatorPlot";
 import type { FrameTimingSummary } from "../lib/types";
 
 type ChartFrameProps = {
@@ -306,6 +309,8 @@ export function FrameCostBrushChart(props: {
   onMetricChange?: (metric: FrameYMetric) => void;
   frameLabel?: (frame: FrameTimingSummary) => string;
   renderPointBudget?: number;
+  segments?: NavigatorSegment[];
+  clearLabel?: string;
 }) {
   const [localMetric, setLocalMetric] = createSignal<FrameYMetric>("frame_ms");
   const metric = () => props.metric ?? localMetric();
@@ -427,6 +432,8 @@ export function FrameCostBrushChart(props: {
         onChange={props.onSelectionChange}
         onCommit={props.onSelectionCommit}
         onClear={props.onSelectionClear}
+        segments={props.segments}
+        clearLabel={props.clearLabel}
       />
     </ChartFrame>
   );

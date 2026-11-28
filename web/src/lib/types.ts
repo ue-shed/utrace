@@ -195,6 +195,9 @@ export type CpuTimerStatsRow = {
   begin_count: number;
   clipped_inclusive_cycles: number;
   clipped_inclusive_seconds?: number;
+  /** Clipped inclusive time minus clipped direct children on the same thread. */
+  clipped_self_cycles?: number;
+  clipped_self_seconds?: number;
 };
 
 export type UtraceTimerStatsQuery = {

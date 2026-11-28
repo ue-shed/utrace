@@ -19,6 +19,9 @@ export function Shell(props: ParentProps) {
           <A href="/utrace/compare" activeClass="active" end>
             compare
           </A>
+          <A href="/utrace/run" activeClass="active" end>
+            run
+          </A>
         </nav>
       </header>
       <main class="main">{props.children}</main>

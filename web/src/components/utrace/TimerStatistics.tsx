@@ -15,6 +15,8 @@ type TimerRow = TimerIdentity & {
   count: number;
   begins: number;
   cycles: number;
+  /** Exclusive time; only selected-range queries report it. */
+  selfCycles?: number;
 };
 
 export function TimerStatistics(props: {
@@ -26,6 +28,9 @@ export function TimerStatistics(props: {
   cycleFrequency?: number;
   selected: TimerIdentity | null;
   onSelect: (timer: TimerIdentity) => void;
+  /** Heading and caption when no range is selected (defaults: capture-wide). */
+  wideTitle?: string;
+  wideSubtitle?: string;
 }) {
   const source = createMemo(() =>
     props.sessionId && props.range
@@ -68,6 +73,7 @@ export function TimerStatistics(props: {
           count: timer.overlap_count,
           begins: timer.begin_count,
           cycles: timer.clipped_inclusive_cycles,
+          selfCycles: timer.clipped_self_cycles,
         }))
       : props.scopes.map((timer) => ({
           specId: timer.spec_id,
@@ -119,6 +125,19 @@ export function TimerStatistics(props: {
       header: "Begins in range",
       cell: (info) => info.getValue<number>().toLocaleString(),
     },
+    ...(props.range
+      ? [
+          {
+            id: "self",
+            accessorFn: (row: TimerRow) => row.selfCycles ?? -1,
+            header: milliseconds() ? "Self (ms)" : "Self (cycles)",
+            cell: (info) => {
+              const cycles = info.getValue<number>();
+              return cycles < 0 ? "—" : formatted(cycles);
+            },
+          } satisfies ColumnDef<TimerRow, unknown>,
+        ]
+      : []),
   ]);
   const incomplete = () => result()?.data.timer_stats.index.truncated;
   const bounded = () => result()?.data.timer_stats.truncated;
@@ -147,11 +166,16 @@ export function TimerStatistics(props: {
         </p>
       </Show>
       <SortableTable
-        title={props.range ? "Timers in selected range" : "Capture-wide timers"}
+        title={
+          props.range
+            ? "Timers in selected range"
+            : (props.wideTitle ?? "Capture-wide timers")
+        }
         subtitle={
           props.range
-            ? "Inclusive time is clipped to the selection. Parent and child times overlap."
-            : "Inclusive totals across the capture. Select a time range to recompute its timers."
+            ? "Inclusive time is clipped to the selection, so parent and child times overlap. Self time excludes direct children on the same thread."
+            : (props.wideSubtitle ??
+              "Inclusive totals across the capture. Select a time range to recompute its timers.")
         }
         data={rows()}
         columns={columns()}

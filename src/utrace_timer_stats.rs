@@ -60,6 +60,11 @@ pub struct CpuTimerStatsRow {
     pub clipped_inclusive_cycles: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clipped_inclusive_seconds: Option<f64>,
+    /// Clipped inclusive time minus the clipped time of direct children on
+    /// the same thread, counting children that a search filter excluded.
+    pub clipped_self_cycles: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipped_self_seconds: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,4 +72,5 @@ pub(crate) struct TimerStatsAccumulator {
     pub overlap_count: u64,
     pub begin_count: u64,
     pub clipped_inclusive_cycles: u64,
+    pub clipped_self_cycles: u64,
 }
