@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.4.0 - 2026-11-29
+
+This release makes a `.utrace` file usable as the daily source for a
+benchmark: an agent or a person can ask what is wrong with a run, check the
+answer against the capture in milliseconds, compare two runs, and open any part
+of the run in the browser without downloading the trace.
+
+### Added
+
+- `uasset utrace digest`: a compact summary of a run (frames, regimes of
+  similar frame time, per-thread timer tables, call trees, worker use, logs and
+  bookmarks) with a choice of analysis range by cycles or bookmark text.
+  `--rows complete` lists every row instead of the top rows and a remainder.
+- Digest findings: ranked statements of what is wrong (regime shifts, dominant
+  scopes, deep recursion, waiting, idle workers, outlier frames, repeated
+  logs), each with where to look, the thresholds it crossed and what would
+  falsify it.
+- `uasset utrace diff <a> <b>`: compares two digests and attributes the
+  frame-time change to scopes on the thread that bounds the frame. Mean, median
+  and p99 changes are each marked material or not.
+- `uasset utrace slice`: writes a smaller, valid `.utrace` holding full detail
+  for chosen windows only.
+- `uasset utrace bundle`: writes a digest, a slice of the windows the digest
+  chose and a manifest, for upload. `--index` also writes an index.
+- `uasset utrace index`: an on-disk index (`<trace>.utidx`) built on the first
+  query and reused afterwards, with commands for frames, intervals, timers,
+  call trees, scope instances, callers, logs, bookmarks, GPU frames and
+  findings. An index tied to a changed trace is rebuilt; an index given
+  explicitly is never rebuilt and exits with code 8 when stale.
+  `uasset utrace index verify` checks an index against a fresh decode.
+- `docs/utrace-agent-guide.md`: how to go from a capture to findings with
+  evidence.
+- Web: a timing workspace on `/utrace` with a frame navigator, CPU tracks that
+  fill in while the capture loads, and range timer statistics.
+- Web: `/utrace/run` opens a bundle (digest overview first, slices on demand)
+  or an index (`?index=<url>` or a local `.utidx`) by HTTP byte ranges, with
+  findings that open their window in the timing workspace, any frame at full
+  detail, and every instance of a scope with its callers.
+- Bounded decoders for seven event types that were reported raw:
+  `$Trace.BandwidthStats`, `$Trace.MemoryStats`,
+  `RenderTrace.CommandListCreatedMessage`, and the CSV profiler's
+  `BeginCapture`, `EndCapture`, `Metadata` and `Event`.
+
+### Fixed
+
+- The serial merge now dispatches synchronised events in serial order. The
+  large `missing_serial_count` values reported before were an artefact of the
+  old order; the count now means serials inside the captured range that no
+  event carries.
+- CPU scopes whose metadata is defined on another thread are no longer dropped
+  from timelines and scope totals (85,975 to 2,207,726 scopes per capture on
+  the benchmark captures checked).
+- Normal-stream `NewTrace` and `ThreadInfo` records are decoded, restoring
+  frequency conversion and thread names for captures that carry them there.
+
+### Changed
+
+- The dashboard schema stays at version 2. `missing_serial_count` and the
+  scope totals change in value as described under Fixed.
+- New contracts: digest (`utrace-digest` version 2), diff
+  (`utrace-digest-diff` version 1), run bundle (`utrace-run-bundle` version 1)
+  and index (format version 2).
+
+### Performance
+
+- Browser opening of a capture is about 47% faster, from overlapping timeline
+  construction with provider analysis and removing repeated allocations.
+- On a 120 MB benchmark capture: digest 3.6 s, bundle 7.2 s (about 6 MB
+  gzipped). On a 30 s capture of the same benchmark the index builds in about
+  6 s and later queries take about 45 ms; `index findings` takes 0.15 s.
+- Opening that index in the browser over byte ranges: overview in 0.48 s
+  (235 KB read), the tracks of an 11.3 s frame in 0.52 s (4.07 MB), and all
+  2,929 instances of one scope in 0.72 s (134 KB), measured on localhost.
+
 ## 0.3.0 - 2026-08-07
 
 ### Added
