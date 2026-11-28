@@ -10,6 +10,7 @@ import { parseDigest, type TraceDigest } from "./digest";
 import { fnv1a64 } from "./fnv";
 import { parseBundleManifest, type BundleFileRef, type BundleManifest } from "./manifest";
 import { FormatError } from "./validate";
+import type { IndexSource } from "../utrace-index/client";
 
 export { FormatError } from "./validate";
 export type { BundleProblemKind } from "./validate";
@@ -36,6 +37,8 @@ export type BundleSource = {
     onProgress?: ByteProgress,
     signal?: AbortSignal,
   ): Promise<LoadedBytes>;
+  /** Where to read an index named by the manifest, by byte ranges. */
+  indexSource(path: string): IndexSource | undefined;
 };
 
 const GZIP_MAGIC = [0x1f, 0x8b] as const;
@@ -135,6 +138,7 @@ export function urlBundleSource(
   return {
     kind: "url",
     label: manifestUrl,
+    indexSource: (path) => ({ kind: "url", url: resolveBundleUrl(manifestUrl, path) }),
     async read(role, ref, onProgress, signal) {
       const url =
         role === "manifest" ? manifestUrl : resolveBundleUrl(manifestUrl, ref?.path ?? ROLE_FILE[role]);
@@ -180,6 +184,11 @@ export function localBundleSource(files: readonly File[]): BundleSource {
   return {
     kind: "local",
     label: files.length === 1 ? baseName(files[0]) : `${files.length} local files`,
+    indexSource(path) {
+      const lower = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+      const file = byName.get(lower);
+      return file ? { kind: "file", file } : undefined;
+    },
     async read(role, ref, onProgress) {
       const name = role === "manifest" ? ROLE_FILE.manifest : (ref?.path ?? ROLE_FILE[role]);
       const file = find(name);

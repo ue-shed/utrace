@@ -35,6 +35,8 @@ utrace = []
 utrace-parallel = ["utrace", "dep:rayon"]
 utrace-symbols = ["utrace", "dep:pdb-addr2line"]
 utrace-wasm = ["utrace", "dep:wasm-bindgen"]
+# The `.utidx` index reader as its own small browser module.
+wasm-index = ["utrace", "dep:wasm-bindgen"]
 utrace-wasm-threads = ["utrace-wasm", "utrace-parallel", "dep:wasm-bindgen-rayon"]
 wasm-uasset = []
 wasm = ["utrace-wasm", "wasm-uasset"]

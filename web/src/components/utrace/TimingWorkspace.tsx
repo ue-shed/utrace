@@ -18,6 +18,7 @@ import {
 import { WorkspaceSplitter } from "./WorkspaceSplitter";
 import { markerSelectionBounds } from "../../lib/workspace-range";
 import "./workspace.css";
+import "./index-workspace.css";
 import { DropZone } from "../DropZone";
 import { FrameBrowser } from "../FrameBrowser";
 import {
@@ -78,9 +79,15 @@ import {
   parseUtraceProgressWithWasm,
   prepareUtraceWasm,
   releaseUtraceSessionWithWasm,
-  queryUtraceGpuTimelineWithWasm,
-  queryUtraceTimelineWithWasm,
 } from "../../lib/wasm-worker-client";
+import {
+  indexProvider,
+  sessionProvider,
+  type TimingDataProvider,
+} from "../../lib/timing-data";
+import { isAbort, type IndexHandle } from "../../lib/utrace-index/client";
+import { formatMiB, type RangeIo } from "../../lib/utrace-index/range-source";
+import { ScopeInspector, type ScopeTarget } from "./ScopeInspector";
 import { formatNumber } from "../../lib/format";
 import {
   clampToWindow,
@@ -100,6 +107,7 @@ import type {
 } from "../../lib/types";
 
 type WorkbenchTab =
+  | "scope"
   | "overview"
   | "frames"
   | "cpu"
@@ -112,6 +120,8 @@ type WorkbenchTab =
   | "capture";
 
 const MAX_LIVE_CHART_FRAMES = Number.MAX_SAFE_INTEGER;
+/** Intervals one timeline query returns: the longest visible ones. */
+const TIMELINE_LIMIT = 2500;
 const LIVE_FRAME_RENDER_POINT_BUDGET = 600;
 
 function progressTotal(
@@ -153,9 +163,31 @@ export type WorkspaceSlice = {
   sourceName: string;
 };
 
+/** A `.utidx` index: tracks and timers come from byte-range reads of it. */
+export type WorkspaceIndex = {
+  handle: IndexHandle;
+  /** Every frame from the index frame table. */
+  frames: FrameTimingSummary[];
+};
+
+/** Open this range, optionally with scopes to point at (a digest finding). */
+export type WorkspaceFocus = {
+  startCycle: number;
+  endCycle: number;
+  /** Exact scope names; the first is selected and inspected. */
+  scopes?: string[];
+  /** What the range is, shown above the tracks. */
+  label?: string;
+  nonce: number;
+};
+
 export type TimingWorkspaceProps = {
   /** Opened as soon as it is set; the welcome drop zone is not shown. */
   source?: File;
+  /** Read tracks and timers from an index instead of parsing a capture. */
+  index?: WorkspaceIndex;
+  /** Jump to this range; bump `nonce` to jump to the same range again. */
+  focusRange?: WorkspaceFocus;
   /** Present when `source` is a slice: windows replace the full-capture view. */
   slice?: WorkspaceSlice;
   /** Jump to this window; bump `nonce` to jump to the same window again. */
@@ -167,7 +199,8 @@ export type TimingWorkspaceProps = {
 
 export function TimingWorkspace(props: TimingWorkspaceProps) {
   onMount(() => {
-    void prepareUtraceWasm();
+    // An index workspace never parses; it loads the smaller index module.
+    if (!props.index) void prepareUtraceWasm();
   });
   const [busy, setBusy] = createSignal(false);
   const [timelineBusy, setTimelineBusy] = createSignal(false);
@@ -183,6 +216,23 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
   const [timelineDetail, setTimelineDetail] =
     createSignal<UtraceTimelineQuery | null>(null);
   const [timelineSessionId, setTimelineSessionId] = createSignal<string>();
+  /** Answers range queries: the index when there is one, else the session. */
+  const provider = createMemo((): TimingDataProvider | undefined => {
+    if (props.index) return indexProvider(props.index.handle);
+    const sessionId = timelineSessionId();
+    return sessionId ? sessionProvider(sessionId) : undefined;
+  });
+  const [indexIo, setIndexIo] = createSignal<RangeIo>();
+  const [dashboardLoading, setDashboardLoading] = createSignal(false);
+  const [focusLabel, setFocusLabel] = createSignal<string>();
+  const [scopeTarget, setScopeTarget] = createSignal<ScopeTarget | null>(null);
+  const [viewportDetail, setViewportDetail] = createSignal<{
+    domain: [number, number];
+    intervals: UtraceTimelineQuery["timeline"]["intervals"];
+    returned: number;
+    total: number;
+  } | null>(null);
+  const [viewportBusy, setViewportBusy] = createSignal(false);
   const [gpuTimeline, setGpuTimeline] =
     createSignal<GpuTimelineDashboard | null>(null);
   const [rangeStart, setRangeStart] = createSignal("");
@@ -238,6 +288,10 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
   let loadAbort: AbortController | null = null;
   let timelineRequest = 0;
   let gpuRequest = 0;
+  let timelineAbort: AbortController | null = null;
+  let viewportAbort: AbortController | null = null;
+  /** Scope to select once the focused range's tracks arrive. */
+  let pendingFocus: { names?: string[]; specId?: number } | undefined;
 
   const cancelActiveLoad = ({ flushLiveFrames = false } = {}) => {
     if (flushLiveFrames) liveFramePublisher.flush();
@@ -248,6 +302,12 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
   const invalidateDetailRequests = () => {
     timelineRequest += 1;
     gpuRequest += 1;
+    timelineAbort?.abort();
+    timelineAbort = null;
+    viewportAbort?.abort();
+    viewportAbort = null;
+    setViewportDetail(null);
+    setViewportBusy(false);
     setTimelineBusy(false);
     setGpuBusy(false);
   };
@@ -261,16 +321,19 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
   onCleanup(() => {
     cancelActiveLoad();
     invalidateDetailRequests();
-    cancelWasmParsing();
+    // An index workspace parsed nothing; the Worker keeps serving the index.
+    if (!props.index) cancelWasmParsing();
   });
 
   const dash = createMemo(() => dashboard()?.dashboard ?? null);
   const cycleFrequency = () =>
+    props.index?.handle.manifest.cycle_frequency ??
     dash()?.prologue?.cycle_frequency ??
     streamedBootstrap()?.prologue?.cycle_frequency;
   const frames = createMemo(() => dash()?.frame_correlation.frames ?? []);
   const typedFrames = createMemo((): FrameTimingSummary[] => {
-    const completed = dash()?.frame_timing?.frames;
+    // The index frame table holds every frame; a dashboard may cap them.
+    const completed = props.index?.frames ?? dash()?.frame_timing?.frames;
     const all = completed ?? liveFrameTiming();
     return filterFramesByType(all, frameTypeFilter());
   });
@@ -352,6 +415,15 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
       : frameSelectionForAnalysisSelection(chartFrames(), analysisSelection()),
   );
   const visibleFrames = createMemo(() => analysisWindow().frames);
+  const framesInSelection = createMemo(() => {
+    const selected = analysisSelection();
+    if (selected?.kind !== "cycles") return 0;
+    return chartFrames().filter(
+      (frame) =>
+        frame.begin_cycle < selected.endCycle &&
+        frame.end_cycle > selected.startCycle,
+    ).length;
+  });
   const analysisWindowDuration = createMemo(() => {
     const selected = analysisSelection();
     const window = selected?.kind === "cycles" ? selected : analysisWindow();
@@ -373,8 +445,13 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
 
   const threadNames = createMemo(() => {
     const map = new Map<number, string>();
+    for (const thread of props.index?.handle.manifest.threads ?? []) {
+      if (thread.name) map.set(thread.thread_id, thread.name);
+    }
     for (const thread of dash()?.cpu.threads ?? []) {
-      map.set(thread.thread_id, thread.name ?? `thread ${thread.thread_id}`);
+      if (thread.name || !map.has(thread.thread_id)) {
+        map.set(thread.thread_id, thread.name ?? `thread ${thread.thread_id}`);
+      }
     }
     for (const info of dash()?.thread_info ??
       streamedBootstrap()?.thread_info ??
@@ -396,9 +473,16 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
     const timeline = timelineDetail()?.timeline;
     if (!timeline) return [];
     const names = threadNames();
-    return timeline.intervals.map((interval) => ({
+    // A zoomed viewport's own query adds the shorter spans it can now show.
+    const detail = viewportDetail()?.intervals;
+    let intervals = timeline.intervals;
+    if (detail?.length) {
+      const seen = new Set(intervals.map(intervalKey));
+      intervals = intervals.concat(detail.filter((interval) => !seen.has(intervalKey(interval))));
+    }
+    return intervals.map((interval) => ({
       id: `cpu-${interval.thread_id}-${interval.start_cycle}-${interval.spec_id}-${interval.metadata_id ?? ""}`,
-      lane: names.get(interval.thread_id) ?? `thread ${interval.thread_id}`,
+      lane: names.get(interval.thread_id) || `thread ${interval.thread_id}`,
       label: interval.rendered_name ?? interval.name,
       sourceLabel: interval.name,
       start: interval.start_cycle,
@@ -471,7 +555,11 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
 
   const tabDefs = createMemo(() => {
     const body = dash();
-    if (!body) return [{ id: "cpu" as const, label: "Timers", badge: null }];
+    const scopeTab = provider()?.scopes
+      ? [{ id: "scope" as const, label: "Scope", badge: null }]
+      : [];
+    if (!body)
+      return [{ id: "cpu" as const, label: "Timers", badge: null }, ...scopeTab];
     const window = analysisWindow();
     return [
       { id: "overview" as const, label: "Overview", badge: null },
@@ -485,6 +573,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
         label: "Timers",
         badge: String(body.cpu.scopes.length),
       },
+      ...scopeTab,
       {
         id: "gpu" as const,
         label: "GPU",
@@ -798,14 +887,17 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
     };
     setTimelineBusy(true);
     setError(null);
+    timelineAbort?.abort();
+    const controller = new AbortController();
+    timelineAbort = controller;
     try {
-      const sessionId = timelineSessionId();
-      if (!sessionId) throw new Error("timeline index is not ready");
-      const detail = await queryUtraceTimelineWithWasm({
-        sessionId,
-        options: { ...query, limit: 2500 },
-        parentSpan: querySpan,
-      });
+      const source = provider();
+      if (!source) throw new Error("timeline index is not ready");
+      const data = await source.timeline(
+        { ...query, limit: TIMELINE_LIMIT },
+        { signal: controller.signal, maxBytes: Infinity },
+      );
+      const detail = { data };
       if (request !== timelineRequest) {
         endQuerySpan();
         return;
@@ -816,8 +908,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
         parent: querySpan,
       });
       setTimelineDetail(detail.data);
-
-      if (detail.sessionId) setTimelineSessionId(detail.sessionId);
+      applyPendingFocus(detail.data.timeline.intervals);
       endUtraceSpan(stateSpan);
 
       const paintSpan = beginUtraceSpan({
@@ -837,7 +928,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
       endQuerySpan();
     } catch (err) {
       endQuerySpan({ error: err });
-      if (request !== timelineRequest) return;
+      if (request !== timelineRequest || isAbort(err)) return;
       setTimelineDetail(null);
 
       if (err instanceof ParseRequestError) {
@@ -866,13 +957,11 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
     setGpuBusy(true);
     setError(null);
     try {
-      const sessionId = timelineSessionId();
-      if (!sessionId) throw new Error("GPU timeline index is not ready");
-      const detail = await queryUtraceGpuTimelineWithWasm({
-        sessionId,
-        options: { frame_number: frameNumber, limit: 2500 },
-        parentSpan: querySpan,
-      });
+      const source = provider();
+      if (!source) throw new Error("GPU timeline index is not ready");
+      const detail = {
+        data: await source.gpuFrame(frameNumber, 2500, { maxBytes: Infinity }),
+      };
       if (request !== gpuRequest) {
         endQuerySpan();
         return;
@@ -1005,7 +1094,12 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
     });
   };
 
-  const jumpToCycles = async (requestedStart: number, requestedEnd: number) => {
+  const jumpToCycles = async (
+    requestedStart: number,
+    requestedEnd: number,
+    options: { keepFocusLabel?: boolean } = {},
+  ) => {
+    if (!options.keepFocusLabel) setFocusLabel(undefined);
     const { startCycle: start, endCycle: end } = limitToSlice(
       requestedStart,
       requestedEnd,
@@ -1028,7 +1122,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
     const window = props.slice?.windows[index];
     if (!window) return;
     pendingWindow = index;
-    if (!timelineSessionId()) return;
+    if (!provider()) return;
     initialRangeShown = true;
     void jumpToCycles(window.startCycle, window.endCycle);
   };
@@ -1036,6 +1130,175 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
     if (props.slice) jumpToWindow(pendingWindow);
     else if (marker) void loadMarkerTimeline(marker);
   }
+
+  /** Select the focus scope on the tracks, or resolve it through the index. */
+  function applyPendingFocus(intervals: UtraceTimelineQuery["timeline"]["intervals"]) {
+    const focus = pendingFocus;
+    pendingFocus = undefined;
+    if (focus?.specId != null) {
+      const match = intervals.find((interval) => interval.spec_id === focus.specId);
+      setFocusedTimer({ specId: focus.specId, metadataId: match?.metadata_id });
+      return;
+    }
+    const names = focus?.names;
+    if (!names?.length) return;
+    const wanted = new Set(names);
+    const match = intervals
+      .filter((interval) => wanted.has(interval.name))
+      .sort((a, b) => b.duration - a.duration)[0];
+    if (match) {
+      setFocusedTimer({ specId: match.spec_id, metadataId: match.metadata_id });
+      setScopeTarget({ specId: match.spec_id, name: match.name });
+    } else {
+      setScopeTarget({ name: names[0] });
+    }
+    if (provider()?.scopes) setTab("scope");
+  }
+
+  const focusOn = (focus: WorkspaceFocus) => {
+    pendingFocus = focus.scopes?.length ? { names: [...focus.scopes] } : undefined;
+    setFocusLabel(focus.label);
+    setFocusedTimer(null);
+    void jumpToCycles(focus.startCycle, focus.endCycle, { keepFocusLabel: true });
+  };
+  createEffect(
+    on(
+      () => props.focusRange,
+      (focus) => {
+        if (focus && provider()) untrack(() => focusOn(focus));
+      },
+      // The index effect below opens the first focus.
+      { defer: true },
+    ),
+  );
+
+  // Index mode: nothing to parse; the frame table and manifest are at hand.
+  createEffect(
+    on(
+      () => props.index,
+      (index) => {
+        if (!index) return;
+        untrack(() => {
+          invalidateDetailRequests();
+          setError(null);
+          setDashboard(null);
+          setInventory(null);
+          setFileName(index.handle.manifest.source.name);
+          setIndexIo(index.handle.io);
+          if (props.focusRange) focusOn(props.focusRange);
+          else {
+            const first = typedFrames()[0];
+            if (first) void loadMarkerTimeline(first);
+          }
+        });
+        onCleanup(index.handle.onIo(setIndexIo));
+      },
+    ),
+  );
+
+  /** Zoomed in: ask the provider for the visible range at full detail. */
+  const onViewportChange = (domain: [number, number] | null) => {
+    viewportAbort?.abort();
+    viewportAbort = null;
+    const source = provider();
+    const range = timerRange();
+    if (!domain || !source?.refinesViewport || !range) {
+      setViewportDetail(null);
+      setViewportBusy(false);
+      return;
+    }
+    const start = Math.max(range.start_cycle, Math.floor(domain[0]));
+    const end = Math.min(range.end_cycle, Math.ceil(domain[1]));
+    if (end <= start) return;
+    const controller = new AbortController();
+    viewportAbort = controller;
+    setViewportBusy(true);
+    void source
+      .timeline(
+        {
+          start_cycle: start,
+          end_cycle: end,
+          thread: range.thread,
+          search: scopeSearch().trim() || undefined,
+          limit: TIMELINE_LIMIT,
+        },
+        { signal: controller.signal, maxBytes: Infinity },
+      )
+      .then(
+        (result) => {
+          if (viewportAbort !== controller) return;
+          setViewportDetail({
+            domain: [start, end],
+            intervals: result.timeline.intervals,
+            returned: result.timeline.intervals.length,
+            total: result.timeline.interval_count,
+          });
+          setViewportBusy(false);
+        },
+        (err: unknown) => {
+          if (viewportAbort !== controller || isAbort(err)) return;
+          setViewportBusy(false);
+          setError(err instanceof Error ? err.message : String(err));
+        },
+      );
+  };
+  const viewportStatus = () => {
+    if (viewportBusy()) return "Loading visible range…";
+    const detail = viewportDetail();
+    if (!detail) return undefined;
+    return detail.returned < detail.total
+      ? `Visible range: longest ${detail.returned.toLocaleString()} of ${detail.total.toLocaleString()} spans`
+      : `Visible range: all ${detail.total.toLocaleString()} spans`;
+  };
+
+  /** Index mode: the capture-wide panels come from the embedded dashboard. */
+  const loadIndexDashboard = async () => {
+    const index = props.index;
+    if (!index || dashboardLoading()) return;
+    setDashboardLoading(true);
+    try {
+      const [loadedDashboard, loadedInventory] = await Promise.all([
+        index.handle.request({ kind: "dashboard" }, { maxBytes: Infinity }),
+        index.handle.hasSection("inventory")
+          ? index.handle.request({ kind: "inventory" }, { maxBytes: Infinity })
+          : Promise.resolve(undefined),
+      ]);
+      if (props.index !== index) return;
+      const envelope = { schema_version: 2, status: "ok" as const, path: index.handle.label };
+      if (loadedDashboard.data) {
+        setDashboard({ ...envelope, dashboard: loadedDashboard.data } as UtraceDashboard);
+      }
+      if (loadedInventory?.data) {
+        setInventory({ ...envelope, inventory: loadedInventory.data } as UtraceInventory);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDashboardLoading(false);
+    }
+  };
+  const indexDashboardBytes = () => props.index?.handle.sectionBytes("dashboard");
+
+  // Selecting a timer also points the scope inspector at it.
+  createEffect(
+    on(focusedTimer, (timer) => {
+      if (!timer) return;
+      const current = untrack(scopeTarget);
+      if (current?.specId === timer.specId) return;
+      const named = untrack(timelineDetail)?.timeline.intervals.find(
+        (interval) => interval.spec_id === timer.specId,
+      );
+      setScopeTarget({ specId: timer.specId, name: named?.name });
+    }),
+  );
+  const jumpToInstance = (instance: { begin_cycle: number; end_cycle: number; spec_id: number; name: string }) => {
+    const span = Math.max(1, instance.end_cycle - instance.begin_cycle);
+    const pad = Math.max(1, Math.round(span * 0.1));
+    setScopeTarget({ specId: instance.spec_id, name: instance.name });
+    pendingFocus = { specId: instance.spec_id };
+    setFocusLabel(`Instance of ${instance.name}`);
+    void jumpToCycles(Math.max(0, instance.begin_cycle - pad), instance.end_cycle + pad, { keepFocusLabel: true });
+  };
   createEffect(
     on(
       () => props.focusWindow,
@@ -1155,12 +1418,12 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
             activeIndex={activeWindow()?.index}
             edgeFrames={slicedFrames()?.edge ?? 0}
             notice={sliceNotice()}
-            disabled={!timelineSessionId()}
+            disabled={!provider()}
             onSelect={jumpToWindow}
           />
         )}
       </Show>
-      <Show when={!file() && !props.source}>
+      <Show when={!file() && !props.source && !props.index}>
         <section class="workspace-welcome">
           <div class="welcome-copy">
             <p class="eyebrow">Your capture. Your machine.</p>
@@ -1216,7 +1479,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
           </button>
         </section>
       </Show>
-      <Show when={dashboard() || liveFrameTiming().length > 0}>
+      <Show when={dashboard() || liveFrameTiming().length > 0 || props.index}>
         <section class="workspace-navigator" aria-label="Capture navigator">
           <div class="workspace-panel-heading">
             <h2>Frames</h2>
@@ -1259,7 +1522,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
               </label>
               <button
                 class="btn compact worst-frame-button"
-                disabled={!timelineSessionId() || !triage().worst}
+                disabled={!provider() || !triage().worst}
                 onClick={() => {
                   const worst = triage().worst;
                   if (worst) void loadMarkerTimeline(worst.frame);
@@ -1290,7 +1553,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
           />
         </section>
       </Show>
-      <Show when={dashboard() || liveFrameTiming().length > 0}>
+      <Show when={dashboard() || liveFrameTiming().length > 0 || props.index}>
         <section class="workspace-timing" aria-label="Timing view">
           <div class="workspace-panel-heading">
             <h2>Timing view</h2>
@@ -1362,6 +1625,11 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
               </Show>
             </div>
           </div>
+          <Show when={focusLabel()}>
+            <p class="workspace-focus-label" data-workspace-focus>
+              <span>Looking at</span> {focusLabel()}
+            </p>
+          </Show>
           <Show when={analysisSelection()}>
             <div class="workspace-selection" data-analysis-range>
               <span>Selected range</span>
@@ -1372,10 +1640,19 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                     ? frameCaption(selectedFrame()!)
                     : analysisWindowDuration()}
               </strong>
-              <span>
-                {analysisWindow().frames.length.toLocaleString()} correlated
-                frames
-              </span>
+              <Show
+                when={frames().length > 0 || !props.index}
+                fallback={
+                  <span>
+                    {framesInSelection().toLocaleString()} frames in range
+                  </span>
+                }
+              >
+                <span>
+                  {analysisWindow().frames.length.toLocaleString()} correlated
+                  frames
+                </span>
+              </Show>
               <button
                 class="btn ghost compact"
                 onClick={clearAnalysisSelection}
@@ -1419,6 +1696,10 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                   onSelectRange={(begin, end) =>
                     void jumpToCycles(Math.round(begin), Math.round(end))
                   }
+                  onViewportChange={
+                    provider()?.refinesViewport ? onViewportChange : undefined
+                  }
+                  viewportStatus={viewportStatus()}
                   empty="No CPU intervals match this range and thread."
                 />
               )}
@@ -1458,6 +1739,20 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
         <WorkspaceSplitter height={timingHeight()} onHeight={setTimingHeight} />
         <section class="workspace-details" aria-label="Analysis details">
           <nav class="workspace-detail-tabs" aria-label="Analysis sections">
+            <Show when={props.index && !dash() && indexDashboardBytes()}>
+              <button
+                type="button"
+                class="workspace-tab-load"
+                disabled={dashboardLoading()}
+                onClick={() => void loadIndexDashboard()}
+                title="Frames, GPU, counters, memory, I/O, tasks, logs and capture details for the whole capture, from the dashboard the index embeds."
+                data-load-dashboard
+              >
+                {dashboardLoading()
+                  ? "Loading capture panels…"
+                  : `Load capture panels · ${formatMiB(indexDashboardBytes() ?? 0)}`}
+              </button>
+            </Show>
             <For each={tabDefs()}>
               {(item) => (
                 <button
@@ -1497,7 +1792,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                     ? "Inclusive totals across the kept windows only. Select a range inside a window to recompute its timers."
                     : undefined
                 }
-                sessionId={timelineSessionId()}
+                provider={provider()}
                 range={timerRange()}
                 scopes={dash()?.cpu.scopes ?? []}
                 revision={liveRevision()}
@@ -1506,6 +1801,23 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                 selected={focusedTimer()}
                 onSelect={setFocusedTimer}
               />
+            </Show>
+            <Show when={tab() === "scope" && provider()?.scopes}>
+              {(scopes) => (
+                <ScopeInspector
+                  scopes={scopes()}
+                  target={scopeTarget()}
+                  range={timerRange()}
+                  cycleFrequency={cycleFrequency()}
+                  originCycle={
+                    props.index?.handle.manifest.begin_cycle ??
+                    chartFrames()[0]?.begin_cycle
+                  }
+                  threadNames={threadNames()}
+                  onJump={jumpToInstance}
+                  onSelectScope={setScopeTarget}
+                />
+              )}
             </Show>
             <Show when={tab() === "frames"}>
               <div data-utrace-timers-tab>
@@ -1568,23 +1880,47 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
         </section>
         <footer class="workspace-status">
           <span class="session-ready-dot" />
-          {props.slice
-            ? `Run bundle slice · ${props.slice.windows.length} windows`
-            : "Local capture"}
+          {props.index
+            ? `Index · ${props.index.handle.label}`
+            : props.slice
+              ? `Run bundle slice · ${props.slice.windows.length} windows`
+              : "Local capture"}
           <span>
             {file() ? (file()!.size / 1_000_000).toFixed(1) + " MB" : ""}
           </span>
+          <Show when={props.index && indexIo()}>
+            {(io) => (
+              <span data-index-io title="Byte-range reads of the index so far">
+                {io().requests.toLocaleString()} requests ·{" "}
+                {formatMiB(io().bytes)} of{" "}
+                {formatMiB(props.index!.handle.size)} read
+              </span>
+            )}
+          </Show>
           <span>
             {(dash()?.cpu.scopes.length ?? 0).toLocaleString()} timers
           </span>
           <span>
             {triage().overBudget.length.toLocaleString()} frames over budget
           </span>
-          <span class="workspace-status-end">Files stay on this device</span>
+          <span class="workspace-status-end">
+            {props.index?.handle.source.kind === "url"
+              ? "Read by range requests"
+              : "Files stay on this device"}
+          </span>
         </footer>
       </Show>
     </section>
   );
+}
+
+function intervalKey(interval: {
+  thread_id: number;
+  start_cycle: number;
+  spec_id: number;
+  metadata_id?: number;
+}): string {
+  return `${interval.thread_id}-${interval.start_cycle}-${interval.spec_id}-${interval.metadata_id ?? ""}`;
 }
 
 function parseOptionalUnsigned(value: string): number | undefined {

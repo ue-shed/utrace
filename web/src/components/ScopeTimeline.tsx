@@ -5,6 +5,7 @@ import {
   createMemo,
   createSignal,
   on,
+  onCleanup,
 } from "solid-js";
 import {
   inspectTimelineIntervals,
@@ -28,6 +29,14 @@ type ScopeTimelineProps = {
   focusedTimer?: { specId: number; metadataId?: number } | null;
   onSelectTimer?: (timer: { specId: number; metadataId?: number }) => void;
   onSelectRange?: (begin: number, end: number) => void;
+  /**
+   * Called (debounced) when the zoomed viewport changes; `null` when it fits
+   * the window again. A provider that reads by range uses it to load the
+   * visible range at finer detail.
+   */
+  onViewportChange?: (domain: [number, number] | null) => void;
+  /** Shown in the toolbar while the viewport's detail loads or after it did. */
+  viewportStatus?: string;
 };
 
 type TimerTrack = {
@@ -187,6 +196,20 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
       { defer: true },
     ),
   );
+
+  let viewportTimer: ReturnType<typeof setTimeout> | undefined;
+  createEffect(
+    on(
+      zoom,
+      (current) => {
+        if (!props.onViewportChange) return;
+        clearTimeout(viewportTimer);
+        viewportTimer = setTimeout(() => props.onViewportChange?.(current), current ? 250 : 0);
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(() => clearTimeout(viewportTimer));
 
   const x = (value: number) => {
     const [min, max] = domain();
@@ -434,6 +457,11 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
             >
               Analyze visible range
             </button>
+          </Show>
+          <Show when={props.viewportStatus}>
+            <span class="pill" data-viewport-status>
+              {props.viewportStatus}
+            </span>
           </Show>
           <Show when={props.truncated}>
             <span class="pill status-partial">

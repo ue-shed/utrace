@@ -59,6 +59,13 @@ pub(crate) mod utrace_timer_stats;
 pub mod utrace_trace_stats;
 #[cfg(all(feature = "utrace-wasm", target_arch = "wasm32"))]
 mod wasm;
+#[cfg(all(
+    any(feature = "utrace-wasm", feature = "wasm-index"),
+    target_arch = "wasm32"
+))]
+mod wasm_common;
+#[cfg(all(feature = "wasm-index", target_arch = "wasm32"))]
+mod wasm_index;
 #[cfg(all(feature = "utrace-wasm-threads", target_arch = "wasm32"))]
 pub use wasm_bindgen_rayon::init_thread_pool;
 

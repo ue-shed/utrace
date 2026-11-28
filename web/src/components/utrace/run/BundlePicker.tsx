@@ -1,7 +1,7 @@
 import { Show, createSignal } from "solid-js";
 import { filesFromDataTransfer } from "../../../lib/run-bundle/load";
 
-/** Open a bundle from local files, a dropped folder, or a manifest URL. */
+/** Open a bundle or a capture index from local files, a dropped folder, or a URL. */
 export function BundlePicker(props: {
   compact?: boolean;
   initialUrl?: string;
@@ -36,10 +36,11 @@ export function BundlePicker(props: {
           if (files.length) props.onFiles(files);
         }}
       >
-        <p class="dropzone-kicker">Local bundle</p>
-        <h2 class="dropzone-label">Drop the bundle folder or its files</h2>
+        <p class="dropzone-kicker">Local files</p>
+        <h2 class="dropzone-label">Drop a .utidx index, or a bundle folder</h2>
         <p class="dropzone-hint">
-          bundle.json, digest.json and slice.utrace (plain or .gz). Files stay on this device.
+          A capture index, or bundle.json, digest.json and slice.utrace (plain or .gz). Files stay
+          on this device.
         </p>
         <div class="bundle-picker-buttons">
           <button type="button" class="btn compact" onClick={() => filesInput?.click()}>
@@ -56,7 +57,7 @@ export function BundlePicker(props: {
           hidden
           aria-label="Bundle files"
           data-bundle-files
-          accept=".json,.utrace,.gz,application/json,application/gzip"
+          accept=".utidx,.json,.utrace,.gz,application/json,application/gzip"
           onChange={(event) => {
             take(event.currentTarget.files);
             event.currentTarget.value = "";
@@ -86,13 +87,13 @@ export function BundlePicker(props: {
         }}
       >
         <label>
-          Bundle URL
+          Index or bundle URL
           <input
             type="url"
             inputmode="url"
-            placeholder="https://…/bundle.json"
+            placeholder="https://…/capture.utidx or …/bundle.json"
             value={url()}
-            aria-label="Bundle URL"
+            aria-label="Index or bundle URL"
             onInput={(event) => setUrl(event.currentTarget.value)}
           />
         </label>
@@ -106,7 +107,7 @@ export function BundlePicker(props: {
     <Show when={props.compact} fallback={body}>
       <div class="bundle-picker-popover">
         <button class="btn ghost compact" aria-expanded={open()} onClick={() => setOpen((value) => !value)}>
-          Open another bundle
+          Open another
         </button>
         <Show when={open()}>
           <div class="bundle-picker-panel">{body}</div>

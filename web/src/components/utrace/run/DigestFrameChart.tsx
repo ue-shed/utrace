@@ -39,10 +39,18 @@ export function DigestFrameChart(props: {
   p95Ms?: number;
   activeWindow?: number;
   onSelectWindow: (index: number) => void;
+  /** When set, clicking a frame opens it. */
+  onSelectFrame?: (point: FrameSeriesPoint) => void;
+  /** When set, dragging across the chart opens that span (seconds). */
+  onSelectRange?: (t0: number, t1: number) => void;
+  /** A span to mark, such as the window of the finding under the pointer. */
+  highlight?: { t0: number; t1: number };
 }) {
   let svg!: SVGSVGElement;
   const [width, setWidth] = createSignal(900);
   const [hover, setHover] = createSignal<FrameSeriesPoint>();
+  const [brush, setBrush] = createSignal<{ x0: number; x1: number }>();
+  let dragStart: number | undefined;
   onMount(() => {
     const observer = new ResizeObserver((entries) => {
       const next = entries[0]?.contentRect.width;
@@ -99,6 +107,28 @@ export function DigestFrameChart(props: {
     for (let value = 0; value <= yMax(); value += step) values.push(value);
     return values;
   });
+  const localX = (clientX: number) => clientX - svg.getBoundingClientRect().left;
+  const secondsAt = (x: number) => Math.max(0, Math.min(span(), ((x - LEFT) / plotWidth()) * span()));
+  const interactive = () => props.onSelectFrame != null || props.onSelectRange != null;
+  const onPointerDown = (event: PointerEvent) => {
+    if (!interactive() || event.button !== 0) return;
+    dragStart = localX(event.clientX);
+    svg.setPointerCapture?.(event.pointerId);
+  };
+  const onPointerUp = (event: PointerEvent) => {
+    if (dragStart == null) return;
+    const start = dragStart;
+    const end = localX(event.clientX);
+    dragStart = undefined;
+    setBrush(undefined);
+    if (Math.abs(end - start) < 5) {
+      const point = pointAt(event.clientX);
+      if (point) props.onSelectFrame?.(point);
+    } else if (props.onSelectRange) {
+      const [a, b] = start < end ? [start, end] : [end, start];
+      props.onSelectRange(secondsAt(a), secondsAt(b));
+    }
+  };
   const pointAt = (clientX: number) => {
     const rect = svg.getBoundingClientRect();
     const seconds = ((clientX - rect.left - LEFT) / plotWidth()) * span();
@@ -119,8 +149,9 @@ export function DigestFrameChart(props: {
           when={hover()}
           fallback={
             <span class="muted">
-              Hover for a frame · click a window band (W1…) to open it at full
-              detail
+              {interactive()
+                ? "Hover for a frame · click a frame or drag across frames to open them at full detail"
+                : "Hover for a frame · click a window band (W1…) to open it at full detail"}
             </span>
           }
         >
@@ -140,8 +171,20 @@ export function DigestFrameChart(props: {
         height={HEIGHT}
         role="img"
         aria-label="Frame time across the analysis range, with regimes shaded and slice windows marked"
-        onPointerMove={(event) => setHover(pointAt(event.clientX))}
+        classList={{ interactive: interactive() }}
+        onPointerMove={(event) => {
+          setHover(pointAt(event.clientX));
+          if (dragStart != null && props.onSelectRange) {
+            setBrush({ x0: dragStart, x1: localX(event.clientX) });
+          }
+        }}
         onPointerLeave={() => setHover(undefined)}
+        onPointerDown={onPointerDown}
+        onPointerUp={onPointerUp}
+        onPointerCancel={() => {
+          dragStart = undefined;
+          setBrush(undefined);
+        }}
       >
         <For each={props.regimes}>
           {(regime) => (
@@ -195,6 +238,40 @@ export function DigestFrameChart(props: {
           ms
         </text>
         <path d={area()} class="digest-frame-area" />
+        <Show when={props.highlight}>
+          {(band) => (
+            <rect
+              x={x(band().t0)}
+              y={TOP - 4}
+              width={Math.max(3, x(band().t1) - x(band().t0))}
+              height={BASE - TOP + 4}
+              class="digest-highlight-band"
+              data-chart-highlight
+            />
+          )}
+        </Show>
+        <Show when={interactive() && hover()}>
+          {(point) => (
+            <line
+              x1={x(point().t)}
+              x2={x(point().t)}
+              y1={TOP - 4}
+              y2={BASE}
+              class="digest-hover-line"
+            />
+          )}
+        </Show>
+        <Show when={brush()}>
+          {(current) => (
+            <rect
+              x={Math.min(current().x0, current().x1)}
+              y={TOP - 4}
+              width={Math.abs(current().x1 - current().x0)}
+              height={BASE - TOP + 4}
+              class="digest-brush"
+            />
+          )}
+        </Show>
         <Show when={props.p95Ms != null && props.p95Ms! < yMax()}>
           <line
             x1={LEFT}
@@ -219,6 +296,8 @@ export function DigestFrameChart(props: {
                 tabindex="0"
                 aria-label={`${window.label}: ${window.headline}. Open at full detail.`}
                 data-chart-window={window.index}
+                onPointerDown={(event) => event.stopPropagation()}
+                onPointerUp={(event) => event.stopPropagation()}
                 onClick={() => props.onSelectWindow(window.index)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {

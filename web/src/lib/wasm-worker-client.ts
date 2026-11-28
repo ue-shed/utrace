@@ -35,12 +35,19 @@ type Pending = {
 };
 
 let worker: Worker | null = null;
+let workerGeneration = 0;
+
+/** Changes whenever the Worker is replaced, which drops every session in it. */
+export function currentWorkerGeneration(): number {
+  return workerGeneration;
+}
 let preparation: Promise<void> | null = null;
 let nextId = 1;
 const pending = new Map<number, Pending>();
 
 function getWorker(): Worker {
   if (worker) return worker;
+  workerGeneration += 1;
   worker = new Worker(new URL("./wasm-worker.ts", import.meta.url), { type: "module" });
   worker.onmessage = (event: MessageEvent<WasmResponse>) => {
     const entry = pending.get(event.data.id);
@@ -155,14 +162,20 @@ export async function parseWithWasm<T>(request: { kind: WasmOperation; file: Fil
   }
 }
 
-async function workerCall(
+/**
+ * Send one command to the Worker. With `signal`, an abort rejects at once and
+ * asks the Worker to stop the request (index requests stop their fetches).
+ */
+export async function workerCall(
   input: {
     message: WasmCommand;
     transfers?: Transferable[];
     parentSpan?: UtraceSpanHandle;
     onProgress?: (json: string, timing: WorkerTiming) => void;
+    signal?: AbortSignal;
   },
 ): Promise<{ json: string; timing: WorkerTiming }> {
+  input.signal?.throwIfAborted();
   const id = nextId++;
   return new Promise((resolve, reject) => {
     const requestKind = input.message.kind;
@@ -172,9 +185,24 @@ async function workerCall(
       parent: input.parentSpan,
       attributes: { "worker.request_kind": requestKind },
     });
+    const signal = input.signal;
+    const onAbort = () => {
+      if (!pending.delete(id)) return;
+      const reason = signal?.reason ?? new DOMException("aborted", "AbortError");
+      endUtraceSpan(roundTripSpan, { error: reason });
+      worker?.postMessage({ kind: "utrace-index-abort", target: id, id: nextId++ });
+      reject(reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     pending.set(id, {
-      resolve,
-      reject,
+      resolve: (value) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      reject: (reason) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(reason);
+      },
       sentAt: performance.now(),
       parentSpan: input.parentSpan,
       roundTripSpan,

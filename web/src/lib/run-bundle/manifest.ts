@@ -46,6 +46,12 @@ export type BundleManifest = {
   files: {
     digest: BundleFileRef & { schema: string; schema_version: number };
     slice: BundleFileRef & { packet_compression: string };
+    /**
+     * Optional `.utidx` index of the whole source. A viewer reads it by byte
+     * ranges, so it carries no fingerprint of its own (checking one would
+     * mean downloading it); its manifest names the source fingerprint.
+     */
+    index?: { path: string; bytes: number; format_version?: number };
   };
   slice: {
     kept_windows: { start_cycle: number; end_cycle: number }[];
@@ -112,6 +118,11 @@ export function parseBundleManifest(value: unknown): BundleManifest {
   const files = expectObject(root.files, "bundle.json files");
   fileRef(files.digest, "bundle.json files.digest");
   fileRef(files.slice, "bundle.json files.slice");
+  if (files.index != null) {
+    const index = expectObject(files.index, "bundle.json files.index");
+    expectString(index.path, "bundle.json files.index.path");
+    expectNumber(index.bytes, "bundle.json files.index.bytes");
+  }
   const slice = expectObject(root.slice, "bundle.json slice");
   expectArray(slice.kept_windows, "bundle.json slice.kept_windows");
   if (!Array.isArray(slice.not_preserved)) slice.not_preserved = [];

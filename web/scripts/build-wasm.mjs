@@ -51,6 +51,25 @@ runBuild("single-thread fallback", "wasm-pack", [
   "wasm",
 ]);
 
+// The index reader is its own module: index views load it instead of the
+// parser, and visitors who never open an index never download it.
+runBuild("index reader", "wasm-pack", [
+  "build",
+  "..",
+  "--release",
+  "--target",
+  "web",
+  "--out-dir",
+  "web/src/generated/wasm-index",
+  "--out-name",
+  "utrace_index_wasm",
+  "--no-typescript",
+  "--",
+  "--no-default-features",
+  "--features",
+  "wasm-index",
+]);
+
 runBuild(
   "shared-memory threaded",
   "rustup",

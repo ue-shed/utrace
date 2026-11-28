@@ -1,7 +1,9 @@
-import { Show, createMemo, createResource } from "solid-js";
+import { Show, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { ColumnDef } from "@tanstack/solid-table";
 import { SortableTable } from "./SortableTable";
-import { queryUtraceTimerStatsWithWasm } from "../../lib/wasm-worker-client";
+import type { TimingDataProvider } from "../../lib/timing-data";
+import { IndexQueryError, isAbort } from "../../lib/utrace-index/client";
+import { formatMiB } from "../../lib/utrace-index/range-source";
 import type { CpuScopeSummary } from "../../lib/types";
 
 export type TimerIdentity = { specId: number; metadataId?: number };
@@ -20,7 +22,7 @@ type TimerRow = TimerIdentity & {
 };
 
 export function TimerStatistics(props: {
-  sessionId?: string;
+  provider?: TimingDataProvider;
   revision?: number;
   partial?: boolean;
   range: TimerRange | null;
@@ -32,29 +34,44 @@ export function TimerStatistics(props: {
   wideTitle?: string;
   wideSubtitle?: string;
 }) {
+  // Ranges the person chose to load past the index byte budget.
+  const [unbounded, setUnbounded] = createSignal<string>();
+  const rangeKey = (range: TimerRange) => `${range.start_cycle}:${range.end_cycle}:${range.thread ?? ""}`;
   const source = createMemo(() =>
-    props.sessionId && props.range
+    props.provider && props.range
       ? {
-          sessionId: props.sessionId,
+          provider: props.provider,
+          key: props.provider.key,
           options: {
             ...props.range,
             limit: 10_000,
             group_by: "timer" as const,
           },
           revision: props.revision,
+          unbounded: unbounded() === rangeKey(props.range),
         }
       : false,
   );
-  const [query, { refetch }] = createResource(source, async (request) => ({
-    ...(await queryUtraceTimerStatsWithWasm(request)),
-    request,
-  }));
+  // A new range abandons the previous query, so its reads stop.
+  let controller: AbortController | undefined;
+  onCleanup(() => controller?.abort());
+  const [query, { refetch }] = createResource(source, async (request) => {
+    controller?.abort();
+    controller = new AbortController();
+    const data = await request.provider.timerStats(request.options, {
+      signal: controller.signal,
+      maxBytes: request.unbounded ? Infinity : undefined,
+    });
+    return { data, request };
+  });
+  const budgetError = () =>
+    query.error instanceof IndexQueryError && query.error.kind === "budget" ? query.error : undefined;
   // Keep a same-range live refresh visible, but never relabel stale rows as a new range.
   const result = () => {
     const current = source();
     if (query.error || !current) return;
     const value = query();
-    if (!value || value.request.sessionId !== current.sessionId) return;
+    if (!value || value.request.key !== current.key) return;
     const previous = value.request.options;
     if (
       previous.start_cycle !== current.options.start_cycle ||
@@ -148,9 +165,23 @@ export function TimerStatistics(props: {
       data-timer-statistics
       aria-busy={query.loading}
     >
-      <Show when={query.error && props.range}>
+      <Show when={budgetError() && props.range}>
+        <div class="banner run-budget" role="status" data-timer-budget>
+          <strong>This range is large for an index read.</strong>{" "}
+          Timer statistics read every page of the range: about{" "}
+          {formatMiB(budgetError()!.neededBytes ?? 0)} here. Select a frame or a shorter
+          range, pick one thread, or load it anyway.
+          <button
+            class="btn compact"
+            onClick={() => props.range && setUnbounded(rangeKey(props.range))}
+          >
+            Load anyway
+          </button>
+        </div>
+      </Show>
+      <Show when={query.error && !budgetError() && !isAbort(query.error) && props.range}>
         <div class="banner error" role="alert">
-          Timer query failed: {String(query.error)}
+          Timer query failed: {query.error instanceof Error ? query.error.message : String(query.error)}
           <button class="btn compact" onClick={() => void refetch()}>
             Retry timer query
           </button>
@@ -185,7 +216,7 @@ export function TimerStatistics(props: {
         empty={
           query.loading
             ? "Computing timer statistics…"
-            : props.range && !props.sessionId
+            : props.range && !props.provider
               ? "Waiting for the capture index…"
               : "No timers in this range."
         }
