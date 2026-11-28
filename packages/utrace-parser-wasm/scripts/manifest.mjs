@@ -8,7 +8,10 @@ export async function readParserBuildConfig({ packageRoot, repositoryRoot }) {
   const packageManifest = JSON.parse(
     readFileSync(resolve(packageRoot, "package.json"), "utf8"),
   );
-  const wasmSource = readFileSync(resolve(repositoryRoot, "src", "wasm.rs"), "utf8");
+  const wasmSource = readFileSync(
+    resolve(repositoryRoot, "src", "wasm_common.rs"),
+    "utf8",
+  );
   const indexSource = readFileSync(resolve(packageRoot, "src", "index.js"), "utf8");
   const schemaVersion = readDecimalConstant(
     wasmSource,

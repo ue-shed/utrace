@@ -138,7 +138,7 @@ impl TaskProvider {
                 debug_name,
             })
             .collect::<Vec<_>>();
-        named_tasks.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+        named_tasks.sort_by_key(|left| left.task_id);
 
         TasksDashboard {
             init_version: self.init_version,
