@@ -1333,6 +1333,27 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
       : undefined;
   });
   const fullRangeLabel = () => (props.slice ? "All windows" : "Full capture");
+  /**
+   * The whole capture. A session has capture-wide totals at hand; an index
+   * opens the whole range instead (tracks from its overview levels, timers
+   * behind the byte budget).
+   */
+  const showFullRange = () => {
+    const manifest = props.index?.handle.manifest;
+    if (!manifest) {
+      clearAnalysisSelection();
+      return;
+    }
+    const frames = typedFrames();
+    const start = manifest.begin_cycle ?? frames[0]?.begin_cycle;
+    const end = manifest.end_cycle ?? frames[frames.length - 1]?.end_cycle;
+    if (start == null || end == null || end <= start) {
+      clearAnalysisSelection();
+      return;
+    }
+    setFocusLabel("The whole capture");
+    void jumpToCycles(start, end, { keepFocusLabel: true });
+  };
 
   const selectedMarkerIndex = createMemo(() => {
     const marker = selectedMarker();
@@ -1545,7 +1566,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
             selection={chartSelection()}
             onSelectionChange={onChartSelectionChange}
             onSelectionCommit={onChartSelectionCommit}
-            onSelectionClear={clearAnalysisSelection}
+            onSelectionClear={showFullRange}
             metric={frameMetric()}
             onMetricChange={setFrameMetric}
             height={130}
@@ -1615,10 +1636,7 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
                 </select>
               </label>
               <Show when={timerRange()}>
-                <button
-                  class="btn ghost compact"
-                  onClick={clearAnalysisSelection}
-                >
+                <button class="btn ghost compact" onClick={showFullRange}>
                   {fullRangeLabel()}
                 </button>
               </Show>
@@ -1789,11 +1807,19 @@ export function TimingWorkspace(props: TimingWorkspaceProps) {
           <div class="workspace-detail-body">
             <Show when={tab() === "cpu"}>
               <TimerStatistics
-                wideTitle={props.slice ? "Timers in all kept windows" : undefined}
+                wideTitle={
+                  props.slice
+                    ? "Timers in all kept windows"
+                    : props.index && !dash()
+                      ? "Timers"
+                      : undefined
+                }
                 wideSubtitle={
                   props.slice
                     ? "Inclusive totals across the kept windows only. Select a range inside a window to recompute its timers."
-                    : undefined
+                    : props.index && !dash()
+                      ? "Select a frame or range: the index computes timers for the range you choose. Load the capture panels for capture-wide totals."
+                      : undefined
                 }
                 provider={provider()}
                 range={timerRange()}

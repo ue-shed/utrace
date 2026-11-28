@@ -276,7 +276,8 @@ are not shown, because GPU timestamps are not mapped to the CPU clock.
 
 **Measurements.** Chromium on the same machine, index served by
 `web/scripts/range-server.mjs` on localhost (no network latency), from
-`web/e2e/utrace-index-real.spec.ts`:
+`web/e2e/utrace-index-real.spec.ts`. Times varied by up to 0.25 s between
+runs (Hex overview 0.47 to 0.70 s); requests and bytes were identical every run.
 
 | Step | Hex 30 s (index 85.9 MB) | MBResearch 120 s (index 233.5 MB) |
 | --- | --- | --- |

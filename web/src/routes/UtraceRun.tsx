@@ -405,7 +405,10 @@ export default function UtraceRunPage() {
 
   const drillIn = (windowIndex: number) => {
     const window = windows()[windowIndex];
-    if (indexBacked() && window) {
+    // While the bundle's index opens, aim the index workspace at the window;
+    // if the index fails, the slice workspace opens the same window.
+    if (window && (indexBacked() || index().status === "opening")) {
+      setFocus((previous) => ({ index: windowIndex, nonce: (previous?.nonce ?? 0) + 1 }));
       openRange({
         startCycle: window.startCycle,
         endCycle: window.endCycle,
