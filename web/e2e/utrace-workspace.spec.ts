@@ -60,6 +60,7 @@ test("profiles a selected range with real WASM, links timers to spans, and prese
     "100",
     "100",
     "1",
+    "100",
   ]);
   await page.getByRole("button", { name: "Next frame", exact: true }).click();
   await expect(page.locator("[data-analysis-range]")).toContainText(
@@ -76,6 +77,7 @@ test("profiles a selected range with real WASM, links timers to spans, and prese
     "200",
     "66.667",
     "2",
+    "200",
   ]);
   await expect(page.locator(".timer-bar")).toHaveCount(3);
   await timers.getByRole("button", { name: "Work", exact: true }).click();
@@ -112,6 +114,7 @@ test("profiles a selected range with real WASM, links timers to spans, and prese
     "200",
     "66.667",
     "2",
+    "200",
   ]);
   await page.locator(".workspace-exact-range summary").click();
   await page.screenshot({
@@ -161,6 +164,7 @@ test("range controls query marker timestamps and clearing cannot resurrect old r
     "200",
     "100",
     "2",
+    "200",
   ]);
   await page.getByRole("button", { name: /Worst marker/ }).click();
   await page
