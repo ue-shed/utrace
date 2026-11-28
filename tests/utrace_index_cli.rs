@@ -236,6 +236,10 @@ fn rejects_incomplete_index_commands() {
             vec!["utrace", "index", "timers", "x", "--start-cycle", "1"],
             "give both",
         ),
+        (
+            vec!["utrace", "index", "timers", "x", "--window", "12"],
+            "--window expects",
+        ),
     ] {
         let (code, _, stderr) = uasset(&arguments);
         assert_eq!(code, 64, "{arguments:?}");

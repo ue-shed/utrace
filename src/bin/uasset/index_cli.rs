@@ -59,6 +59,7 @@ RANGE (half-open [start, end); every command uses the same overlap rule):
   --frame <n> [--frame-type game|rendering]   One frame by frame number.
   --longest-frame [--frame-type ...]          The longest frame.
   --start-cycle <n> --end-cycle <n>           Raw cycles.
+  --window <start>:<end>                      Raw cycles, as printed by `utrace digest`.
   --start-ms <x> --end-ms <y>                 Milliseconds from the first CPU event.
 
 SCOPE:
@@ -292,6 +293,15 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             }
             "--start-cycle" => start_cycle = Some(number(&take(&mut index)?, flag)?),
             "--end-cycle" => end_cycle = Some(number(&take(&mut index)?, flag)?),
+            "--window" => {
+                // The digest's `window` and findings' `look` use this form.
+                let window = take(&mut index)?;
+                let (start, end) = window.split_once(':').ok_or_else(|| {
+                    format!("--window expects <start>:<end> cycles, got {window:?}")
+                })?;
+                start_cycle = Some(number(start, flag)?);
+                end_cycle = Some(number(end, flag)?);
+            }
             "--start-ms" => start_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
             "--end-ms" => end_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
             "--gpu-start" => gpu_start = Some(number(&take(&mut index)?, flag)?),

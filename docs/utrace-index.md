@@ -29,8 +29,12 @@ uasset utrace index build      <trace> [-o <index>] [--no-compress] [--no-digest
 uasset utrace index verify     <trace> [--scope <name>]... [--max-frames <n>]
 ```
 
-RANGE is `--frame <n>`, `--longest-frame`, `--start-cycle/--end-cycle` or
-`--start-ms/--end-ms` (milliseconds from the first CPU event). SCOPE is
+RANGE is `--frame <n>`, `--longest-frame`, `--start-cycle/--end-cycle`,
+`--window <start>:<end>` (cycles, the form `utrace digest` prints for its
+windows and findings) or `--start-ms/--end-ms` (milliseconds from the first
+CPU event). `--frame` takes the trace's own frame number as listed by
+`frames`, not the digest's position in its analysis range; use a digest
+window to go from a finding to a query. SCOPE is
 `--scope <exact name>`, `--scope-contains <text>` or `--spec-id <id>`.
 Results are bounded (`--limit`, default 20), say when they were truncated,
 and report in JSON the range requests, round trips, bytes and phase timings
