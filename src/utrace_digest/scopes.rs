@@ -28,6 +28,9 @@ pub(super) const MAX_STACK_DEPTH: usize = 1_024;
 pub(super) const MAX_TREE_DEPTH: usize = 256;
 /// Call-tree nodes per thread; new paths beyond it fold into their parent.
 pub(super) const MAX_TREE_NODES: usize = 250_000;
+/// Self-nesting depth from which the deepest outermost call of a scope is
+/// remembered per segment. Shallower recursion is common and not recorded.
+pub(super) const RECURSION_RECORD_MIN_DEPTH: u32 = 8;
 const NO_NODE: u32 = u32::MAX;
 pub(super) const ROOT_NODE: u32 = 0;
 const DEPTH_LIMIT_KEY: u32 = u32::MAX;
@@ -41,16 +44,18 @@ impl NameId {
     }
 }
 
-/// What a thread is doing while a scope is on top of its stack.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ScopeClass {
+/// What a thread is doing while a scope is on top of its stack, by the
+/// scope-name rules `WAITING_RULE` and `LOOKING_FOR_WORK_RULE`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeClass {
     Work,
     Waiting,
     LookingForWork,
 }
 
-pub(super) const WAITING_RULE: &str =
-    "name starts with Wait or Sleep, or contains ::Wait, _Wait, WaitFor, WaitUntil or ::Sleep";
+pub(super) const WAITING_RULE: &str = "name starts with Wait or Sleep, or contains ::Wait, _Wait, WaitFor, WaitUntil, ::Sleep or MaxTickRate";
 pub(super) const LOOKING_FOR_WORK_RULE: &str = "name contains LookingForWork or LookForWork";
 
 impl ScopeClass {
@@ -59,9 +64,16 @@ impl ScopeClass {
             Self::LookingForWork
         } else if name.starts_with("Wait")
             || name.starts_with("Sleep")
-            || ["::Wait", "_Wait", "WaitFor", "WaitUntil", "::Sleep"]
-                .iter()
-                .any(|pattern| name.contains(pattern))
+            || [
+                "::Wait",
+                "_Wait",
+                "WaitFor",
+                "WaitUntil",
+                "::Sleep",
+                "MaxTickRate",
+            ]
+            .iter()
+            .any(|pattern| name.contains(pattern))
         {
             Self::Waiting
         } else {
@@ -264,23 +276,41 @@ pub(super) struct ThreadAggregate {
     overflow_depth: u32,
     locals: FxHashMap<NameId, u32>,
     pub(super) local_names: Vec<NameId>,
-    open_depth: Vec<u32>,
+    /// Per local name: open occurrences now, and the deepest self-nesting of
+    /// the current outermost occurrence.
+    nesting: Vec<Nesting>,
     pub(super) totals: Vec<ScopeTotals>,
+    /// Deepest self-nesting per `(local, segment)` at or above
+    /// `RECURSION_RECORD_MIN_DEPTH`; the segment is where the outermost call
+    /// began (clipped to the range).
+    pub(super) recursion: FxHashMap<(u32, u32), RecursionRecord>,
+    /// Per probe window: self time and calls by local name. Empty when this
+    /// thread is not probed.
+    pub(super) probe_totals: Vec<FxHashMap<u32, ScopeTotals>>,
+    /// First probe window that may still overlap this thread's events.
+    probe_cursor: usize,
     pub(super) tree: Option<CallTree>,
     pub(super) unmatched_ends: u64,
     pub(super) stack_overflow_scopes: u64,
 }
 
 impl ThreadAggregate {
-    fn new(with_tree: bool, segments: usize) -> Self {
+    fn new(with_tree: bool, segments: usize, probe_windows: usize) -> Self {
         Self {
             last_cycle: 0,
             stack: Vec::new(),
             overflow_depth: 0,
             locals: FxHashMap::default(),
             local_names: Vec::new(),
-            open_depth: Vec::new(),
+            nesting: Vec::new(),
             totals: Vec::new(),
+            recursion: FxHashMap::default(),
+            probe_totals: if with_tree {
+                vec![FxHashMap::default(); probe_windows]
+            } else {
+                Vec::new()
+            },
+            probe_cursor: 0,
             tree: with_tree.then(|| CallTree::new(segments)),
             unmatched_ends: 0,
             stack_overflow_scopes: 0,
@@ -299,18 +329,41 @@ impl ThreadAggregate {
         self.locals
             .insert(name, u32::try_from(local).expect("bounded by names"));
         self.local_names.push(name);
-        self.open_depth.push(0);
+        self.nesting.push(Nesting::default());
         self.totals
             .extend(std::iter::repeat_n(ScopeTotals::default(), segments));
         local
     }
 
     /// Accrue self time for the gap since the previous event on this thread.
-    fn advance(&mut self, cycle: u64, segments: &Segments) {
+    fn advance(&mut self, cycle: u64, segments: &Segments, probes: &[(u64, u64)]) {
         if cycle <= self.last_cycle {
             return;
         }
         if let Some(top) = self.stack.last().copied() {
+            if !self.probe_totals.is_empty() {
+                // Events arrive in cycle order per thread, so windows that
+                // ended before the previous event never overlap again.
+                while probes
+                    .get(self.probe_cursor)
+                    .is_some_and(|window| window.1 <= self.last_cycle)
+                {
+                    self.probe_cursor += 1;
+                }
+                for (window, &(start, end)) in probes.iter().enumerate().skip(self.probe_cursor) {
+                    if start >= cycle {
+                        break;
+                    }
+                    let low = start.max(self.last_cycle);
+                    let high = end.min(cycle);
+                    if low < high {
+                        self.probe_totals[window]
+                            .entry(top.local)
+                            .or_default()
+                            .self_cycles += high - low;
+                    }
+                }
+            }
             let count = segments.count();
             let totals = &mut self.totals;
             let tree = &mut self.tree;
@@ -324,15 +377,32 @@ impl ThreadAggregate {
         self.last_cycle = cycle;
     }
 
-    fn begin(&mut self, cycle: u64, name: NameId, segments: &Segments) {
-        self.advance(cycle, segments);
+    fn begin(&mut self, cycle: u64, name: NameId, segments: &Segments, probes: &[(u64, u64)]) {
+        self.advance(cycle, segments, probes);
         if self.stack.len() >= MAX_STACK_DEPTH {
             self.overflow_depth += 1;
             self.stack_overflow_scopes += 1;
             return;
         }
         let local = self.local_for(name, segments.count());
-        self.open_depth[local] += 1;
+        let nesting = &mut self.nesting[local];
+        nesting.open += 1;
+        nesting.deepest = if nesting.open == 1 {
+            1
+        } else {
+            nesting.deepest.max(nesting.open)
+        };
+        if !self.probe_totals.is_empty() {
+            let local = u32::try_from(local).expect("bounded by names");
+            for (window, &(start, end)) in probes.iter().enumerate().skip(self.probe_cursor) {
+                if start > cycle {
+                    break;
+                }
+                if cycle < end {
+                    self.probe_totals[window].entry(local).or_default().calls += 1;
+                }
+            }
+        }
         let parent = self.stack.last().map_or(ROOT_NODE, |open| open.node);
         let (node, owns_node) = match self.tree.as_mut() {
             Some(tree) => tree.enter(parent, name),
@@ -346,8 +416,8 @@ impl ThreadAggregate {
         });
     }
 
-    fn end(&mut self, cycle: u64, segments: &Segments) {
-        self.advance(cycle, segments);
+    fn end(&mut self, cycle: u64, segments: &Segments, probes: &[(u64, u64)]) {
+        self.advance(cycle, segments, probes);
         if self.overflow_depth > 0 {
             self.overflow_depth -= 1;
             return;
@@ -358,8 +428,13 @@ impl ThreadAggregate {
         };
         let count = segments.count();
         let local = open.local as usize;
-        self.open_depth[local] -= 1;
-        let outermost = self.open_depth[local] == 0;
+        let nesting = &mut self.nesting[local];
+        nesting.open -= 1;
+        let outermost = nesting.open == 0;
+        if outermost && nesting.deepest >= RECURSION_RECORD_MIN_DEPTH {
+            let depth = nesting.deepest;
+            self.record_recursion(open.local, depth, open.start, cycle, segments);
+        }
         if let Some(segment) = segments.index_of(open.start) {
             self.totals[local * count + segment].calls += 1;
             if let (Some(tree), true) = (self.tree.as_mut(), open.owns_node) {
@@ -377,6 +452,55 @@ impl ThreadAggregate {
             }
         });
     }
+}
+
+impl ThreadAggregate {
+    /// Remember the outermost call `[start, end)` of `local`, which nested
+    /// `depth` deep, when it is the deepest (then longest) in its segment.
+    fn record_recursion(
+        &mut self,
+        local: u32,
+        depth: u32,
+        start: u64,
+        end: u64,
+        segments: &Segments,
+    ) {
+        let anchor = start.max(segments.bounds()[0]);
+        if anchor >= end {
+            return;
+        }
+        let Some(segment) = segments.index_of(anchor) else {
+            return;
+        };
+        let record = RecursionRecord { depth, start, end };
+        let slot = self
+            .recursion
+            .entry((local, u32::try_from(segment).expect("segments are bounded")))
+            .or_insert(record);
+        if (depth, end - start) > (slot.depth, slot.end - slot.start) {
+            *slot = record;
+        }
+    }
+
+    /// Name of a local slot.
+    pub(super) fn local_name(&self, local: u32) -> NameId {
+        self.local_names[local as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Nesting {
+    open: u32,
+    deepest: u32,
+}
+
+/// The deepest outermost call of one scope in one segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct RecursionRecord {
+    /// Occurrences of the scope open at once, the outermost included.
+    pub(super) depth: u32,
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 /// Spec names, and the spec each metadata id renders. Ids are capture-local,
@@ -427,6 +551,8 @@ pub(super) const UNRESOLVED_METADATA: &str = "<unresolved metadata>";
 pub(super) struct ScopeAggregate {
     pub(super) names: NameTable,
     pub(super) segments: Segments,
+    /// Probe windows, as passed to `ScopeAggregator::set_probes`.
+    pub(super) probes: Vec<(u64, u64)>,
     /// By CPU thread id, ascending.
     pub(super) threads: Vec<(u16, ThreadAggregate)>,
     pub(super) begins: u64,
@@ -443,6 +569,8 @@ pub(super) struct ScopeAggregator {
     names: NameTable,
     catalog: Catalog,
     tree_threads: Vec<u16>,
+    /// Sorted, disjoint half-open windows probed on the tree threads.
+    probes: Vec<(u64, u64)>,
     threads: FxHashMap<u16, ThreadAggregate>,
     begins: u64,
     ends: u64,
@@ -465,12 +593,21 @@ impl ScopeAggregator {
             names,
             catalog,
             tree_threads,
+            probes: Vec::new(),
             threads: FxHashMap::default(),
             begins: 0,
             ends: 0,
             first_cycle: None,
             last_cycle: None,
         }
+    }
+
+    /// Keep per-scope self time and calls inside each window on the tree
+    /// threads. Windows must be sorted and disjoint; set before any event.
+    pub(super) fn set_probes(&mut self, probes: Vec<(u64, u64)>) {
+        debug_assert!(self.threads.is_empty(), "probes are set before events");
+        debug_assert!(probes.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+        self.probes = probes;
     }
 
     pub(super) fn register_spec(&mut self, spec_id: u32, name: &str) {
@@ -491,27 +628,35 @@ impl ScopeAggregator {
         self.begins += 1;
         self.note_cycle(cycle);
         let name = self.catalog.resolve(timer);
-        let segments = &self.segments;
+        let (segments, probes) = (&self.segments, &self.probes);
         let tree_threads = &self.tree_threads;
         self.threads
             .entry(thread_id)
             .or_insert_with(|| {
-                ThreadAggregate::new(tree_threads.contains(&thread_id), segments.count())
+                ThreadAggregate::new(
+                    tree_threads.contains(&thread_id),
+                    segments.count(),
+                    probes.len(),
+                )
             })
-            .begin(cycle, name, segments);
+            .begin(cycle, name, segments, probes);
     }
 
     pub(super) fn end(&mut self, thread_id: u16, cycle: u64) {
         self.ends += 1;
         self.note_cycle(cycle);
-        let segments = &self.segments;
+        let (segments, probes) = (&self.segments, &self.probes);
         let tree_threads = &self.tree_threads;
         self.threads
             .entry(thread_id)
             .or_insert_with(|| {
-                ThreadAggregate::new(tree_threads.contains(&thread_id), segments.count())
+                ThreadAggregate::new(
+                    tree_threads.contains(&thread_id),
+                    segments.count(),
+                    probes.len(),
+                )
             })
-            .end(cycle, segments);
+            .end(cycle, segments, probes);
     }
 
     fn note_cycle(&mut self, cycle: u64) {
@@ -525,6 +670,7 @@ impl ScopeAggregator {
         ScopeAggregate {
             names: self.names,
             segments: self.segments,
+            probes: self.probes,
             threads,
             begins: self.begins,
             ends: self.ends,

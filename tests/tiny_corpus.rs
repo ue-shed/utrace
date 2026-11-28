@@ -173,10 +173,13 @@ fn digest_tiny(
 #[cfg(feature = "utrace")]
 #[test]
 fn digest_of_tiny_trace_covers_frames_scopes_and_windows() {
-    use utrace_parser::utrace_digest::{RangeBound, ThreadRole, WindowReason};
+    use utrace_parser::utrace_digest::{
+        FindingDetail, RangeBound, RowEvidence, Severity, ThreadRole, WindowReason,
+    };
 
     let digest = digest_tiny(None, None);
     assert_eq!(digest.schema, "utrace-digest");
+    assert_eq!(digest.schema_version, 2);
     assert_eq!(digest.capture.cycle_frequency, 1_000_000);
     assert_eq!(
         digest.range.start,
@@ -221,6 +224,124 @@ fn digest_of_tiny_trace_covers_frames_scopes_and_windows() {
     ));
     let tree = &digest.call_trees[0];
     assert_eq!((tree.thread.as_str(), tree.nodes.len()), ("GameThread", 1));
+
+    // One scope holds all of the game thread's self time: the only finding.
+    let findings = &digest.findings.findings;
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].severity, Severity::High);
+    match &findings[0].detail {
+        FindingDetail::DominantScope {
+            thread,
+            scope,
+            share_of_traced,
+            ..
+        } => assert_eq!(
+            (thread.as_str(), scope.as_str(), *share_of_traced),
+            ("GameThread", "Work", 1.0)
+        ),
+        other => panic!("unexpected finding {other:?}"),
+    }
+    assert_eq!(findings[0].look.window, "100:300100");
+    // No worker threads: the all-workers table is empty but present.
+    assert!(digest.workers.all_workers.range.rows.is_empty());
+    assert_eq!(
+        digest.workers.all_workers.range.evidence,
+        RowEvidence::Exact
+    );
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn digest_complete_rows_and_diff_cli_on_the_tiny_trace() {
+    let input = temp_fixture_path("utrace");
+    let digest_path = temp_fixture_path("digest.json");
+    let old_path = temp_fixture_path("old-digest.json");
+    std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    let digest = binary()
+        .args(["utrace", "digest", input.to_str().unwrap()])
+        .args(["--rows", "complete", "--format", "json"])
+        .output()
+        .unwrap();
+    std::fs::write(&digest_path, &digest.stdout).unwrap();
+    let mut old: Value = serde_json::from_slice(&digest.stdout).unwrap();
+    old["schema_version"] = Value::from(1);
+    std::fs::write(&old_path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let diff = |arguments: &[&str]| {
+        binary()
+            .args(["utrace", "diff"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let digest_arg = digest_path.to_str().unwrap();
+    let json = diff(&[digest_arg, digest_arg, "--format", "json"]);
+    let text = diff(&[digest_arg, digest_arg]);
+    let incompatible = diff(&[old_path.to_str().unwrap(), digest_arg, "--format", "json"]);
+    let usage = diff(&[digest_arg]);
+    let bad_rows = binary()
+        .args(["utrace", "digest", input.to_str().unwrap(), "--rows", "all"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&digest_path);
+    let _ = std::fs::remove_file(&old_path);
+
+    assert_eq!(digest.status.code(), Some(0));
+    let digest: Value = serde_json::from_slice(&digest.stdout).unwrap();
+    let game = &digest["threads"][0]["range"];
+    assert_eq!(game["rows"][0]["name"], "Work");
+    assert_eq!(game["evidence"]["grade"], "exact");
+
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["schema"], "utrace-digest-diff");
+    assert_eq!(json["compared"], "whole_range");
+    assert_eq!(json["frame_time"]["material"], false);
+    assert_eq!(json["frame_time"]["p99_delta_ms"], 0.0);
+    let attribution = &json["comparison"]["attribution"];
+    assert_eq!(attribution["thread"], "GameThread");
+    assert_eq!(attribution["scopes"].as_array().unwrap().len(), 0);
+    assert_eq!(attribution["frame_change_ms"], 0.0);
+    assert_eq!(
+        json["comparison"]["other_threads"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        json["comparison"]["call_changes"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(
+        json["comparison"]["not_comparable"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("no material p99 change"), "{text}");
+    assert!(text.contains("not a significance test"), "{text}");
+
+    assert_eq!(incompatible.status.code(), Some(3));
+    let error: Value = serde_json::from_slice(&incompatible.stderr).unwrap();
+    assert_eq!(error["kind"], "incompatible");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("schema version 1")
+    );
+    assert_eq!(usage.status.code(), Some(64));
+    assert_eq!(bad_rows.status.code(), Some(64));
 }
 
 #[cfg(feature = "utrace")]

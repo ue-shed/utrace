@@ -21,6 +21,9 @@ use std::fmt;
 use rustc_hash::FxHashMap;
 
 mod annotations;
+mod compare;
+mod diff;
+mod findings;
 mod model;
 mod regimes;
 mod scopes;
@@ -28,7 +31,18 @@ mod tables;
 mod text;
 mod windows;
 
+pub use compare::{
+    Attribution, BoundingThread, MATERIALITY_RULE, NotComparable, RateUnit, ScopeChange, ScopeMove,
+    ScopeRate, Side, SpanComparison, SpanSummary, ThreadMoves, is_material,
+};
+pub use diff::{DiffError, DigestDiff, diff_digests, render_diff_text};
+pub use findings::{
+    Finding, FindingDetail, FindingSection, FrameProbe, LogMultiple, LookAt, MultipleOf, NamedRate,
+    OutlierFrame, RegimeCores, RegimeShare, SaturatedThread, Severity, ThreadScope, ThresholdCheck,
+    ThresholdTest,
+};
 pub use model::*;
+pub use scopes::ScopeClass;
 pub use text::render_text;
 
 use crate::utrace::{DashboardOptions, TraceError, read_event_registry, stream_cpu_scope_events};
@@ -68,6 +82,8 @@ pub struct DigestOptions {
     /// Call-tree nodes below this share of the thread's traced time are pruned.
     pub tree_min_share: f64,
     pub max_regimes: usize,
+    /// Which scope rows the timer tables emit; findings always use every row.
+    pub rows: RowMode,
 }
 
 impl Default for DigestOptions {
@@ -78,6 +94,7 @@ impl Default for DigestOptions {
             top_rows: 10,
             tree_min_share: 0.01,
             max_regimes: 6,
+            rows: RowMode::Top,
         }
     }
 }
@@ -146,7 +163,8 @@ impl From<RangeError> for DigestError {
 }
 
 pub(crate) fn round_ms(value: f64) -> f64 {
-    (value * 1_000.0).round() / 1_000.0
+    // `+ 0.0` turns a negative zero (a tiny negative difference) into zero.
+    (value * 1_000.0).round() / 1_000.0 + 0.0
 }
 
 pub(crate) fn cycles_to_ms(cycles: f64, frequency: u64) -> f64 {
@@ -468,11 +486,31 @@ pub(crate) fn digest_from_parts(
         })
         .map(|(id, _)| *id)
         .collect::<Vec<_>>();
-    let aggregator = RefCell::new(ScopeAggregator::new(
+    let regime_spans = split
+        .starts
+        .iter()
+        .enumerate()
+        .map(|(index, start)| {
+            let end = split.starts.get(index + 1).copied().unwrap_or(frames.len());
+            (*start, end - start)
+        })
+        .collect::<Vec<_>>();
+    // Outlier frames are known from durations alone, so the worst are probed
+    // during the CPU pass.
+    let outliers = findings::plan_outliers(&durations, &regime_spans, frequency);
+    let mut aggregator = ScopeAggregator::new(
         segments,
         tree_threads,
         std::mem::take(&mut annotations.metadata_specs),
-    ));
+    );
+    aggregator.set_probes(
+        outliers
+            .probed
+            .iter()
+            .map(|frame| (frames[*frame].begin, frames[*frame].end))
+            .collect(),
+    );
+    let aggregator = RefCell::new(aggregator);
     let cpu = stream_cpu_scope_events(
         &transport.header,
         &transport.decoded,
@@ -504,15 +542,6 @@ pub(crate) fn digest_from_parts(
         .windows(2)
         .map(|pair| effective(pair[1]) - effective(pair[0]))
         .collect::<Vec<_>>();
-    let regime_spans = split
-        .starts
-        .iter()
-        .enumerate()
-        .map(|(index, start)| {
-            let end = split.starts.get(index + 1).copied().unwrap_or(frames.len());
-            (*start, end - start)
-        })
-        .collect::<Vec<_>>();
     let segment_frames = if regime_spans.is_empty() {
         vec![0]
     } else {
@@ -523,6 +552,12 @@ pub(crate) fn digest_from_parts(
     let context = ReportContext {
         frequency,
         top_rows: options.top_rows.max(1),
+        rows: match options.rows {
+            RowMode::Complete { min_share } => RowMode::Complete {
+                min_share: min_share.clamp(0.0, 1.0),
+            },
+            mode => mode,
+        },
         tree_min_share: options.tree_min_share.clamp(0.0, 1.0),
         segment_frames: &segment_frames,
         segment_cycles: &segment_cycles,
@@ -606,6 +641,19 @@ pub(crate) fn digest_from_parts(
             .collect(),
     })
     .collect();
+
+    let findings = findings::from_pass(&findings::DigestPass {
+        range: (start_cycle, end_cycle),
+        frames: &frames,
+        durations: &durations,
+        regime_spans: &regime_spans,
+        regimes: &regimes,
+        aggregate: &aggregate,
+        labels: &labels,
+        context: &context,
+        outliers: &outliers,
+        annotations: &annotations,
+    });
 
     let threads = tables::thread_timers(&aggregate, &labels, &context);
     let call_trees = tables::call_trees(&aggregate, &labels, &context);
@@ -693,6 +741,7 @@ pub(crate) fn digest_from_parts(
             capped: split.capped,
             regimes,
         },
+        findings,
         windows,
         threads,
         call_trees,
@@ -700,6 +749,22 @@ pub(crate) fn digest_from_parts(
         annotations: annotation_section,
         decode,
     })
+}
+
+/// Stable identity of a log point: category, verbosity and format text.
+fn log_group_key(
+    annotations: &Annotations,
+    log_point: u64,
+) -> (String, crate::utrace::LogVerbosity, String) {
+    let spec = annotations.log_points.get(&log_point);
+    (
+        spec.map_or_else(String::new, |spec| spec.category.clone()),
+        spec.map_or(crate::utrace::LogVerbosity::Unknown, |spec| spec.verbosity),
+        spec.map_or_else(
+            || "<unresolved log point>".to_owned(),
+            |spec| spec.format.clone(),
+        ),
+    )
 }
 
 fn annotation_section(
@@ -722,13 +787,7 @@ fn annotation_section(
     // Group by the stable spec text, not the capture-local log point address.
     let mut grouped = FxHashMap::<(String, String, u8), LogPointCount>::default();
     for (log_point, count) in counts {
-        let spec = annotations.log_points.get(&log_point);
-        let category = spec.map_or_else(String::new, |spec| spec.category.clone());
-        let format = spec.map_or_else(
-            || "<unresolved log point>".to_owned(),
-            |spec| spec.format.clone(),
-        );
-        let verbosity = spec.map_or(crate::utrace::LogVerbosity::Unknown, |spec| spec.verbosity);
+        let (category, verbosity, format) = log_group_key(annotations, log_point);
         grouped
             .entry((category.clone(), format.clone(), verbosity as u8))
             .or_insert_with(|| LogPointCount {

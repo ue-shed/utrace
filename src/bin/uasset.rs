@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+#[path = "uasset/diff_cli.rs"]
+mod diff_cli;
+
 use serde::Serialize;
 use uasset_parser::asset::{
     AssetDecodeContext, AssetErrorKind, DecodedAsset, EnumCppForm, decode_export,
@@ -122,6 +125,7 @@ enum UtraceCommand {
     Html(UtraceHtmlOptions),
     Timeline(TimelineCommand),
     Digest(DigestCommand),
+    Diff(diff_cli::DiffCommand),
     Slice(SliceCommandOptions),
     Bundle(BundleCommand),
     #[cfg(feature = "utrace")]
@@ -234,6 +238,9 @@ impl Command {
             Some("digest") => Ok(Self::Utrace(UtraceCommand::Digest(parse_utrace_digest(
                 arguments.collect(),
             )?))),
+            Some("diff") => Ok(Self::Utrace(UtraceCommand::Diff(
+                diff_cli::parse_utrace_diff(arguments.collect())?,
+            ))),
             Some("timeline") => Ok(Self::Utrace(UtraceCommand::Timeline(
                 Self::parse_utrace_timeline(arguments.collect())?,
             ))),
@@ -913,6 +920,10 @@ fn run_utrace(command: UtraceCommand) -> u8 {
         UtraceCommand::Timeline(TimelineCommand::Query(options)) => timeline_query_utrace(&options),
         UtraceCommand::Digest(DigestCommand::Run(options)) => digest_utrace(&options),
         UtraceCommand::Digest(DigestCommand::Help) => write_stdout(UTRACE_DIGEST_HELP.as_bytes()),
+        UtraceCommand::Diff(diff_cli::DiffCommand::Run(options)) => diff_cli::diff_utrace(&options),
+        UtraceCommand::Diff(diff_cli::DiffCommand::Help) => {
+            write_stdout(diff_cli::UTRACE_DIFF_HELP.as_bytes())
+        }
         UtraceCommand::Timeline(TimelineCommand::Help) => {
             write_stdout(UTRACE_TIMELINE_HELP.as_bytes())
         }
@@ -3063,6 +3074,9 @@ Options:
   --top <n>               Rows per thread table: top n by self plus top n by inclusive (default 10).
   --tree-min-share <f>    Prune call-tree nodes below this share of traced time (default 0.01).
   --max-regimes <n>       Cap on frame-time regimes (default 6, at most 16).
+  --rows top|complete     Rows per table: top n (default), or every scope with at least
+                          10 us of self or inclusive time per second of span, plus one
+                          complete table for all worker threads together (for diffs).
 ";
 
 fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String> {
@@ -3147,6 +3161,17 @@ fn parse_digest_arguments(
             }
             "--max-regimes" => {
                 digest.max_regimes = parse_usize_arg(&value()?, flag)?;
+                continue;
+            }
+            "--rows" => {
+                use utrace_parser::utrace_digest::{COMPLETE_MIN_SHARE, RowMode};
+                digest.rows = match os_text(&value()?, flag)?.as_str() {
+                    "top" => RowMode::Top,
+                    "complete" => RowMode::Complete {
+                        min_share: COMPLETE_MIN_SHARE,
+                    },
+                    other => return Err(format!("{flag} requires top or complete, got {other:?}")),
+                };
                 continue;
             }
             "--tree-min-share" => {
@@ -4574,7 +4599,8 @@ Usage:
   uasset utrace html <path|-> [--output <file>]
   uasset utrace timeline index <path|-> --output <path> [--max-intervals <n>] [--format text|json]
   uasset utrace timeline query <index> [--start-cycle <n>] [--end-cycle <n>] [--thread <id>] [--search <text>] [--limit <n>] [--format text|json]
-  uasset utrace digest <path|-> [--format text|json] [--start-cycle <n>|--from-bookmark <text>] [--end-cycle <n>|--to-bookmark <text>] [--top <n>] [--tree-min-share <f>] [--max-regimes <n>]
+  uasset utrace digest <path|-> [--format text|json] [--start-cycle <n>|--from-bookmark <text>] [--end-cycle <n>|--to-bookmark <text>] [--top <n>] [--tree-min-share <f>] [--max-regimes <n>] [--rows top|complete]
+  uasset utrace diff <baseline-digest> <candidate-digest> [--format text|json]
   uasset utrace slice <path|-> --output <file> --window <start_cycle>:<end_cycle>... [--packet-compression none|lz4] [--format text|json]
   uasset utrace bundle <path|-> --output <dir> [digest range and table options] [--packet-compression none|lz4] [--format text|json]
   uasset utrace index <build|info|frames|intervals|timers|instances|callers|tree|bookmarks|logs|verify> ...  (experimental; see `uasset utrace index --help`)
