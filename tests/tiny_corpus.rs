@@ -329,3 +329,274 @@ fn cli_slices_committed_comparison_fixture_to_one_frame() {
         .unwrap();
     assert_eq!(rejected.status.code(), Some(64));
 }
+
+#[cfg(feature = "utrace")]
+fn tiny_bundle() -> utrace_parser::utrace_bundle::RunBundle {
+    utrace_parser::utrace_bundle::build_bundle(
+        &fixture_bytes(COMPARISON_WORK_TRACE),
+        &utrace_parser::utrace_bundle::BundleOptions {
+            digest: Default::default(),
+            packet_compression: Default::default(),
+            source_name: "fixtures/comparison-work.utrace".to_owned(),
+        },
+    )
+    .expect("tiny trace bundles")
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn bundle_matches_separate_digest_and_slice_runs() {
+    use utrace_parser::utrace_slice::{SliceOptions, SliceWindow, slice_trace};
+
+    let source = fixture_bytes(COMPARISON_WORK_TRACE);
+    let bundle = tiny_bundle();
+    let digest =
+        utrace_parser::utrace_digest::digest(&source, &Default::default()).expect("digest");
+    let mut digest_json = serde_json::to_vec(&digest).unwrap();
+    digest_json.push(b'\n');
+    // Byte-identical to `uasset utrace digest --format json`.
+    assert_eq!(bundle.digest_json, digest_json);
+    let slice = slice_trace(
+        &source,
+        &SliceOptions {
+            windows: digest
+                .windows
+                .iter()
+                .map(|window| SliceWindow {
+                    start_cycle: window.start_cycle,
+                    end_cycle: window.end_cycle,
+                })
+                .collect(),
+            ..Default::default()
+        },
+    )
+    .expect("slice");
+    assert_eq!(bundle.slice, slice.bytes);
+
+    let manifest = &bundle.manifest;
+    assert_eq!(manifest.schema, "utrace-run-bundle");
+    assert_eq!(manifest.schema_version, 1);
+    assert_eq!(manifest.source.file_name, "comparison-work.utrace");
+    assert_eq!(manifest.source.bytes, source.len() as u64);
+    assert_eq!(
+        manifest.source.fingerprint,
+        format!(
+            "fnv1a64:{:016x}",
+            utrace::SourceIdentity::from_bytes(&source).fingerprint
+        )
+    );
+    assert_eq!(manifest.windows, digest.windows);
+    assert_eq!(manifest.range, digest.range);
+    assert_eq!(manifest.cycle_frequency, 1_000_000);
+    assert_eq!(manifest.files.digest.bytes, digest_json.len() as u64);
+    assert_eq!(manifest.files.slice.bytes, slice.bytes.len() as u64);
+    assert_eq!(
+        manifest.files.slice.fingerprint,
+        format!(
+            "fnv1a64:{:016x}",
+            utrace::SourceIdentity::from_bytes(&slice.bytes).fingerprint
+        )
+    );
+    assert_eq!(manifest.slice.kept_windows, slice.report.windows);
+    assert_eq!(manifest.slice.kept_ms, 200.0);
+    assert_eq!(manifest.slice.cpu.scopes_kept, 2);
+    assert_eq!(manifest.slice.cpu.scopes_dropped, 1);
+    assert_eq!(manifest.slice.not_preserved, slice.report.not_preserved);
+    assert!(!manifest.slice.not_preserved.is_empty());
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn bundle_cli_writes_three_consistent_files() {
+    let input = temp_fixture_path("utrace");
+    let directory = temp_fixture_path("bundle");
+    std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    let result = binary()
+        .args([
+            "utrace",
+            "bundle",
+            input.to_str().unwrap(),
+            "-o",
+            directory.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let read = |name: &str| std::fs::read(directory.join(name));
+    let (manifest_bytes, digest_bytes, slice_bytes) = (
+        read("bundle.json"),
+        read("digest.json"),
+        read("slice.utrace"),
+    );
+    let text = binary()
+        .args([
+            "utrace",
+            "bundle",
+            input.to_str().unwrap(),
+            "--output",
+            directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_dir_all(&directory);
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stderr.is_empty());
+    let stdout: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(stdout["status"], "ok");
+
+    let manifest: Value = serde_json::from_slice(&manifest_bytes.unwrap()).unwrap();
+    assert_eq!(stdout["manifest"], manifest);
+    assert_eq!(manifest["schema"], "utrace-run-bundle");
+    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["tool"]["version"], env!("CARGO_PKG_VERSION"));
+    let digest_bytes = digest_bytes.unwrap();
+    let slice_bytes = slice_bytes.unwrap();
+    let fingerprint = |bytes: &[u8]| {
+        format!(
+            "fnv1a64:{:016x}",
+            utrace::SourceIdentity::from_bytes(bytes).fingerprint
+        )
+    };
+    assert_eq!(manifest["files"]["digest"]["path"], "digest.json");
+    assert_eq!(manifest["files"]["digest"]["bytes"], digest_bytes.len());
+    assert_eq!(
+        manifest["files"]["digest"]["fingerprint"],
+        fingerprint(&digest_bytes)
+    );
+    assert_eq!(manifest["files"]["slice"]["path"], "slice.utrace");
+    assert_eq!(manifest["files"]["slice"]["bytes"], slice_bytes.len());
+    assert_eq!(
+        manifest["files"]["slice"]["fingerprint"],
+        fingerprint(&slice_bytes)
+    );
+    assert_eq!(manifest["windows"][0]["window"], "100:200100");
+    assert_eq!(manifest["windows"][0]["reasons"][1]["kind"], "worst_frame");
+
+    let digest: Value = serde_json::from_slice(&digest_bytes).unwrap();
+    assert_eq!(digest["schema"], "utrace-digest");
+    assert_eq!(
+        digest["capture"]["source_fingerprint"],
+        manifest["source"]["fingerprint"]
+    );
+    // The slice is a valid trace that keeps the window's scopes.
+    let sliced = utrace::dashboard(&slice_bytes).expect("slice opens");
+    assert_eq!(sliced.cpu.batches.intervals, 2);
+
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("windows: 1 (200.000 ms kept)"), "{text}");
+    assert!(text.contains("worst frame (100.00 ms)"), "{text}");
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn bundle_cli_reports_usage_range_and_io_errors() {
+    let input = temp_fixture_path("utrace");
+    std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    let blocker = temp_fixture_path("not-a-directory");
+    std::fs::write(&blocker, b"file").unwrap();
+    let run = |arguments: &[&str]| binary().args(arguments).output().unwrap();
+    let path = input.to_str().unwrap();
+    let missing_output = run(&["utrace", "bundle", path]);
+    let unknown = run(&["utrace", "bundle", path, "-o", "x", "--window", "1:2"]);
+    let range = run(&[
+        "utrace",
+        "bundle",
+        path,
+        "-o",
+        "unused-bundle-dir",
+        "--from-bookmark",
+        "Measuring",
+        "--format",
+        "json",
+    ]);
+    let io = run(&[
+        "utrace",
+        "bundle",
+        path,
+        "-o",
+        blocker.join("bundle").to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    let help = run(&["utrace", "bundle", "--help"]);
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&blocker);
+
+    assert_eq!(missing_output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&missing_output.stderr).contains("--output"));
+    assert_eq!(unknown.status.code(), Some(64));
+    assert_eq!(range.status.code(), Some(64));
+    let error: Value = serde_json::from_slice(&range.stderr).unwrap();
+    assert_eq!(error["kind"], "range");
+    assert!(!std::path::Path::new("unused-bundle-dir").exists());
+    assert_eq!(io.status.code(), Some(4));
+    let error: Value = serde_json::from_slice(&io.stderr).unwrap();
+    assert_eq!(error["kind"], "io");
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("bundle.json"));
+}
+
+/// The web e2e tests open a bundle generated from the committed tiny trace.
+/// Regenerate it with `UTRACE_UPDATE_WEB_BUNDLE=1 cargo test --test tiny_corpus`.
+#[cfg(feature = "utrace")]
+#[test]
+fn committed_web_bundle_fixture_matches_the_bundle_command() {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/e2e/fixtures/tiny-bundle");
+    let bundle = tiny_bundle();
+    let mut manifest = serde_json::to_value(&bundle.manifest).unwrap();
+    let slice_hex = bundle
+        .slice
+        .chunks(32)
+        .map(|line| {
+            line.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                + "\n"
+        })
+        .collect::<String>();
+    if std::env::var_os("UTRACE_UPDATE_WEB_BUNDLE").is_some() {
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut pretty = serde_json::to_vec_pretty(&manifest).unwrap();
+        pretty.push(b'\n');
+        std::fs::write(directory.join("bundle.json"), pretty).unwrap();
+        std::fs::write(directory.join("digest.json"), &bundle.digest_json).unwrap();
+        std::fs::write(
+            directory.join("slice.utrace.hex"),
+            format!(
+                "# Slice of tests/fixtures/tiny/comparison-work.utrace.hex written by\n# `uasset utrace bundle`; see tests/tiny_corpus.rs to regenerate.\n{slice_hex}"
+            ),
+        )
+        .unwrap();
+    }
+    let read = |name: &str| {
+        std::fs::read(directory.join(name)).unwrap_or_else(|error| {
+            panic!("{name}: {error}; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1")
+        })
+    };
+    let mut committed: Value = serde_json::from_slice(&read("bundle.json")).unwrap();
+    // The tool version changes with every release and does not affect the e2e tests.
+    committed["tool"]["version"] = Value::Null;
+    manifest["tool"]["version"] = Value::Null;
+    assert_eq!(
+        committed, manifest,
+        "bundle.json is stale; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1"
+    );
+    assert_eq!(
+        read("digest.json"),
+        bundle.digest_json,
+        "digest.json is stale; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1"
+    );
+    assert_eq!(
+        fixture_bytes(&String::from_utf8(read("slice.utrace.hex")).unwrap()),
+        bundle.slice,
+        "slice.utrace.hex is stale; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1"
+    );
+}

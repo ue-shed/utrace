@@ -119,6 +119,7 @@ enum UtraceCommand {
     Timeline(TimelineCommand),
     Digest(DigestCommand),
     Slice(SliceCommandOptions),
+    Bundle(BundleCommand),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -231,6 +232,9 @@ impl Command {
                 Self::parse_utrace_timeline(arguments.collect())?,
             ))),
             Some("slice") => Ok(Self::Utrace(UtraceCommand::Slice(parse_utrace_slice(
+                arguments.collect(),
+            )?))),
+            Some("bundle") => Ok(Self::Utrace(UtraceCommand::Bundle(parse_utrace_bundle(
                 arguments.collect(),
             )?))),
             Some(command) => Err(format!("unknown utrace command {command:?}")),
@@ -903,6 +907,8 @@ fn run_utrace(command: UtraceCommand) -> u8 {
             write_stdout(UTRACE_TIMELINE_HELP.as_bytes())
         }
         UtraceCommand::Slice(options) => slice_utrace(&options),
+        UtraceCommand::Bundle(BundleCommand::Run(options)) => bundle_utrace(&options),
+        UtraceCommand::Bundle(BundleCommand::Help) => write_stdout(UTRACE_BUNDLE_HELP.as_bytes()),
     }
 }
 
@@ -2941,13 +2947,39 @@ Options:
 ";
 
 fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String> {
-    use utrace_parser::utrace_digest::RangeBoundRequest;
     if matches!(
         arguments.first().and_then(|argument| argument.to_str()),
         Some("-h" | "--help")
     ) {
         return Ok(DigestCommand::Help);
     }
+    let (input, format, digest) = parse_digest_arguments("digest", arguments, |_, _| Ok(false))?;
+    Ok(DigestCommand::Run(DigestCliOptions {
+        input,
+        format,
+        digest,
+    }))
+}
+
+/// Reads the next value of the flag being parsed.
+type FlagValue<'a> = dyn FnMut() -> Result<OsString, String> + 'a;
+
+/// Parses the arguments `digest` and `bundle` share: one input, `--format`,
+/// the range bounds, and the table options. `extra` sees every flag first and
+/// returns true when it consumed it.
+fn parse_digest_arguments(
+    command: &str,
+    arguments: Vec<OsString>,
+    mut extra: impl FnMut(&str, &mut FlagValue<'_>) -> Result<bool, String>,
+) -> Result<
+    (
+        Input,
+        OutputFormat,
+        utrace_parser::utrace_digest::DigestOptions,
+    ),
+    String,
+> {
+    use utrace_parser::utrace_digest::RangeBoundRequest;
     let mut format = OutputFormat::Text;
     let mut input = None;
     let mut digest = utrace_parser::utrace_digest::DigestOptions::default();
@@ -2955,7 +2987,7 @@ fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String
     while let Some(argument) = arguments.next() {
         let text = argument
             .to_str()
-            .ok_or_else(|| "digest arguments must be valid UTF-8".to_owned())?;
+            .ok_or_else(|| format!("{command} arguments must be valid UTF-8"))?;
         let (flag, inline) = match text.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(OsString::from(value))),
             _ => (text, None),
@@ -2966,6 +2998,9 @@ fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String
                 .or_else(|| arguments.next())
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
+        if extra(flag, &mut value)? {
+            continue;
+        }
         let (slot, bound) = match flag {
             "--start-cycle" => (
                 &mut digest.start,
@@ -3004,11 +3039,11 @@ fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String
                     .ok_or_else(|| format!("{flag} requires a number in 0..=1, got {raw:?}"))?;
                 continue;
             }
-            "-h" | "--help" => return Err("use `uasset utrace digest --help`".to_owned()),
+            "-h" | "--help" => return Err(format!("use `uasset utrace {command} --help`")),
             _ if text.starts_with('-') && text != "-" => {
-                return Err(format!("unknown digest option {text:?}"));
+                return Err(format!("unknown {command} option {text:?}"));
             }
-            _ if input.is_some() => return Err("digest accepts exactly one input".to_owned()),
+            _ if input.is_some() => return Err(format!("{command} accepts exactly one input")),
             "-" => {
                 input = Some(Input::Stdin);
                 continue;
@@ -3024,11 +3059,11 @@ fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String
             ));
         }
     }
-    Ok(DigestCommand::Run(DigestCliOptions {
-        input: input.ok_or_else(|| "digest requires a file path or `-`".to_owned())?,
+    Ok((
+        input.ok_or_else(|| format!("{command} requires a file path or `-`"))?,
         format,
         digest,
-    }))
+    ))
 }
 
 fn os_text(value: &std::ffi::OsStr, flag: &str) -> Result<String, String> {
@@ -4422,6 +4457,7 @@ Usage:
   uasset utrace timeline query <index> [--start-cycle <n>] [--end-cycle <n>] [--thread <id>] [--search <text>] [--limit <n>] [--format text|json]
   uasset utrace digest <path|-> [--format text|json] [--start-cycle <n>|--from-bookmark <text>] [--end-cycle <n>|--to-bookmark <text>] [--top <n>] [--tree-min-share <f>] [--max-regimes <n>]
   uasset utrace slice <path|-> --output <file> --window <start_cycle>:<end_cycle>... [--packet-compression none|lz4] [--format text|json]
+  uasset utrace bundle <path|-> --output <dir> [digest range and table options] [--packet-compression none|lz4] [--format text|json]
   uasset help
   uasset version
 
@@ -4793,6 +4829,250 @@ fn render_utrace_slice_text_output(output: &UtraceSliceOutput<'_>) -> String {
     rendered
 }
 
+// ---- `utrace bundle` ------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+enum BundleCommand {
+    Run(BundleCliOptions),
+    Help,
+}
+
+#[derive(Debug, PartialEq)]
+struct BundleCliOptions {
+    input: Input,
+    output: PathBuf,
+    format: OutputFormat,
+    digest: utrace_parser::utrace_digest::DigestOptions,
+    lz4_packets: bool,
+}
+
+// As for `DigestCliOptions`: the only float option is validated, never NaN.
+impl Eq for BundleCliOptions {}
+impl Eq for BundleCommand {}
+
+const UTRACE_BUNDLE_HELP: &str = "\
+Usage: uasset utrace bundle <path|-> --output <dir> [options]
+
+Digest a capture, slice the windows the digest selected, and write a run
+bundle into <dir>: bundle.json (manifest), digest.json and slice.utrace.
+The files are plain; gzip them for upload if you like, the web run view
+accepts both. Open the bundle at /utrace/run in the web app.
+
+Range (default: first to last completed Game frame):
+  --start-cycle <n>       Explicit half-open range start cycle.
+  --end-cycle <n>         Explicit half-open range end cycle.
+  --from-bookmark <text>  Start at the first bookmark whose message contains <text>.
+  --to-bookmark <text>    End at the first later bookmark containing <text>.
+
+Options:
+  -o, --output <dir>      Bundle directory, created if missing (required).
+  --format text|json      Summary format on stdout (default text).
+  --top <n>               Digest rows per thread table (default 10).
+  --tree-min-share <f>    Digest call-tree pruning share (default 0.01).
+  --max-regimes <n>       Digest regime cap (default 6, at most 16).
+  --packet-compression none|lz4
+                          Slice packet encoding (default none; compresses best with gzip).
+";
+
+fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String> {
+    if matches!(
+        arguments.first().and_then(|argument| argument.to_str()),
+        Some("-h" | "--help")
+    ) {
+        return Ok(BundleCommand::Help);
+    }
+    let mut output = None;
+    let mut lz4_packets = false;
+    let (input, format, digest) =
+        parse_digest_arguments("bundle", arguments, |flag, value| match flag {
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(value()?));
+                Ok(true)
+            }
+            "--packet-compression" => {
+                lz4_packets = parse_packet_compression(&os_text(&value()?, flag)?)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })?;
+    Ok(BundleCommand::Run(BundleCliOptions {
+        input,
+        output: output.ok_or_else(|| "bundle requires --output <dir>".to_owned())?,
+        format,
+        digest,
+        lz4_packets,
+    }))
+}
+
+#[cfg(feature = "utrace")]
+#[derive(Serialize)]
+struct UtraceBundleOutput<'a> {
+    schema_version: u32,
+    status: &'static str,
+    path: String,
+    output_directory: String,
+    manifest_bytes: u64,
+    manifest: &'a utrace_parser::utrace_bundle::BundleManifest,
+}
+
+#[cfg(feature = "utrace")]
+fn bundle_utrace(options: &BundleCliOptions) -> u8 {
+    use utrace_parser::utrace_bundle::{BundleError, BundleOptions, build_bundle, write_bundle};
+    use utrace_parser::utrace_digest::DigestError;
+    use utrace_parser::utrace_slice::{PacketCompression, SliceError};
+
+    let input_name = options.input.display_name();
+    let bytes = match read_input(&options.input) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput::io(input_name, error.to_string()),
+            );
+            return EXIT_IO;
+        }
+    };
+    let bundle_options = BundleOptions {
+        digest: options.digest.clone(),
+        packet_compression: if options.lz4_packets {
+            PacketCompression::Lz4
+        } else {
+            PacketCompression::None
+        },
+        source_name: match &options.input {
+            Input::File(_) => input_name.clone(),
+            Input::Stdin => "stdin".to_owned(),
+        },
+    };
+    let bundle = match build_bundle(&bytes, &bundle_options) {
+        Ok(bundle) => bundle,
+        Err(
+            BundleError::Digest(DigestError::Trace(error))
+            | BundleError::Slice(SliceError::Trace(error)),
+        ) => {
+            let exit_code = exit_code_for_trace_error(&error);
+            write_utrace_error(options.format, UtraceErrorOutput::trace(input_name, &error));
+            return exit_code;
+        }
+        Err(error) => {
+            let (kind, exit_code) = match &error {
+                BundleError::Digest(DigestError::Range(_)) => ("range", EXIT_USAGE),
+                BundleError::NoWindows => ("no_windows", EXIT_UNSUPPORTED),
+                BundleError::Serialize(_) => ("internal", EXIT_INTERNAL),
+                _ => ("unsupported_format", EXIT_UNSUPPORTED),
+            };
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput {
+                    kind,
+                    ..UtraceErrorOutput::io(input_name, error.to_string())
+                },
+            );
+            return exit_code;
+        }
+    };
+    drop(bytes);
+    let output_directory = options.output.to_string_lossy().into_owned();
+    let written = match write_bundle(&options.output, &bundle) {
+        Ok(written) => written,
+        Err(error) => {
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput::io(output_directory, error.to_string()),
+            );
+            return EXIT_IO;
+        }
+    };
+    let output = UtraceBundleOutput {
+        schema_version: UTRACE_SCHEMA_VERSION,
+        status: "ok",
+        path: input_name,
+        output_directory,
+        manifest_bytes: written.manifest_bytes,
+        manifest: &bundle.manifest,
+    };
+    let rendered = match options.format {
+        OutputFormat::Text => render_utrace_bundle_text_output(&output).into_bytes(),
+        OutputFormat::Json => match serde_json::to_vec(&output) {
+            Ok(mut rendered) => {
+                rendered.push(b'\n');
+                rendered
+            }
+            Err(error) => {
+                eprintln!("uasset: failed to serialize utrace bundle output: {error}");
+                return EXIT_INTERNAL;
+            }
+        },
+    };
+    write_stdout(&rendered)
+}
+
+#[cfg(not(feature = "utrace"))]
+fn bundle_utrace(_options: &BundleCliOptions) -> u8 {
+    eprintln!("uasset: utrace support was not enabled at build time");
+    EXIT_UNSUPPORTED
+}
+
+#[cfg(feature = "utrace")]
+fn render_utrace_bundle_text_output(output: &UtraceBundleOutput<'_>) -> String {
+    use utrace_parser::utrace_bundle::MANIFEST_FILE;
+    use utrace_parser::utrace_digest::WindowReason;
+
+    let manifest = output.manifest;
+    let mut rendered = String::new();
+    let _ = writeln!(rendered, "UTrace run bundle: {}", output.path);
+    let _ = writeln!(rendered, "output: {}", output.output_directory);
+    let _ = writeln!(
+        rendered,
+        "range: {}..{} ({:.3} ms)",
+        manifest.range.start_cycle, manifest.range.end_cycle, manifest.range.duration_ms
+    );
+    let _ = writeln!(
+        rendered,
+        "windows: {} ({:.3} ms kept)",
+        manifest.windows.len(),
+        manifest.slice.kept_ms
+    );
+    for window in &manifest.windows {
+        let reasons = window
+            .reasons
+            .iter()
+            .map(|reason| match reason {
+                WindowReason::RegimeRepresentative {
+                    regime, frame_ms, ..
+                } => format!("regime {regime} representative ({frame_ms:.2} ms)"),
+                WindowReason::WorstFrame { frame_ms, .. } => {
+                    format!("worst frame ({frame_ms:.2} ms)")
+                }
+                WindowReason::NearP95 { frame_ms, .. } => format!("near p95 ({frame_ms:.2} ms)"),
+                _ => "other".to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            rendered,
+            "  {} {:.3} ms: {reasons}",
+            window.window, window.duration_ms
+        );
+    }
+    let files = &manifest.files;
+    let _ = writeln!(
+        rendered,
+        "files: {MANIFEST_FILE} {} bytes, {} {} bytes, {} {} bytes ({:.2}% of {} source bytes)",
+        output.manifest_bytes,
+        files.digest.path,
+        files.digest.bytes,
+        files.slice.path,
+        files.slice.bytes,
+        files.slice.bytes as f64 * 100.0 / manifest.source.bytes.max(1) as f64,
+        manifest.source.bytes
+    );
+    for note in &manifest.slice.not_preserved {
+        let _ = writeln!(rendered, "note: {note}");
+    }
+    rendered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4978,6 +5258,111 @@ mod tests {
             assert_eq!(output.kind, expected_kind);
             assert_eq!(output.object_path, "/Game/Test.Asset");
         }
+    }
+
+    #[test]
+    fn parses_utrace_bundle_contract() {
+        use utrace_parser::utrace_digest::{DigestOptions, RangeBoundRequest};
+        let parse = |arguments: &[&str]| {
+            Command::parse(arguments.iter().copied().map(OsString::from).collect())
+        };
+        assert_eq!(
+            parse(&[
+                "utrace",
+                "bundle",
+                "run.utrace",
+                "--output=out",
+                "--from-bookmark",
+                "Measuring",
+                "--to-bookmark=Results",
+                "--top",
+                "5",
+                "--packet-compression",
+                "lz4",
+                "--format",
+                "json",
+            ])
+            .unwrap(),
+            Command::Utrace(UtraceCommand::Bundle(BundleCommand::Run(
+                BundleCliOptions {
+                    input: Input::File(PathBuf::from("run.utrace")),
+                    output: PathBuf::from("out"),
+                    format: OutputFormat::Json,
+                    digest: DigestOptions {
+                        start: Some(RangeBoundRequest::Bookmark("Measuring".to_owned())),
+                        end: Some(RangeBoundRequest::Bookmark("Results".to_owned())),
+                        top_rows: 5,
+                        ..DigestOptions::default()
+                    },
+                    lz4_packets: true,
+                }
+            )))
+        );
+        assert_eq!(
+            parse(&["utrace", "bundle", "-", "-o", "dir", "--end-cycle", "9"]).unwrap(),
+            Command::Utrace(UtraceCommand::Bundle(BundleCommand::Run(
+                BundleCliOptions {
+                    input: Input::Stdin,
+                    output: PathBuf::from("dir"),
+                    format: OutputFormat::Text,
+                    digest: DigestOptions {
+                        end: Some(RangeBoundRequest::Cycle(9)),
+                        ..DigestOptions::default()
+                    },
+                    lz4_packets: false,
+                }
+            )))
+        );
+        assert_eq!(
+            parse(&["utrace", "bundle", "--help"]).unwrap(),
+            Command::Utrace(UtraceCommand::Bundle(BundleCommand::Help))
+        );
+        for (arguments, message) in [
+            (vec!["utrace", "bundle", "a"], "--output"),
+            (vec!["utrace", "bundle", "-o", "d"], "requires a file path"),
+            (
+                vec!["utrace", "bundle", "a", "b", "-o", "d"],
+                "exactly one input",
+            ),
+            (
+                vec!["utrace", "bundle", "a", "-o", "d", "--window", "1:2"],
+                "unknown bundle option",
+            ),
+            (
+                vec![
+                    "utrace",
+                    "bundle",
+                    "a",
+                    "-o",
+                    "d",
+                    "--start-cycle",
+                    "1",
+                    "--from-bookmark",
+                    "x",
+                ],
+                "conflicts",
+            ),
+            (
+                vec![
+                    "utrace",
+                    "bundle",
+                    "a",
+                    "-o",
+                    "d",
+                    "--packet-compression",
+                    "zip",
+                ],
+                "none or lz4",
+            ),
+        ] {
+            let error = parse(&arguments).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+        // The shared parser keeps `digest` unchanged.
+        assert_eq!(
+            parse(&["utrace", "digest", "a", "--output", "d"]).unwrap_err(),
+            "unknown digest option \"--output\""
+        );
     }
 
     #[test]

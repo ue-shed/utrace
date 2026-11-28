@@ -1,0 +1,2 @@
+# Fingerprinted fixtures: the run bundle manifest pins these bytes exactly.
+web/e2e/fixtures/tiny-bundle/* -text

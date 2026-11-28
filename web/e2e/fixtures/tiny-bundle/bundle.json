@@ -1,0 +1,112 @@
+{
+  "schema": "utrace-run-bundle",
+  "schema_version": 1,
+  "tool": {
+    "name": "utrace-parser",
+    "version": "0.3.0"
+  },
+  "source": {
+    "file_name": "comparison-work.utrace",
+    "bytes": 611,
+    "fingerprint": "fnv1a64:65ce6d67ce5f1382"
+  },
+  "cycle_frequency": 1000000,
+  "range": {
+    "start_cycle": 100,
+    "end_cycle": 300100,
+    "duration_ms": 300.0,
+    "start": {
+      "source": "first_game_frame_begin",
+      "cycle": 100
+    },
+    "end": {
+      "source": "last_game_frame_end",
+      "cycle": 300100
+    }
+  },
+  "windows": [
+    {
+      "start_cycle": 100,
+      "end_cycle": 200100,
+      "window": "100:200100",
+      "duration_ms": 200.0,
+      "frames": [
+        0
+      ],
+      "includes_following_frame": true,
+      "reasons": [
+        {
+          "kind": "regime_representative",
+          "regime": 0,
+          "frame": 0,
+          "frame_ms": 100.0,
+          "regime_median_ms": 100.0
+        },
+        {
+          "kind": "worst_frame",
+          "frame": 0,
+          "frame_ms": 100.0
+        },
+        {
+          "kind": "near_p95",
+          "frame": 0,
+          "frame_ms": 100.0,
+          "p95_ms": 100.0
+        }
+      ]
+    }
+  ],
+  "files": {
+    "digest": {
+      "path": "digest.json",
+      "bytes": 3270,
+      "fingerprint": "fnv1a64:70ba8580b09c680d",
+      "schema": "utrace-digest",
+      "schema_version": 1
+    },
+    "slice": {
+      "path": "slice.utrace",
+      "bytes": 598,
+      "fingerprint": "fnv1a64:1ae475c6132daf63",
+      "packet_compression": "none"
+    }
+  },
+  "slice": {
+    "kept_windows": [
+      {
+        "start_cycle": 100,
+        "end_cycle": 200100
+      }
+    ],
+    "kept_ms": 200.0,
+    "events_kept": 1,
+    "events_dropped": 0,
+    "cpu": {
+      "scopes_kept": 2,
+      "scopes_dropped": 1,
+      "open_scopes_kept": 0,
+      "open_scopes_dropped": 0,
+      "unmatched_leaves_dropped": 0,
+      "records_in": 6,
+      "records_kept": 4,
+      "batches_in": 1,
+      "batches_out": 1,
+      "coroutine_threads_kept_whole": 0,
+      "source_rebases": 0,
+      "rebased_scopes_not_preserved": 0,
+      "reencode_mismatches": 0,
+      "metadata_records_kept": 0,
+      "metadata_records_dropped": 0,
+      "metadata_records_moved_to_front": 0,
+      "metadata_ids_redefined": 0,
+      "metadata_scopes_unresolved_in_source": 0
+    },
+    "transport_events_dropped": 0,
+    "unwrapped_scope_events_kept": 0,
+    "gpu_zero_timestamps_dropped": 0,
+    "fallback_event_types": [],
+    "not_preserved": [
+      "provider totals (scope counts, counter histories, log counts, metadata-stack save/restore context) describe only the kept windows"
+    ]
+  }
+}
