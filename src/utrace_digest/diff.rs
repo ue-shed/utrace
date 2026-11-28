@@ -215,8 +215,12 @@ pub struct FrameTimeChange {
     pub p50_delta_ms: f64,
     pub p99_delta_ms: f64,
     pub p99_delta_fraction: f64,
-    /// `MATERIALITY_RULE` applied to p99.
+    /// `MATERIALITY_RULE` applied to p99: the contract's verdict.
     pub material: bool,
+    /// The same rule applied to the mean and the median. p99 of a short run
+    /// is close to its worst frame, so a run can shift without moving it.
+    pub mean_material: bool,
+    pub p50_material: bool,
     pub rule: &'static str,
 }
 
@@ -370,6 +374,8 @@ pub fn diff_digests(baseline: &[u8], candidate: &[u8]) -> Result<DigestDiff, Dif
                     0.0
                 },
                 material: is_material(baseline.p99_ms, candidate.p99_ms),
+                mean_material: is_material(baseline.mean_ms, candidate.mean_ms),
+                p50_material: is_material(baseline.p50_ms, candidate.p50_ms),
                 rule: MATERIALITY_RULE,
             })
         }
@@ -591,9 +597,15 @@ pub fn render_diff_text(diff: &DigestDiff) -> String {
                 frame.p99_delta_ms,
                 frame.p99_delta_fraction * 100.0
             );
+            let also = match (frame.mean_material, frame.p50_material) {
+                (true, true) => "; mean and p50 moved materially",
+                (true, false) => "; mean moved materially",
+                (false, true) => "; p50 moved materially",
+                (false, false) => "",
+            };
             let _ = writeln!(
                 out,
-                "verdict: {} ({})",
+                "verdict: {}{also} ({})",
                 if frame.material {
                     "p99 moved materially"
                 } else {
@@ -678,7 +690,7 @@ mod tests {
         let bytes = digest(100.0, &[("Tick", 10, 600.0), ("Physics", 50, 400.0)], 2);
         let diff = diff_digests(&bytes, &bytes).unwrap();
         let frame = diff.frame_time.as_ref().unwrap();
-        assert!(!frame.material);
+        assert!(!frame.material && !frame.mean_material && !frame.p50_material);
         assert_eq!(frame.p99_delta_ms, 0.0);
         let attribution = diff.comparison.attribution.as_ref().unwrap();
         assert!(attribution.scopes.is_empty());
@@ -692,7 +704,7 @@ mod tests {
             NotComparable::UnnamedThread { thread, .. } if thread == "thread 7"
         )));
         let text = render_diff_text(&diff);
-        assert!(text.contains("no material p99 change"), "{text}");
+        assert!(text.contains("verdict: no material p99 change ("), "{text}");
     }
 
     #[test]
@@ -709,7 +721,7 @@ mod tests {
         );
         let diff = diff_digests(&base, &cand).unwrap();
         let frame = diff.frame_time.as_ref().unwrap();
-        assert!(frame.material);
+        assert!(frame.material && frame.mean_material && frame.p50_material);
         assert_eq!(frame.p99_delta_ms, 30.0);
         let attribution = diff.comparison.attribution.as_ref().unwrap();
         assert_eq!(attribution.thread, "GameThread");

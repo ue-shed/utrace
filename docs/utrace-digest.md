@@ -324,14 +324,18 @@ baseline, candidate   source_fingerprint, build, frames, duration_ms
 range_start, range_end   the range rule both digests used, e.g. bookmark "Measuring"
 compared       whole_range
 frame_time     baseline, candidate (FrameStats), mean_delta_ms, p50_delta_ms,
-               p99_delta_ms, p99_delta_fraction, material, rule
+               p99_delta_ms, p99_delta_fraction, material, mean_material,
+               p50_material, rule
 comparison     a span comparison over the whole ranges (see above)
 notes[]
 ```
 
 - `frame_time.material` applies the comparison contract's rule to p99: at
   least 0.5 ms and at least 5% of the baseline. It is a materiality rule, not a
-  significance test.
+  significance test. `mean_material` and `p50_material` apply the same rule to
+  the mean and the median, because p99 of a short run is close to its worst
+  frame and a run can shift without moving it. The text verdict names each
+  statistic that moved.
 - Whole ranges are compared. Regimes are detected per run and do not line up
   across runs, so regime N of one run is never matched with regime N of the
   other.
