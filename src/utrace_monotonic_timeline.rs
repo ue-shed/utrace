@@ -17,6 +17,8 @@ use crate::utrace_timer_stats::{
     MAX_TIMER_STATS_ROWS, TimerStatsAccumulator,
 };
 
+pub(crate) mod persist;
+
 const PAGE_ENTRIES: usize = 8_192;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum CpuTimerRef {
@@ -446,7 +448,7 @@ struct OpenScope {
 }
 
 #[derive(Clone, Debug)]
-struct Page {
+pub(crate) struct Page {
     begin_cycle: u64,
     end_cycle: u64,
     initial_stack: Vec<OpenScope>,

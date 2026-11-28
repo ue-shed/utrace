@@ -314,11 +314,31 @@ impl ProgressiveDashboardSession {
         ),
         TraceError,
     > {
+        self.finish_with_monotonic_timeline_index_observed(phase_complete, &mut |_, _| Ok(()))
+    }
+
+    /// As [`Self::finish_with_inventory_and_monotonic_timeline_index_profiled`],
+    /// letting the caller read the decoded streams before the provider pass
+    /// consumes them (the trace index collects bookmarks and logs here).
+    pub(crate) fn finish_with_monotonic_timeline_index_observed(
+        self,
+        phase_complete: &mut dyn FnMut(ProgressiveFinishPhase),
+        observe_streams: &mut dyn FnMut(&TraceHeader, &DecodedStreams) -> Result<(), TraceError>,
+    ) -> Result<
+        (
+            TraceDashboard,
+            TraceInventory,
+            crate::utrace::CpuMonotonicTimelineIndex,
+            GpuTimelineMemoryIndex,
+        ),
+        TraceError,
+    > {
         let options = self.options;
         let source_identity = self.source_fingerprint.finish();
         let frame_timing = self.frame_timing_dashboard();
         let (header, decoded, inventory_observations, progressive_cpu_timeline) =
             self.finish_decoding()?;
+        observe_streams(&header, &decoded)?;
         phase_complete(ProgressiveFinishPhase::TransportFinalize);
         let inventory = inventory_from_observations(header.clone(), inventory_observations)?;
         phase_complete(ProgressiveFinishPhase::Inventory);

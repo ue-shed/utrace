@@ -1,0 +1,207 @@
+//! `uasset utrace index` end to end on a committed tiny trace.
+#![cfg(feature = "utrace")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+const COMPARISON_WORK: &str = include_str!("fixtures/tiny/comparison-work.utrace.hex");
+
+fn fixture_bytes(hex: &str) -> Vec<u8> {
+    let digits = hex
+        .lines()
+        .flat_map(|line| line.split_once('#').map_or(line, |(hex, _)| hex).chars())
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_digit(16).expect("hex digit") as u8)
+        .collect::<Vec<_>>();
+    digits
+        .chunks_exact(2)
+        .map(|pair| (pair[0] << 4) | pair[1])
+        .collect()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("utrace-index-cli-{}-{}", std::process::id(), name));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+fn uasset(arguments: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_uasset"))
+        .args(arguments)
+        .output()
+        .expect("uasset runs");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn json(arguments: &[&str]) -> Value {
+    let (code, stdout, stderr) = uasset(arguments);
+    assert_eq!(code, 0, "{arguments:?}: {stderr}");
+    serde_json::from_str(&stdout).expect("JSON output")
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn builds_queries_and_detects_stale_or_damaged_indexes() {
+    let directory = scratch("roundtrip");
+    let trace = directory.join("work.utrace");
+    std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
+    let trace_arg = path(&trace);
+
+    let built = json(&["utrace", "index", "build", trace_arg, "--format", "json"]);
+    assert_eq!(built["result"]["completed_scope_count"], 3);
+    assert_eq!(built["result"]["dashboard_interval_count"], 3);
+    let index = directory.join("work.utrace.utidx");
+    assert!(index.is_file());
+
+    let info = json(&["utrace", "index", "info", trace_arg, "--format", "json"]);
+    assert_eq!(info["result"]["experimental"], true);
+    assert_eq!(info["source_check"]["mode"], "sampled");
+    assert_eq!(info["io"]["query"]["requests"], 0);
+
+    let frame = json(&[
+        "utrace",
+        "index",
+        "intervals",
+        trace_arg,
+        "--frame",
+        "1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(frame["result"]["interval_count"], 1);
+    assert_eq!(frame["result"]["intervals"][0]["name"], "Work");
+
+    let instances = json(&[
+        "utrace",
+        "index",
+        "instances",
+        trace_arg,
+        "--scope",
+        "Work",
+        "--limit",
+        "2",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(instances["result"]["instance_count"], 3);
+    assert_eq!(instances["result"]["truncated"], true);
+    assert_eq!(
+        instances["result"]["instances"].as_array().unwrap().len(),
+        2
+    );
+
+    let callers = json(&[
+        "utrace",
+        "index",
+        "callers",
+        path(&index),
+        "--scope",
+        "Work",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(callers["result"]["instance_count"], 3);
+
+    let tree = json(&[
+        "utrace",
+        "index",
+        "tree",
+        trace_arg,
+        "--longest-frame",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(tree["result"]["thread_name"], "GameThread");
+    assert_eq!(tree["result"]["roots"][0]["name"], "Work");
+
+    let timers = json(&[
+        "utrace",
+        "index",
+        "timers",
+        trace_arg,
+        "--start-ms",
+        "0",
+        "--end-ms",
+        "1000",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(timers["result"]["interval_count"], 3);
+
+    let (code, stdout, _) = uasset(&["utrace", "index", "verify", trace_arg, "--scope", "Work"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("PASSED"));
+
+    // Changing the trace makes every query fail with exit code 8.
+    let mut changed = fixture_bytes(COMPARISON_WORK);
+    changed[100] ^= 1;
+    std::fs::write(&trace, &changed).unwrap();
+    let (code, _, stderr) = uasset(&["utrace", "index", "frames", trace_arg, "--format", "json"]);
+    assert_eq!(code, 8, "{stderr}");
+    let error: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(error["kind"], "stale");
+    // The index alone still answers when no source check is wanted.
+    let (code, _, _) = uasset(&[
+        "utrace",
+        "index",
+        "frames",
+        path(&index),
+        "--source-check",
+        "none",
+    ]);
+    assert_eq!(code, 0);
+
+    // A damaged index fails cleanly.
+    let mut damaged = std::fs::read(&index).unwrap();
+    let length = damaged.len();
+    damaged.truncate(length - 5);
+    std::fs::write(&index, &damaged).unwrap();
+    let (code, _, stderr) = uasset(&[
+        "utrace",
+        "index",
+        "info",
+        path(&index),
+        "--source-check",
+        "none",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn rejects_incomplete_index_commands() {
+    for (arguments, message) in [
+        (vec!["utrace", "index"], "requires a command"),
+        (
+            vec!["utrace", "index", "intervals", "x.utrace"],
+            "requires a range",
+        ),
+        (
+            vec!["utrace", "index", "instances", "x.utrace"],
+            "requires --scope",
+        ),
+        (
+            vec!["utrace", "index", "timers", "x", "--start-cycle", "1"],
+            "give both",
+        ),
+    ] {
+        let (code, _, stderr) = uasset(&arguments);
+        assert_eq!(code, 64, "{arguments:?}");
+        assert!(stderr.contains(message), "{arguments:?}: {stderr}");
+    }
+    let (code, stdout, _) = uasset(&["utrace", "index", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("EXPERIMENTAL"));
+}

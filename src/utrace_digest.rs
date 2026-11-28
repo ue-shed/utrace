@@ -331,6 +331,46 @@ fn thread_labels(
     labels
 }
 
+/// Individually timestamped annotations for the experimental trace index.
+pub(crate) struct TimestampedAnnotations {
+    /// `(cycle, rendered message)` in dispatch order.
+    pub(crate) bookmarks: Vec<(u64, String)>,
+    pub(crate) bookmarks_dropped: u64,
+    /// `(cycle, log point)` in dispatch order.
+    pub(crate) log_messages: Vec<(u64, u64)>,
+    pub(crate) log_messages_dropped: u64,
+    /// `(log point, category, verbosity, format string)`.
+    pub(crate) log_points: Vec<(u64, String, crate::utrace::LogVerbosity, String)>,
+}
+
+/// Collect bookmarks and log messages with the digest's annotation pre-pass.
+pub(crate) fn timestamped_annotations(
+    header: &crate::utrace::TraceHeader,
+    decoded: &crate::utrace::DecodedStreams,
+) -> Result<TimestampedAnnotations, TraceError> {
+    let events = read_event_registry(header, &decoded.streams)?;
+    let annotations = annotations::collect(header, decoded, &events)?;
+    Ok(TimestampedAnnotations {
+        bookmarks: annotations
+            .bookmarks
+            .into_iter()
+            .map(|bookmark| (bookmark.cycle, bookmark.message))
+            .collect(),
+        bookmarks_dropped: annotations.bookmarks_dropped,
+        log_messages: annotations
+            .log_messages
+            .into_iter()
+            .map(|message| (message.cycle, message.log_point))
+            .collect(),
+        log_messages_dropped: annotations.log_messages_dropped,
+        log_points: annotations
+            .log_points
+            .into_iter()
+            .map(|(point, spec)| (point, spec.category, spec.verbosity, spec.format))
+            .collect(),
+    })
+}
+
 /// Build a digest from a complete in-memory capture.
 pub fn digest(source: &[u8], options: &DigestOptions) -> Result<TraceDigest, DigestError> {
     let mut session = crate::utrace_session::DashboardSession::new(DashboardOptions::default());
