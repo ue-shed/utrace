@@ -22,7 +22,19 @@ cargo run -- utrace timeline index Trace.utrace --output Trace.utix --format jso
 cargo run -- utrace timeline query Trace.utix --format json
 cargo run -- utrace coverage Trace.utrace --format json
 cargo run -- utrace html Trace.utrace --output Trace.html
+cargo run -- utrace slice Trace.utrace --output Slice.utrace --window <start_cycle>:<end_cycle> [--window ...] --format json
 ```
+
+`utrace slice` writes a much smaller `.utrace` that keeps full detail only for
+the given half-open cycle windows. CPU scopes, GPU breadcrumbs and work,
+regions, frames and scope-timed events are kept whole when their interval
+overlaps a window, timed points when their timestamp is inside one, and
+definitions always; the slice opens with every command above and in the
+browser. The JSON report lists what was kept, dropped, or not preserved.
+`--packet-compression lz4` writes LZ4 packets; the default plain packets
+compress better with gzip or zstd. The exhaustive real-capture check is
+`tests/utrace_slice_equivalence.rs` (set `UTRACE_SLICE_CAPTURE`, run with
+`--ignored`).
 
 Run the native checks with:
 
