@@ -1,16 +1,16 @@
 {
   "name": "@ue-shed/utrace-parser-wasm",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Browser and Node.js WebAssembly parser for Unreal Engine UTrace captures",
-  "homepage": "https://github.com/ue-shed/ue-shed-utrace#readme",
+  "homepage": "https://github.com/ue-shed/utrace#readme",
   "bugs": {
-    "url": "https://github.com/ue-shed/ue-shed-utrace/issues"
+    "url": "https://github.com/ue-shed/utrace/issues"
   },
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ue-shed/ue-shed-utrace.git",
+    "url": "git+https://github.com/ue-shed/utrace.git",
     "directory": "packages/utrace-parser-wasm"
   },
   "keywords": [

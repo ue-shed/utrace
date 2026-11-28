@@ -5059,7 +5059,7 @@ fn read_dashboard_events(
     decoded
         .cpu
         .threads
-        .sort_by(|left, right| right.total_cycles.cmp(&left.total_cycles));
+        .sort_by_key(|thread| std::cmp::Reverse(thread.total_cycles));
     let mut gpu_frames = gpu_frame_summaries(&gpu_queues);
     decoded.frame_correlation = frame_correlation_dashboard(
         &cpu_metadata_rendered_totals,
@@ -7144,7 +7144,7 @@ impl IoStoreState {
                 status: request.status,
             })
             .collect::<Vec<_>>();
-        request_samples.sort_by(|left, right| left.create_cycle.cmp(&right.create_cycle));
+        request_samples.sort_by_key(|left| left.create_cycle);
         request_samples.truncate(40);
 
         IoStoreDashboard {
@@ -8668,11 +8668,8 @@ fn render_log_sample(format_string: &str, args: &[String]) -> Option<String> {
     }
     let mut rendered = format_string.to_owned();
     for arg in args {
-        if let Some(index) = rendered.find("%s") {
-            rendered.replace_range(index..index + 2, arg);
-        } else {
-            return None;
-        }
+        let index = rendered.find("%s")?;
+        rendered.replace_range(index..index + 2, arg);
     }
     Some(rendered)
 }

@@ -286,11 +286,8 @@ fn render_percent_s(format: &str, args: &[String]) -> Option<String> {
     }
     let mut rendered = format.to_owned();
     for arg in args {
-        if let Some(index) = rendered.find("%s") {
-            rendered.replace_range(index..index + 2, arg);
-        } else {
-            return None;
-        }
+        let index = rendered.find("%s")?;
+        rendered.replace_range(index..index + 2, arg);
     }
     Some(rendered)
 }

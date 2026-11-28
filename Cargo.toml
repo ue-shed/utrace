@@ -1,11 +1,11 @@
 [package]
 name = "utrace-parser"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Read-only parser for Unreal Engine UTrace captures"
 license = "MIT"
-repository = "https://github.com/ue-shed/ue-shed-utrace"
+repository = "https://github.com/ue-shed/utrace"
 
 [lib]
 name = "utrace_parser"
