@@ -519,8 +519,7 @@ pub(crate) fn decode_trailer(bytes: &[u8], file_len: u64) -> Result<Trailer, Ind
         return Err(IndexError::UnsupportedVersion(version));
     }
     let manifest_end = manifest_offset.checked_add(u64::from(manifest_len));
-    if manifest_len > MAX_MANIFEST_BYTES
-        || manifest_len < 8
+    if !(8..=MAX_MANIFEST_BYTES).contains(&manifest_len)
         || manifest_offset < HEADER_LEN
         || manifest_end.is_none_or(|end| end > file_len - TRAILER_LEN as u64)
     {

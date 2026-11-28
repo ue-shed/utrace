@@ -410,6 +410,8 @@ pub(crate) struct DigestTransport<'a> {
 }
 
 /// Build a digest from already decoded streams (the trace index embeds one).
+// The body predates the borrowed transport and is kept unchanged.
+#[allow(clippy::needless_borrow)]
 pub(crate) fn digest_from_parts(
     transport: &DigestTransport<'_>,
     options: &DigestOptions,
