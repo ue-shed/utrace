@@ -24,6 +24,10 @@ env:
   FEATURES: utrace-parallel,utrace-symbols
   # Empty on pull requests: build only, attach nothing.
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+  # The commit to build. A manual run names the tag as refs/tags/<tag>, because
+  # checkout prefers a branch over a tag with the same short name; a tag push
+  # and a pull request build their event commit.
+  SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
 jobs:
   build:
@@ -45,7 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG || github.sha }}
+          ref: ${{ env.SOURCE_REF }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -104,16 +108,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ env.SOURCE_REF }}
 
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-
-      - name: Checksums
-        working-directory: dist
-        run: sha256sum uasset-* > SHA256SUMS && cat SHA256SUMS
 
       - name: Create a draft release if there is none
         run: |
@@ -129,5 +129,26 @@ jobs:
             gh release create "$RELEASE_TAG" --draft --verify-tag --title "utrace-parser $version" --notes-file notes.md
           fi
 
-      - name: Upload
-        run: gh release upload "$RELEASE_TAG" dist/* --clobber
+      # An archive the release already has is never replaced, so a rerun or a
+      # backfill of an older release keeps the published bytes: it uploads only
+      # the missing archives and checksums whatever the release then holds.
+      - name: Upload missing archives
+        run: |
+          existing=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name')
+          for file in dist/uasset-*; do
+            name=$(basename "$file")
+            if grep -qxF "$name" <<< "$existing"; then
+              echo "keeping the published $name"
+              rm "$file"
+              gh release download "$RELEASE_TAG" --pattern "$name" --dir dist
+            else
+              gh release upload "$RELEASE_TAG" "$file"
+            fi
+          done
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum uasset-* > SHA256SUMS && cat SHA256SUMS
+
+      - name: Upload checksums
+        run: gh release upload "$RELEASE_TAG" dist/SHA256SUMS --clobber

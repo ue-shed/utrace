@@ -14,12 +14,17 @@ The command-line tool is `uasset`.
 
 - **Prebuilt:** download the archive for your platform from
   [Releases](https://github.com/ue-shed/utrace/releases) (Windows x64, Linux
-  x64 and arm64, macOS arm64 and x64) and check it against `SHA256SUMS`.
-- **From source** (Rust 1.85 or later):
+  x64 and arm64, macOS arm64 and x64) and check it against `SHA256SUMS`. The
+  Linux builds need glibc 2.34 or later; on older or musl-based systems,
+  install from source.
+- **From source** (Rust 1.88 or later):
 
   ```text
-  cargo install --git https://github.com/ue-shed/utrace --tag v0.4.0 --bin uasset --features utrace-parallel,utrace-symbols
+  cargo install --locked --git https://github.com/ue-shed/utrace --tag v0.4.0 --bin uasset --features utrace-parallel,utrace-symbols utrace-parser
   ```
+
+  The package name at the end is needed because the repository also holds a
+  fuzzing package.
 
 To use the library from Rust, depend on a tag. The crate is not on crates.io
 because it depends on `uasset-parser` from git:
