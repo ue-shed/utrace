@@ -314,6 +314,79 @@ impl ProgressiveDashboardSession {
         ),
         TraceError,
     > {
+        let finished = self.finish_monotonic(
+            phase_complete,
+            false,
+            None::<
+                fn(
+                    &TraceHeader,
+                    &DecodedStreams,
+                    &FrameTimingDashboard,
+                    crate::utrace_timeline::SourceIdentity,
+                ),
+            >,
+        )?;
+        Ok((finished.0, finished.1, finished.2, finished.3))
+    }
+
+    /// Finish for the trace index: every GPU interval is kept, and `observe`
+    /// reads the decoded streams, frame timings and source identity on a
+    /// second thread while
+    /// the dashboard pass runs (bookmarks, logs and the digest).
+    pub(crate) fn finish_for_trace_index<R: Send>(
+        self,
+        observe: impl FnOnce(
+            &TraceHeader,
+            &DecodedStreams,
+            &FrameTimingDashboard,
+            crate::utrace_timeline::SourceIdentity,
+        ) -> R
+        + Send,
+    ) -> Result<
+        (
+            TraceDashboard,
+            TraceInventory,
+            crate::utrace::CpuMonotonicTimelineIndex,
+            GpuTimelineMemoryIndex,
+            R,
+        ),
+        TraceError,
+    > {
+        let (dashboard, inventory, timeline, gpu, observed) =
+            self.finish_monotonic(&mut |_| {}, true, Some(observe))?;
+        Ok((
+            dashboard,
+            inventory,
+            timeline,
+            gpu,
+            observed.expect("observer was supplied"),
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_monotonic<R: Send>(
+        self,
+        phase_complete: &mut dyn FnMut(ProgressiveFinishPhase),
+        gpu_capture_all: bool,
+        observe: Option<
+            impl FnOnce(
+                &TraceHeader,
+                &DecodedStreams,
+                &FrameTimingDashboard,
+                crate::utrace_timeline::SourceIdentity,
+            ) -> R
+            + Send,
+        >,
+    ) -> Result<
+        (
+            TraceDashboard,
+            TraceInventory,
+            crate::utrace::CpuMonotonicTimelineIndex,
+            GpuTimelineMemoryIndex,
+            Option<R>,
+        ),
+        TraceError,
+    > {
         let options = self.options;
         let source_identity = self.source_fingerprint.finish();
         let frame_timing = self.frame_timing_dashboard();
@@ -322,24 +395,46 @@ impl ProgressiveDashboardSession {
         phase_complete(ProgressiveFinishPhase::TransportFinalize);
         let inventory = inventory_from_observations(header.clone(), inventory_observations)?;
         phase_complete(ProgressiveFinishPhase::Inventory);
-        let (mut dashboard, timeline_index, gpu_timeline_index) =
+        let timeline_build = progressive_cpu_timeline.ok_or_else(|| {
+            TraceError::new(
+                TraceErrorKind::MalformedData,
+                0,
+                "TimelineIndex",
+                "CPU timeline was not enabled for this session",
+            )
+        })?;
+        let dashboard_pass = |header: TraceHeader| {
             crate::utrace::dashboard_from_decoded_with_monotonic_timeline_index_profiled(
                 header,
-                decoded,
+                &decoded,
                 options,
                 source_identity,
-                progressive_cpu_timeline.ok_or_else(|| {
-                    TraceError::new(
-                        TraceErrorKind::MalformedData,
-                        0,
-                        "TimelineIndex",
-                        "CPU timeline was not enabled for this session",
-                    )
-                })?,
+                timeline_build,
+                gpu_capture_all,
                 phase_complete,
-            )?;
+            )
+        };
+        let (dashboard, observed) = match observe {
+            None => (dashboard_pass(header)?, None),
+            Some(observe) => std::thread::scope(|scope| {
+                let observer =
+                    scope.spawn(|| observe(&header, &decoded, &frame_timing, source_identity));
+                let dashboard = dashboard_pass(header.clone());
+                let observed = observer
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                dashboard.map(|dashboard| (dashboard, Some(observed)))
+            })?,
+        };
+        let (mut dashboard, timeline_index, gpu_timeline_index) = dashboard;
         dashboard.frame_timing = Some(frame_timing);
-        Ok((dashboard, inventory, timeline_index, gpu_timeline_index))
+        Ok((
+            dashboard,
+            inventory,
+            timeline_index,
+            gpu_timeline_index,
+            observed,
+        ))
     }
 
     #[must_use]

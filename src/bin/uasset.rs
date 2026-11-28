@@ -29,6 +29,10 @@ use utrace_parser::utrace::{
     TraceInventory,
 };
 
+#[cfg(feature = "utrace")]
+#[path = "uasset/index_cli.rs"]
+mod index_cli;
+
 const SCHEMA_VERSION: u32 = 6;
 #[cfg(feature = "utrace")]
 const UTRACE_SCHEMA_VERSION: u32 = 2;
@@ -124,6 +128,8 @@ enum UtraceCommand {
     Diff(diff_cli::DiffCommand),
     Slice(SliceCommandOptions),
     Bundle(BundleCommand),
+    #[cfg(feature = "utrace")]
+    Index(index_cli::IndexCommand),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -242,6 +248,10 @@ impl Command {
                 arguments.collect(),
             )?))),
             Some("bundle") => Ok(Self::Utrace(UtraceCommand::Bundle(parse_utrace_bundle(
+                arguments.collect(),
+            )?))),
+            #[cfg(feature = "utrace")]
+            Some("index") => Ok(Self::Utrace(UtraceCommand::Index(index_cli::parse(
                 arguments.collect(),
             )?))),
             Some(command) => Err(format!("unknown utrace command {command:?}")),
@@ -920,6 +930,7 @@ fn run_utrace(command: UtraceCommand) -> u8 {
         UtraceCommand::Slice(options) => slice_utrace(&options),
         UtraceCommand::Bundle(BundleCommand::Run(options)) => bundle_utrace(&options),
         UtraceCommand::Bundle(BundleCommand::Help) => write_stdout(UTRACE_BUNDLE_HELP.as_bytes()),
+        UtraceCommand::Index(command) => index_cli::run(command),
     }
 }
 
@@ -4592,6 +4603,7 @@ Usage:
   uasset utrace diff <baseline-digest> <candidate-digest> [--format text|json]
   uasset utrace slice <path|-> --output <file> --window <start_cycle>:<end_cycle>... [--packet-compression none|lz4] [--format text|json]
   uasset utrace bundle <path|-> --output <dir> [digest range and table options] [--packet-compression none|lz4] [--format text|json]
+  uasset utrace index <build|info|frames|intervals|timers|instances|callers|tree|bookmarks|logs|verify> ...  (experimental; see `uasset utrace index --help`)
   uasset help
   uasset version
 

@@ -43,7 +43,7 @@ pub use findings::{
 };
 pub use model::*;
 pub use scopes::ScopeClass;
-pub use text::render_text;
+pub use text::{render_findings_text, render_text};
 
 use crate::utrace::{DashboardOptions, TraceError, read_event_registry, stream_cpu_scope_events};
 use crate::utrace_progress::ProgressiveFrameTiming;
@@ -349,6 +349,58 @@ fn thread_labels(
     labels
 }
 
+/// Individually timestamped annotations for the experimental trace index.
+pub(crate) struct TimestampedAnnotations {
+    /// `(cycle, rendered message)` in dispatch order.
+    pub(crate) bookmarks: Vec<(u64, String)>,
+    pub(crate) bookmarks_dropped: u64,
+    /// `(cycle, log point, message rendered with its arguments)`.
+    pub(crate) log_messages: Vec<(u64, u64, String)>,
+    pub(crate) log_messages_dropped: u64,
+    /// `(log point, category, verbosity, format string)`.
+    pub(crate) log_points: Vec<(u64, String, crate::utrace::LogVerbosity, String)>,
+}
+
+/// Collect bookmarks and log messages with the digest's annotation pre-pass.
+pub(crate) fn timestamped_annotations(
+    header: &crate::utrace::TraceHeader,
+    decoded: &crate::utrace::DecodedStreams,
+) -> Result<TimestampedAnnotations, TraceError> {
+    let events = read_event_registry(header, &decoded.streams)?;
+    let annotations = annotations::collect(header, decoded, &events)?;
+    Ok(TimestampedAnnotations {
+        bookmarks: annotations
+            .bookmarks
+            .into_iter()
+            .map(|bookmark| (bookmark.cycle, bookmark.message))
+            .collect(),
+        bookmarks_dropped: annotations.bookmarks_dropped,
+        log_messages: annotations
+            .log_messages
+            .into_iter()
+            .map(|message| {
+                let format = annotations
+                    .log_points
+                    .get(&message.log_point)
+                    .map_or("", |point| point.format.as_str());
+                let rendered = message
+                    .format_args
+                    .and_then(|args| {
+                        crate::utrace_format_args::render_format_message(format, &args)
+                    })
+                    .unwrap_or_else(|| format.to_owned());
+                (message.cycle, message.log_point, rendered)
+            })
+            .collect(),
+        log_messages_dropped: annotations.log_messages_dropped,
+        log_points: annotations
+            .log_points
+            .into_iter()
+            .map(|(point, spec)| (point, spec.category, spec.verbosity, spec.format))
+            .collect(),
+    })
+}
+
 /// Build a digest from a complete in-memory capture.
 pub fn digest(source: &[u8], options: &DigestOptions) -> Result<TraceDigest, DigestError> {
     let mut session = crate::utrace_session::DashboardSession::new(DashboardOptions::default());
@@ -356,7 +408,33 @@ pub fn digest(source: &[u8], options: &DigestOptions) -> Result<TraceDigest, Dig
         session.push_chunk(chunk)?;
     }
     let transport = session.finish_transport()?;
-    let events = read_event_registry(&transport.header, &transport.decoded.streams)?;
+    digest_from_parts(
+        &DigestTransport {
+            header: &transport.header,
+            decoded: &transport.decoded,
+            frame_timing: &transport.frame_timing,
+            source_identity: transport.source_identity,
+        },
+        options,
+    )
+}
+
+/// Borrowed transport a digest is computed from.
+pub(crate) struct DigestTransport<'a> {
+    pub(crate) header: &'a crate::utrace::TraceHeader,
+    pub(crate) decoded: &'a crate::utrace::DecodedStreams,
+    pub(crate) frame_timing: &'a crate::utrace_progress::FrameTimingDashboard,
+    pub(crate) source_identity: crate::utrace_timeline::SourceIdentity,
+}
+
+/// Build a digest from already decoded streams (the trace index embeds one).
+// The body predates the borrowed transport and is kept unchanged.
+#[allow(clippy::needless_borrow)]
+pub(crate) fn digest_from_parts(
+    transport: &DigestTransport<'_>,
+    options: &DigestOptions,
+) -> Result<TraceDigest, DigestError> {
+    let events = read_event_registry(transport.header, &transport.decoded.streams)?;
     let mut annotations = annotations::collect(&transport.header, &transport.decoded, &events)?;
     let frequency = annotations
         .prologue

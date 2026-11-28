@@ -26,6 +26,8 @@ mod utrace_framing;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_gpu_timeline;
 #[cfg(feature = "utrace")]
+pub mod utrace_index;
+#[cfg(feature = "utrace")]
 pub(crate) mod utrace_memory;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_modules;

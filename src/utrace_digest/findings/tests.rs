@@ -224,6 +224,7 @@ impl Scenario {
             .map(|cycle| LogMessage {
                 cycle: *cycle,
                 log_point: LOG_POINT,
+                format_args: None,
             })
             .collect();
         // The same entry point the digest pass uses.

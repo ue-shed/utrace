@@ -1,0 +1,270 @@
+//! Requests, and a plan/supply session for callers that fetch bytes
+//! themselves (a browser over HTTP range requests or `File.slice`).
+//!
+//! [`IndexSession`] performs no I/O. [`IndexSession::run`] either finishes a
+//! request or returns the byte ranges it needs next; the caller fetches them,
+//! hands them to [`IndexSession::supply`], and calls `run` again with the same
+//! request. Each round advances one dependent stage (catalog and directory,
+//! then postings or blobs, then pages), and decoded catalogs stay cached for
+//! later requests, so typical requests finish in two to four rounds.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io;
+use std::rc::Rc;
+
+use serde::Serialize;
+
+use super::IndexError;
+use super::format::{Manifest, SectionKind};
+use super::model::{
+    BookmarksResult, ButterflyQuery, ButterflyResult, CallTreeQuery, CallTreeResult, CycleRange,
+    FrameRecord, GpuQuery, GpuRangeResult, InstanceQuery, InstancesResult, IntervalQuery,
+    LogsResult, OverviewResult,
+};
+use super::reader::TraceIndex;
+use super::source::{RangeSource, ReadStats};
+use crate::utrace::{CpuTimelineQueryResult, GpuTimelineDashboard};
+use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
+
+/// One question for an index.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum IndexRequest {
+    Manifest,
+    Frames,
+    Intervals(IntervalQuery),
+    Overview(IntervalQuery),
+    TimerStats(CpuTimerStatsQuery),
+    Instances(InstanceQuery),
+    Butterfly(ButterflyQuery),
+    CallTree(CallTreeQuery),
+    Bookmarks {
+        range: Option<CycleRange>,
+        limit: usize,
+    },
+    Logs {
+        range: Option<CycleRange>,
+        limit: usize,
+    },
+    GpuIntervals(GpuQuery),
+    GpuFrame {
+        frame_number: u32,
+        limit: usize,
+    },
+    /// An embedded JSON section: digest, dashboard or inventory.
+    Json(SectionKind),
+}
+
+/// The answer to an [`IndexRequest`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "result")]
+#[non_exhaustive]
+pub enum IndexResponse {
+    Manifest(Box<Manifest>),
+    Frames(Vec<FrameRecord>),
+    Intervals(CpuTimelineQueryResult),
+    Overview(OverviewResult),
+    TimerStats(CpuTimerStatsResult),
+    Instances(InstancesResult),
+    Butterfly(ButterflyResult),
+    CallTree(CallTreeResult),
+    Bookmarks(BookmarksResult),
+    Logs(LogsResult),
+    GpuIntervals(GpuRangeResult),
+    GpuFrame(GpuTimelineDashboard),
+    /// The section's JSON text; `None` when the index has no such section.
+    Json(Option<String>),
+}
+
+impl<S: RangeSource> TraceIndex<S> {
+    /// Answer one request, reading through this index's source.
+    pub fn execute(&self, request: &IndexRequest) -> Result<IndexResponse, IndexError> {
+        Ok(match request {
+            IndexRequest::Manifest => IndexResponse::Manifest(Box::new(self.manifest().clone())),
+            IndexRequest::Frames => IndexResponse::Frames(self.frames()?.to_vec()),
+            IndexRequest::Intervals(query) => IndexResponse::Intervals(self.intervals(query)?),
+            IndexRequest::Overview(query) => IndexResponse::Overview(self.overview(query)?),
+            IndexRequest::TimerStats(query) => IndexResponse::TimerStats(self.timer_stats(query)?),
+            IndexRequest::Instances(query) => IndexResponse::Instances(self.instances(query)?),
+            IndexRequest::Butterfly(query) => IndexResponse::Butterfly(self.butterfly(query)?),
+            IndexRequest::CallTree(query) => IndexResponse::CallTree(self.call_tree(query)?),
+            IndexRequest::Bookmarks { range, limit } => {
+                IndexResponse::Bookmarks(self.bookmarks(*range, *limit)?)
+            }
+            IndexRequest::Logs { range, limit } => IndexResponse::Logs(self.logs(*range, *limit)?),
+            IndexRequest::GpuIntervals(query) => {
+                IndexResponse::GpuIntervals(self.gpu_intervals(query)?)
+            }
+            IndexRequest::GpuFrame {
+                frame_number,
+                limit,
+            } => IndexResponse::GpuFrame(self.gpu_frame(*frame_number, *limit)?),
+            IndexRequest::Json(kind) => IndexResponse::Json(self.json_section(*kind)?),
+        })
+    }
+}
+
+/// A byte range a session needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ByteRange {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Progress of a session call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step<T> {
+    /// Fetch these ranges, supply them, and call again.
+    Need(Vec<ByteRange>),
+    Done(T),
+}
+
+#[derive(Default)]
+struct SupplyState {
+    len: u64,
+    /// Supplied bytes by start offset.
+    buffers: BTreeMap<u64, Vec<u8>>,
+    /// Ranges asked for but not supplied, from the failed read.
+    missing: Vec<(u64, usize)>,
+    stats: ReadStats,
+}
+
+impl SupplyState {
+    fn find(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let (start, bytes) = self.buffers.range(..=offset).next_back()?;
+        let from = usize::try_from(offset - start).ok()?;
+        let to = from.checked_add(len)?;
+        bytes.get(from..to).map(<[u8]>::to_vec)
+    }
+}
+
+/// A range source backed by supplied buffers. A read of anything not
+/// supplied records the missing ranges and fails with `WouldBlock`.
+#[derive(Clone)]
+struct SupplySource(Rc<RefCell<SupplyState>>);
+
+impl RangeSource for SupplySource {
+    fn len(&self) -> u64 {
+        self.0.borrow().len
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        Ok(self.read_ranges(&[(offset, len)])?.remove(0))
+    }
+
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> io::Result<Vec<Vec<u8>>> {
+        let mut state = self.0.borrow_mut();
+        let found = ranges
+            .iter()
+            .map(|&(offset, len)| state.find(offset, len))
+            .collect::<Vec<_>>();
+        if found.iter().any(Option::is_none) {
+            state.missing = ranges
+                .iter()
+                .zip(&found)
+                .filter(|(_, bytes)| bytes.is_none())
+                .map(|(range, _)| *range)
+                .collect();
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "index bytes not supplied yet",
+            ));
+        }
+        state.stats.requests += ranges.len() as u64;
+        state.stats.round_trips += 1;
+        state.stats.bytes += ranges.iter().map(|(_, len)| *len as u64).sum::<u64>();
+        Ok(found.into_iter().map(Option::unwrap_or_default).collect())
+    }
+}
+
+/// An index opened and queried with bytes the caller fetches.
+pub struct IndexSession {
+    state: Rc<RefCell<SupplyState>>,
+    index: Option<TraceIndex<SupplySource>>,
+}
+
+impl IndexSession {
+    /// A session over an index of `index_len` bytes.
+    #[must_use]
+    pub fn new(index_len: u64) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(SupplyState {
+                len: index_len,
+                ..SupplyState::default()
+            })),
+            index: None,
+        }
+    }
+
+    /// Hand over bytes starting at `offset` (normally one requested range).
+    pub fn supply(&mut self, offset: u64, bytes: Vec<u8>) {
+        self.state.borrow_mut().buffers.insert(offset, bytes);
+    }
+
+    /// Bytes served to the index so far, counted like `CountingSource`.
+    #[must_use]
+    pub fn stats(&self) -> ReadStats {
+        self.state.borrow().stats
+    }
+
+    /// Drop supplied bytes. Decoded catalogs stay cached.
+    pub fn release_buffers(&mut self) {
+        self.state.borrow_mut().buffers.clear();
+    }
+
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.index.as_ref().map(TraceIndex::manifest)
+    }
+
+    /// Turn a failed attempt into the ranges to fetch, or the real error.
+    fn pending(&self, error: IndexError) -> Result<Vec<ByteRange>, IndexError> {
+        let missing = std::mem::take(&mut self.state.borrow_mut().missing);
+        match error {
+            IndexError::Io(io) if io.kind() == io::ErrorKind::WouldBlock && !missing.is_empty() => {
+                Ok(missing
+                    .into_iter()
+                    .map(|(offset, len)| ByteRange {
+                        offset,
+                        len: len as u64,
+                    })
+                    .collect())
+            }
+            error => Err(error),
+        }
+    }
+
+    /// Read the trailer and manifest.
+    pub fn open(&mut self) -> Result<Step<()>, IndexError> {
+        if self.index.is_some() {
+            return Ok(Step::Done(()));
+        }
+        match TraceIndex::open(SupplySource(Rc::clone(&self.state))) {
+            Ok(index) => {
+                self.index = Some(index);
+                Ok(Step::Done(()))
+            }
+            Err(error) => Ok(Step::Need(self.pending(error)?)),
+        }
+    }
+
+    /// Advance `request` with the bytes supplied so far. Opens the index
+    /// first when needed. Supplied bytes are released when it finishes.
+    pub fn run(&mut self, request: &IndexRequest) -> Result<Step<IndexResponse>, IndexError> {
+        if let Step::Need(ranges) = self.open()? {
+            return Ok(Step::Need(ranges));
+        }
+        let attempt = self
+            .index
+            .as_ref()
+            .expect("index was opened")
+            .execute(request);
+        match attempt {
+            Ok(response) => {
+                self.release_buffers();
+                Ok(Step::Done(response))
+            }
+            Err(error) => Ok(Step::Need(self.pending(error)?)),
+        }
+    }
+}
