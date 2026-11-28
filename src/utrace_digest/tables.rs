@@ -2,10 +2,11 @@
 
 use rustc_hash::FxHashMap;
 
+use super::compare::{RowCoverage, ScopeValue, SpanSide, ThreadSide};
 use super::model::{
-    CallTreeDigest, CallTreeNode, CallTreeNodeKind, NamedTime, RowEvidence, ThreadNameSource,
-    ThreadRole, ThreadTimers, TimerRemainder, TimerRow, TimerTable, TreeEvidence, WorkerSection,
-    WorkerUtilisation,
+    ALL_WORKERS, CallTreeDigest, CallTreeNode, CallTreeNodeKind, NamedTime, RowEvidence, RowMode,
+    ThreadNameSource, ThreadRole, ThreadTimers, TimerRemainder, TimerRow, TimerTable, TreeEvidence,
+    WorkerRows, WorkerSection, WorkerUtilisation,
 };
 use super::scopes::{
     LOOKING_FOR_WORK_RULE, MAX_TREE_DEPTH, NameId, NameTable, NodeLabel, ROOT_NODE, ScopeAggregate,
@@ -29,6 +30,7 @@ pub(super) struct ReportContext<'a> {
     pub(super) frequency: u64,
     /// Row limit for game, render and RHI threads; other threads get half.
     pub(super) top_rows: usize,
+    pub(super) rows: RowMode,
     pub(super) tree_min_share: f64,
     /// Per segment; when `regimes` is false the single segment is the range.
     pub(super) segment_frames: &'a [usize],
@@ -38,8 +40,49 @@ pub(super) struct ReportContext<'a> {
     pub(super) regimes: bool,
 }
 
+/// Which rows a table emits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RowLimit {
+    /// Top N by self time plus top N by inclusive time.
+    TopN(usize),
+    /// Every scope whose self or inclusive time reaches `min_share` of the
+    /// span's duration.
+    AboveShare { min_share: f64, span_cycles: u64 },
+}
+
+impl ReportContext<'_> {
+    /// Row limit for a table of `role` (`None`: the all-workers table) over
+    /// a span of `span_cycles`. Per-worker tables stay top-N in every mode:
+    /// work moves between workers, so their rows are compared through the
+    /// all-workers table instead.
+    fn limit(&self, role: Option<ThreadRole>, span_cycles: u64) -> RowLimit {
+        let complete = match self.rows {
+            RowMode::Complete { min_share } => Some(min_share),
+            _ => None,
+        };
+        match (complete, role) {
+            (Some(min_share), role) if role != Some(ThreadRole::Worker) => RowLimit::AboveShare {
+                min_share,
+                span_cycles,
+            },
+            (_, None | Some(ThreadRole::Game | ThreadRole::Render | ThreadRole::Rhi)) => {
+                RowLimit::TopN(self.top_rows)
+            }
+            _ => RowLimit::TopN(self.top_rows.div_ceil(2)),
+        }
+    }
+
+    fn span_cycles(&self, span: Option<usize>) -> u64 {
+        span.map_or(self.range_cycles, |segment| self.segment_cycles[segment])
+    }
+
+    fn span_frames(&self, span: Option<usize>) -> usize {
+        span.map_or(self.range_frames, |segment| self.segment_frames[segment])
+    }
+}
+
 /// Rows of one thread over one span, before bounding.
-fn span_rows(
+pub(super) fn span_rows(
     thread: &ThreadAggregate,
     segments: usize,
     span: Option<usize>,
@@ -66,7 +109,7 @@ pub(super) fn timer_table(
     names: &NameTable,
     mut rows: Vec<(NameId, ScopeTotals)>,
     frames: usize,
-    top_rows: usize,
+    limit: RowLimit,
     frequency: u64,
 ) -> TimerTable {
     let mut table = TimerTable {
@@ -98,28 +141,49 @@ pub(super) fn timer_table(
     let by_name = |left: &(NameId, ScopeTotals), right: &(NameId, ScopeTotals)| {
         names.name(left.0).cmp(names.name(right.0))
     };
-    let mut keep = vec![false; rows.len()];
-    rows.sort_by(|left, right| {
-        right
-            .1
-            .inclusive
-            .cmp(&left.1.inclusive)
-            .then_with(|| by_name(left, right))
-    });
-    keep.iter_mut().take(top_rows).for_each(|slot| *slot = true);
-    let mut tagged = rows.into_iter().zip(keep).collect::<Vec<_>>();
-    tagged.sort_by(|(left, _), (right, _)| {
+    let by_self = |left: &(NameId, ScopeTotals), right: &(NameId, ScopeTotals)| {
         right
             .1
             .self_cycles
             .cmp(&left.1.self_cycles)
             .then_with(|| right.1.inclusive.cmp(&left.1.inclusive))
             .then_with(|| by_name(left, right))
-    });
-    tagged
-        .iter_mut()
-        .take(top_rows)
-        .for_each(|(_, keep)| *keep = true);
+    };
+    let mut threshold = None;
+    let tagged = match limit {
+        RowLimit::TopN(top_rows) => {
+            let mut keep = vec![false; rows.len()];
+            rows.sort_by(|left, right| {
+                right
+                    .1
+                    .inclusive
+                    .cmp(&left.1.inclusive)
+                    .then_with(|| by_name(left, right))
+            });
+            keep.iter_mut().take(top_rows).for_each(|slot| *slot = true);
+            let mut tagged = rows.into_iter().zip(keep).collect::<Vec<_>>();
+            tagged.sort_by(|(left, _), (right, _)| by_self(left, right));
+            tagged
+                .iter_mut()
+                .take(top_rows)
+                .for_each(|(_, keep)| *keep = true);
+            tagged
+        }
+        RowLimit::AboveShare {
+            min_share,
+            span_cycles,
+        } => {
+            let min_cycles = ((min_share * span_cycles as f64).ceil() as u64).max(1);
+            threshold = Some((min_share, min_cycles));
+            rows.sort_by(by_self);
+            rows.into_iter()
+                .map(|row| {
+                    let keep = row.1.self_cycles >= min_cycles || row.1.inclusive >= min_cycles;
+                    (row, keep)
+                })
+                .collect()
+        }
+    };
 
     let total = tagged.len();
     let mut remainder = TimerRemainder {
@@ -150,9 +214,17 @@ pub(super) fn timer_table(
     if remainder.rows > 0 {
         remainder.self_ms = cycles_to_ms(remainder_self as f64, frequency);
         remainder.self_ms_per_frame = per_frame_ms(remainder_self, frames, frequency);
-        table.evidence = RowEvidence::BoundedTopN {
-            emitted: table.rows.len(),
-            total,
+        table.evidence = match threshold {
+            Some((min_share, min_cycles)) => RowEvidence::CompleteAboveThreshold {
+                min_share,
+                min_ms: cycles_to_ms(min_cycles as f64, frequency),
+                emitted: table.rows.len(),
+                total,
+            },
+            None => RowEvidence::BoundedTopN {
+                emitted: table.rows.len(),
+                total,
+            },
         };
         table.remainder = Some(remainder);
     }
@@ -174,15 +246,11 @@ pub(super) fn thread_timers(
                 return None;
             }
             let label = &labels[thread_id];
-            let top_rows = match label.role {
-                ThreadRole::Game | ThreadRole::Render | ThreadRole::Rhi => context.top_rows,
-                _ => context.top_rows.div_ceil(2),
-            };
             let range = timer_table(
                 &aggregate.names,
                 range_rows,
                 context.range_frames,
-                top_rows,
+                context.limit(Some(label.role), context.range_cycles),
                 context.frequency,
             );
             let regimes = if context.regimes && segments > 1 {
@@ -192,7 +260,7 @@ pub(super) fn thread_timers(
                             &aggregate.names,
                             span_rows(thread, segments, Some(segment)),
                             context.segment_frames[segment],
-                            top_rows,
+                            context.limit(Some(label.role), context.segment_cycles[segment]),
                             context.frequency,
                         )
                     })
@@ -376,10 +444,30 @@ pub(super) fn workers(
         }
         worker_utilisation(&aggregate.names, by_name, cycles, context.frequency)
     };
+    let all_workers = |span: Option<usize>| {
+        timer_table(
+            &aggregate.names,
+            worker_rows(aggregate, labels, span),
+            context.span_frames(span),
+            context.limit(None, context.span_cycles(span)),
+            context.frequency,
+        )
+    };
     WorkerSection {
         waiting_rule: WAITING_RULE,
         looking_for_work_rule: LOOKING_FOR_WORK_RULE,
         worker_threads: names,
+        all_workers: WorkerRows {
+            thread: ALL_WORKERS,
+            range: all_workers(None),
+            regimes: if context.regimes && segments > 1 {
+                (0..segments)
+                    .map(|segment| all_workers(Some(segment)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        },
         range: utilisation(None, context.range_cycles),
         regimes: if context.regimes {
             (0..segments)
@@ -389,6 +477,145 @@ pub(super) fn workers(
             Vec::new()
         },
     }
+}
+
+/// Rows of every worker thread over one span, summed by scope name.
+fn worker_rows(
+    aggregate: &ScopeAggregate,
+    labels: &FxHashMap<u16, ThreadLabel>,
+    span: Option<usize>,
+) -> Vec<(NameId, ScopeTotals)> {
+    let segments = aggregate.segments.count();
+    let mut by_name = FxHashMap::<NameId, ScopeTotals>::default();
+    for (thread_id, thread) in &aggregate.threads {
+        if labels[thread_id].role != ThreadRole::Worker {
+            continue;
+        }
+        for (name, totals) in span_rows(thread, segments, span) {
+            by_name.entry(name).or_default().add(totals);
+        }
+    }
+    let mut rows = by_name.into_iter().collect::<Vec<_>>();
+    rows.sort_by_key(|(name, _)| *name);
+    rows
+}
+
+/// Exhaustive comparison side for one span: every non-worker thread plus the
+/// all-workers aggregate, with unrounded millisecond values.
+pub(super) fn span_side<'a>(
+    aggregate: &'a ScopeAggregate,
+    labels: &'a FxHashMap<u16, ThreadLabel>,
+    span: Option<usize>,
+    context: &ReportContext<'_>,
+    mean_frame_ms: Option<f64>,
+) -> SpanSide<'a> {
+    let segments = aggregate.segments.count();
+    let mut threads = aggregate
+        .threads
+        .iter()
+        .filter(|(thread_id, _)| labels[thread_id].role != ThreadRole::Worker)
+        .map(|(thread_id, thread)| {
+            let label = &labels[thread_id];
+            thread_side(
+                &aggregate.names,
+                &label.name,
+                label.role,
+                span_rows(thread, segments, span),
+                context.frequency,
+            )
+        })
+        .filter(|side| !side.rows.is_empty())
+        .collect::<Vec<_>>();
+    let workers = worker_rows(aggregate, labels, span);
+    if !workers.is_empty() {
+        threads.push(thread_side(
+            &aggregate.names,
+            ALL_WORKERS,
+            ThreadRole::Worker,
+            workers,
+            context.frequency,
+        ));
+    }
+    SpanSide {
+        frames: context.span_frames(span),
+        span_ms: context.span_cycles(span) as f64 * 1_000.0 / context.frequency as f64,
+        mean_frame_ms,
+        threads,
+    }
+}
+
+/// Comparison side for one probe window (see `ScopeAggregator::set_probes`).
+pub(super) fn probe_side<'a>(
+    aggregate: &'a ScopeAggregate,
+    labels: &'a FxHashMap<u16, ThreadLabel>,
+    window: usize,
+    frequency: u64,
+) -> SpanSide<'a> {
+    let (start, end) = aggregate.probes[window];
+    let threads = aggregate
+        .threads
+        .iter()
+        .filter_map(|(thread_id, thread)| {
+            let totals = thread.probe_totals.get(window)?;
+            let label = &labels[thread_id];
+            let mut rows = totals
+                .iter()
+                .map(|(local, totals)| (thread.local_name(*local), *totals))
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|(name, _)| *name);
+            Some(thread_side(
+                &aggregate.names,
+                &label.name,
+                label.role,
+                rows,
+                frequency,
+            ))
+        })
+        .filter(|side| !side.rows.is_empty())
+        .collect();
+    let span_ms = (end - start) as f64 * 1_000.0 / frequency as f64;
+    SpanSide {
+        frames: 1,
+        span_ms,
+        mean_frame_ms: Some(span_ms),
+        threads,
+    }
+}
+
+fn thread_side<'a>(
+    names: &'a NameTable,
+    thread: &'a str,
+    role: ThreadRole,
+    rows: Vec<(NameId, ScopeTotals)>,
+    frequency: u64,
+) -> ThreadSide<'a> {
+    let ms = |cycles: u64| cycles as f64 * 1_000.0 / frequency as f64;
+    let mut side = ThreadSide {
+        thread,
+        role,
+        traced_ms: 0.0,
+        waiting_ms: 0.0,
+        looking_for_work_ms: 0.0,
+        coverage: RowCoverage::Exhaustive,
+        rows: Vec::with_capacity(rows.len()),
+    };
+    for (name, totals) in rows {
+        let class = names.class(name);
+        let self_ms = ms(totals.self_cycles);
+        side.traced_ms += self_ms;
+        match class {
+            ScopeClass::Work => {}
+            ScopeClass::Waiting => side.waiting_ms += self_ms,
+            ScopeClass::LookingForWork => side.looking_for_work_ms += self_ms,
+        }
+        side.rows.push(ScopeValue {
+            name: names.name(name),
+            class,
+            calls: totals.calls,
+            self_ms,
+        });
+    }
+    side
 }
 
 fn worker_utilisation(

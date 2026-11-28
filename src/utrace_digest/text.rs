@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use super::findings::{Finding, LookAt, Severity};
 use super::model::{
     RangeBound, ThreadRole, TimerTable, TraceDigest, WindowReason, WorkerUtilisation,
 };
@@ -85,6 +86,8 @@ pub fn render_text(digest: &TraceDigest) -> String {
         );
     }
 
+    findings_text(&mut out, &digest.findings.findings);
+
     let _ = writeln!(out, "\nselected windows (slicer --window):");
     for window in &digest.windows {
         let reasons = window
@@ -142,6 +145,37 @@ pub fn render_text(digest: &TraceDigest) -> String {
         decode.tree_node_cap_folds
     );
     out
+}
+
+fn findings_text(out: &mut String, findings: &[Finding]) {
+    let _ = writeln!(out, "\nfindings ({}):", findings.len());
+    if findings.is_empty() {
+        let _ = writeln!(out, "  none above the documented thresholds");
+    }
+    for finding in findings {
+        let severity = match finding.severity {
+            Severity::High => "high",
+            Severity::Medium => "medium",
+            Severity::Low => "low",
+        };
+        let _ = writeln!(out, "  [{severity}] {}", finding.statement);
+        let _ = writeln!(out, "      look: {}", look_text(&finding.look));
+    }
+}
+
+fn look_text(look: &LookAt) -> String {
+    let mut parts = Vec::new();
+    if let Some(thread) = &look.thread {
+        parts.push(thread.clone());
+    }
+    if let Some(regime) = look.regime {
+        parts.push(format!("regime #{regime}"));
+    }
+    parts.push(format!("--window {}", look.window));
+    if !look.scopes.is_empty() {
+        parts.push(format!("scopes: {}", look.scopes.join(", ")));
+    }
+    parts.join("; ")
 }
 
 fn bound_text(bound: &RangeBound) -> String {

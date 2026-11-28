@@ -87,11 +87,27 @@ describe("digest model", () => {
 
   it("rejects wrong schemas, versions and inconsistent frame tables", () => {
     expect(kindOf(() => parseDigest(manifestJson()))).toBe("schema");
-    expect(kindOf(() => parseDigest({ ...digestJson(), schema_version: 2 }))).toBe("version");
+    expect(kindOf(() => parseDigest({ ...digestJson(), schema_version: 3 }))).toBe("version");
     const broken = digestJson();
     broken.frames.duration_ms.pop();
     expect(kindOf(() => parseDigest(broken))).toBe("parse");
     expect(kindOf(() => parseDigest("nope"))).toBe("parse");
+  });
+
+  it("reads version 2 findings and the all-workers table, and still reads version 1", () => {
+    const digest = parseDigest(digestJson());
+    expect(digest.schema_version).toBe(2);
+    expect(digest.findings.findings.map((finding) => finding.kind)).toEqual(["dominant_scope"]);
+    expect(digest.findings.findings[0].look.window).toBe("100:300100");
+    expect(digest.workers.all_workers?.thread).toBe("all workers");
+    expect(digest.workers.all_workers?.regimes).toEqual([]);
+    const v1 = digestJson();
+    v1.schema_version = 1;
+    delete v1.findings;
+    delete v1.workers.all_workers;
+    const old = parseDigest(v1);
+    expect(old.findings.findings).toEqual([]);
+    expect(old.workers.all_workers).toBeUndefined();
   });
 
   it("assigns frames to regimes", () => {

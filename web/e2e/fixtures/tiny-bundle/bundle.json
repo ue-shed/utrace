@@ -59,10 +59,10 @@
   "files": {
     "digest": {
       "path": "digest.json",
-      "bytes": 3270,
-      "fingerprint": "fnv1a64:70ba8580b09c680d",
+      "bytes": 4272,
+      "fingerprint": "fnv1a64:1083a461698bb5b9",
       "schema": "utrace-digest",
-      "schema_version": 1
+      "schema_version": 2
     },
     "slice": {
       "path": "slice.utrace",

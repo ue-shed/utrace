@@ -8,7 +8,9 @@
 import { expectArray, expectNumber, expectObject, expectString, FormatError } from "./validate";
 
 export const DIGEST_SCHEMA = "utrace-digest";
-export const SUPPORTED_DIGEST_VERSIONS = [1] as const;
+/** Version 2 added `findings`, `workers.all_workers` and the
+ * `complete_above_threshold` row evidence; this reader accepts both. */
+export const SUPPORTED_DIGEST_VERSIONS = [1, 2] as const;
 
 export type FrameStats = {
   count: number;
@@ -118,6 +120,13 @@ export type ThreadRole = "game" | "render" | "rhi" | "worker" | "other";
 export type RowEvidence =
   | { grade: "exact" }
   | { grade: "bounded_top_n"; emitted: number; total: number }
+  | {
+      grade: "complete_above_threshold";
+      min_share: number;
+      min_ms: number;
+      emitted: number;
+      total: number;
+    }
   | { grade: string };
 
 export type TimerRow = {
@@ -203,10 +212,19 @@ export type WorkerUtilisation = {
   top_waiting_scopes: NamedTime[];
 };
 
+/** Rows summed over every worker thread (schema version 2). */
+export type WorkerRows = {
+  thread: string;
+  range: TimerTable;
+  /** Empty when the range holds fewer than two regimes. */
+  regimes: TimerTable[];
+};
+
 export type WorkerSection = {
   waiting_rule: string;
   looking_for_work_rule: string;
   worker_threads: string[];
+  all_workers?: WorkerRows;
   range: WorkerUtilisation;
   regimes: WorkerUtilisation[];
 };
@@ -234,6 +252,30 @@ export type AnnotationSection = {
 
 export type DecodeEvidence = Record<string, number>;
 
+/**
+ * One candidate problem (schema version 2). Kind-specific fields sit beside
+ * the common ones; `docs/utrace-digest.md` lists every kind and threshold.
+ */
+export type Finding = {
+  kind: string;
+  severity: "high" | "medium" | "low" | string;
+  score_ms: number;
+  statement: string;
+  look: {
+    thread?: string;
+    scopes?: string[];
+    regime?: number;
+    start_cycle: number;
+    end_cycle: number;
+    window: string;
+  };
+  thresholds: { name: string; test: string; limit: number; observed: number }[];
+  falsified_by: string;
+  [field: string]: unknown;
+};
+
+export type FindingSection = { findings: Finding[] };
+
 export type TraceDigest = {
   schema: typeof DIGEST_SCHEMA;
   schema_version: number;
@@ -241,6 +283,8 @@ export type TraceDigest = {
   range: AnalysisRange;
   frames: FrameTable;
   regimes: RegimeSection;
+  /** Empty for version 1 digests, which predate findings. */
+  findings: FindingSection;
   windows: SelectedWindow[];
   threads: ThreadTimers[];
   call_trees: CallTree[];
@@ -296,7 +340,14 @@ export function parseDigest(value: unknown): TraceDigest {
     if (!Array.isArray(entry.regimes)) entry.regimes = [];
   }
   expectArray(root.call_trees, "digest.call_trees");
-  expectObject(root.workers, "digest.workers");
+  const workers = expectObject(root.workers, "digest.workers");
+  if (workers.all_workers != null) {
+    const allWorkers = expectObject(workers.all_workers, "digest.workers.all_workers");
+    expectObject(allWorkers.range, "digest.workers.all_workers.range");
+    if (!Array.isArray(allWorkers.regimes)) allWorkers.regimes = [];
+  }
+  if (root.findings == null) root.findings = { findings: [] };
+  expectArray(expectObject(root.findings, "digest.findings").findings, "digest.findings.findings");
   expectObject(root.annotations, "digest.annotations");
   if (root.decode == null) root.decode = {};
   return root as unknown as TraceDigest;

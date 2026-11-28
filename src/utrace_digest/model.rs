@@ -5,14 +5,38 @@
 //! are milliseconds rounded to microseconds; cycle values are kept only where
 //! a consumer needs them to address the capture (frame starts, windows).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use super::findings::FindingSection;
 use crate::utrace::{LogVerbosity, SessionInfo};
 
 /// Schema identifier embedded in every digest.
 pub const DIGEST_SCHEMA: &str = "utrace-digest";
 /// Bumped whenever a field is renamed, removed, or changes meaning.
-pub const DIGEST_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 added `findings`, `workers.all_workers`, the
+/// `complete_above_threshold` row evidence, and classifies scopes containing
+/// `MaxTickRate` as waiting.
+pub const DIGEST_SCHEMA_VERSION: u32 = 2;
+
+/// Thread name of the table that sums every worker thread.
+pub const ALL_WORKERS: &str = "all workers";
+/// Default `RowMode::Complete` threshold: scopes with at least 10 us of self
+/// or inclusive time per second of span.
+pub const COMPLETE_MIN_SHARE: f64 = 0.000_01;
+
+/// Which scope rows each timer table emits. Totals are exhaustive either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum RowMode {
+    /// Top N by self time plus top N by inclusive time (`--top`).
+    #[default]
+    Top,
+    /// Every scope whose self or inclusive time reaches `min_share` of the
+    /// span, for comparing runs. Per-worker tables stay top-N; the
+    /// all-workers table is complete.
+    Complete { min_share: f64 },
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TraceDigest {
@@ -22,6 +46,7 @@ pub struct TraceDigest {
     pub range: AnalysisRange,
     pub frames: FrameTable,
     pub regimes: RegimeSection,
+    pub findings: FindingSection,
     pub windows: Vec<SelectedWindow>,
     pub threads: Vec<ThreadTimers>,
     pub call_trees: Vec<CallTreeDigest>,
@@ -101,7 +126,7 @@ pub struct FrameTable {
 }
 
 /// Frame-time distribution. Percentiles use the nearest-rank method.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameStats {
     pub count: usize,
     pub mean_ms: f64,
@@ -184,7 +209,7 @@ pub enum WindowReason {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadRole {
@@ -195,7 +220,7 @@ pub enum ThreadRole {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadNameSource {
@@ -225,7 +250,7 @@ pub struct ThreadTimers {
 /// every scope's self time, so `sum(rows.self_ms) + remainder.self_ms ==
 /// traced_ms` up to rounding. Inclusive time counts only the outermost
 /// occurrence of a recursive scope and is clipped to the span.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimerTable {
     pub frames: usize,
     pub calls: u64,
@@ -239,7 +264,7 @@ pub struct TimerTable {
     pub remainder: Option<TimerRemainder>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimerRow {
     pub name: String,
     pub calls: u64,
@@ -255,7 +280,7 @@ pub struct TimerRow {
 
 /// Everything not emitted as a row. Inclusive time is omitted because it is
 /// not additive across scopes.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimerRemainder {
     pub rows: usize,
     pub calls: u64,
@@ -265,12 +290,23 @@ pub struct TimerRemainder {
 }
 
 /// Evidence grade, using the comparison contract's vocabulary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "grade", rename_all = "snake_case")]
 pub enum RowEvidence {
     Exact,
-    BoundedTopN { emitted: usize, total: usize },
+    BoundedTopN {
+        emitted: usize,
+        total: usize,
+    },
+    /// Every scope whose self or inclusive time reaches `min_ms`
+    /// (`min_share` of the span) is a row; an absent scope had less.
+    CompleteAboveThreshold {
+        min_share: f64,
+        min_ms: f64,
+        emitted: usize,
+        total: usize,
+    },
 }
 
 /// Call-path aggregate for one thread over one regime, pruned by share.
@@ -333,8 +369,21 @@ pub struct WorkerSection {
     pub waiting_rule: &'static str,
     pub looking_for_work_rule: &'static str,
     pub worker_threads: Vec<String>,
+    /// Scope rows summed over every worker thread. Work moves between
+    /// individual workers from run to run, so runs compare through this.
+    pub all_workers: WorkerRows,
     pub range: WorkerUtilisation,
     pub regimes: Vec<WorkerUtilisation>,
+}
+
+/// One timer table per span over all worker threads together. `regimes` is
+/// empty when the range holds fewer than two regimes.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkerRows {
+    pub thread: &'static str,
+    pub range: TimerTable,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub regimes: Vec<TimerTable>,
 }
 
 /// Traced worker time over a span, as average busy cores.
