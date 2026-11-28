@@ -43,7 +43,9 @@ pub use crate::utrace_timeline::{
     DEFAULT_MAX_INDEXED_INTERVALS, SourceFingerprint, SourceIdentity, TimelineIndexBuild,
     TimelineIndexError, TimelineIndexRequest, query_cpu_timeline_index,
 };
-pub use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow};
+pub use crate::utrace_timer_stats::{
+    CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow, TimerGrouping,
+};
 use crate::{ArchiveError, ArchiveErrorKind, Reader};
 
 #[cfg(feature = "utrace-parallel")]
@@ -1790,8 +1792,15 @@ pub enum FieldFamily {
     DefinitionId,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct SessionMetadata {
+    pub prologue: Option<TracePrologue>,
+    pub threads: Vec<TraceThreadInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DecodedStreams {
+    pub session_metadata: Option<SessionMetadata>,
     pub(super) summary: PacketSummary,
     pub(super) streams: BTreeMap<u16, Vec<u8>>,
     pub(super) serial_dispatch_hint: Option<crate::utrace_dispatch::SerialDispatchHint>,
@@ -1881,7 +1890,12 @@ pub fn inspect(source: &[u8]) -> Result<TraceInspect, TraceError> {
     let header = read_header(&mut reader)?;
     let decoded = read_packets(&mut reader)?;
     let events = read_event_registry(&header, &decoded.streams)?;
-    let decoded_importants = read_known_important_events(&header, &decoded.streams, &events)?;
+    let decoded_importants = read_known_important_events(
+        &header,
+        &decoded.streams,
+        &events,
+        decoded.session_metadata.as_ref(),
+    )?;
     Ok(TraceInspect {
         header,
         packets: decoded.summary,
@@ -3169,6 +3183,7 @@ fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, TraceError> {
     summary.threads = threads.into_values().collect();
     summary.thread_count = summary.threads.len();
     Ok(DecodedStreams {
+        session_metadata: None,
         summary,
         streams,
         serial_dispatch_hint: None,
@@ -3547,7 +3562,12 @@ fn dashboard_from_decoded_with_timeline_builder(
         &mut phase_complete,
         crate::utrace_session::ProgressiveFinishPhase::EventRegistry,
     );
-    let decoded_importants = read_known_important_events(&header, &decoded.streams, &events)?;
+    let decoded_importants = read_known_important_events(
+        &header,
+        &decoded.streams,
+        &events,
+        decoded.session_metadata.as_ref(),
+    )?;
     notify_finish_phase(
         &mut phase_complete,
         crate::utrace_session::ProgressiveFinishPhase::ImportantEvents,
@@ -3706,8 +3726,13 @@ pub fn build_cpu_timeline_index_with_source_identity(
     let decoded = read_packets(&mut reader).map_err(trace_error_to_timeline_index_error)?;
     let events = read_event_registry(&header, &decoded.streams)
         .map_err(trace_error_to_timeline_index_error)?;
-    let decoded_importants = read_known_important_events(&header, &decoded.streams, &events)
-        .map_err(trace_error_to_timeline_index_error)?;
+    let decoded_importants = read_known_important_events(
+        &header,
+        &decoded.streams,
+        &events,
+        decoded.session_metadata.as_ref(),
+    )
+    .map_err(trace_error_to_timeline_index_error)?;
     let cycle_frequency = decoded_importants
         .prologue
         .as_ref()
@@ -3799,6 +3824,7 @@ fn read_known_important_events(
     header: &TraceHeader,
     streams: &BTreeMap<u16, Vec<u8>>,
     events: &[EventTypeInfo],
+    cached: Option<&SessionMetadata>,
 ) -> Result<DecodedImportantEvents, TraceError> {
     if header.protocol < 5 {
         return Ok(DecodedImportantEvents::default());
@@ -3856,7 +3882,41 @@ fn read_known_important_events(
         }
     }
 
+    // Newer engines emit session metadata as ordinary no-sync events.
+    // Decode it before providers so every adapter sees the same clock.
+    if let Some(cached) = cached {
+        decoded.prologue = cached.prologue.clone().or(decoded.prologue);
+        decoded.thread_info.extend(cached.threads.iter().cloned());
+    } else if events.iter().any(|event| {
+        !event.flags.important
+            && event.logger == "$Trace"
+            && matches!(event.event.as_str(), "NewTrace" | "ThreadInfo")
+    }) {
+        for (&thread_id, stream) in streams.range(2..) {
+            crate::utrace_dispatch::visit_normal_thread_events(
+                thread_id,
+                stream,
+                &registry,
+                |raw| {
+                    let Some(event) = registry.get(&raw.uid) else {
+                        return Ok(());
+                    };
+                    match (event.logger.as_str(), event.event.as_str()) {
+                        ("$Trace", "NewTrace") => {
+                            decoded.prologue = Some(decode_new_trace(event, raw.data, 0)?)
+                        }
+                        ("$Trace", "ThreadInfo") => decoded
+                            .thread_info
+                            .push(decode_thread_info(event, raw.data, 0)?),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
     decoded.thread_info.sort_by_key(|thread| thread.thread_id);
+    decoded.thread_info.dedup_by_key(|thread| thread.thread_id);
     decoded.thread_groups = thread_groups.dashboard();
     Ok(decoded)
 }
@@ -8942,7 +9002,7 @@ fn read_protocol5_normal_events(
     Ok(events)
 }
 
-fn decode_cpu_event_spec(
+pub(super) fn decode_cpu_event_spec(
     event: &EventTypeInfo,
     data: &[u8],
     base_offset: u64,
@@ -9092,6 +9152,26 @@ pub(super) struct ProgressiveCpuTimelineDecoder {
 }
 
 impl ProgressiveCpuTimelineDecoder {
+    pub(super) fn register_spec(&mut self, id: u32, name: &str) {
+        self.builder.register_spec(id, name);
+    }
+    pub(super) fn register_metadata(&mut self, id: u32, spec_id: u32) {
+        self.builder.register_metadata(id, spec_id, None);
+    }
+    pub(super) fn query(
+        &self,
+        query: &CpuTimelineQuery,
+        frequency: Option<u64>,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.builder.query(query, frequency)
+    }
+    pub(super) fn aggregate_timers(
+        &self,
+        query: &crate::utrace_timer_stats::CpuTimerStatsQuery,
+        frequency: Option<u64>,
+    ) -> Result<crate::utrace_timer_stats::CpuTimerStatsResult, TimelineIndexError> {
+        self.builder.aggregate_timers(query, frequency)
+    }
     pub(super) fn new() -> Self {
         Self {
             builder: CpuMonotonicTimelineBuilder::new(),

@@ -27,10 +27,14 @@ test.describe("UTrace table virtualization", () => {
     await page.locator('input[type="file"]').setInputFiles(tracePath!);
     await expect(page.locator("[data-utrace-dashboard-ready]")).toBeVisible();
 
-    await page.getByRole("button", { name: /^CPU/ }).click();
+    await page
+      .locator("[data-analysis-range]")
+      .getByRole("button", { name: "Clear range" })
+      .click();
+    await page.getByRole("button", { name: /^Timers/ }).click();
     const scopePanel = panelWithHeading(
       page.locator("main"),
-      "Capture-wide scope rollup",
+      "Capture-wide timers",
     );
     const scopeBody = scopePanel.locator("tbody[data-virtualized-total-rows]");
     const totalScopes = await virtualizedRowCount(scopeBody);
@@ -48,18 +52,20 @@ test.describe("UTrace table virtualization", () => {
       .toBeGreaterThan(totalScopes - 100);
     expect(await mountedRowCount(scopeBody)).toBeLessThan(100);
 
-    await scopePanel.getByPlaceholder("scope name…").fill("WaitForTasks");
+    await scopePanel.getByPlaceholder("Find a timer…").fill("WaitForTasks");
     await expect.poll(() => virtualizedRowCount(scopeBody)).toBeGreaterThan(0);
     expect(await virtualizedRowCount(scopeBody)).toBeLessThan(10);
     await expect(scopeScroller).toHaveJSProperty("scrollTop", 0);
     await expect(scopeBody).toContainText("WaitForTasks");
 
-    await page.getByRole("button", { name: /^Metrics/ }).click();
+    await page.getByRole("button", { name: /^Counters/ }).click();
     const counterPanel = panelWithHeading(
       page.locator("main"),
       "Counter catalog",
     );
-    const counterBody = counterPanel.locator("tbody[data-virtualized-total-rows]");
+    const counterBody = counterPanel.locator(
+      "tbody[data-virtualized-total-rows]",
+    );
     expect(await virtualizedRowCount(counterBody)).toBeGreaterThan(200);
     expect(await mountedRowCount(counterBody)).toBeGreaterThan(0);
     expect(await mountedRowCount(counterBody)).toBeLessThan(100);
@@ -69,36 +75,40 @@ test.describe("UTrace table virtualization", () => {
       page.locator("main"),
       "Hottest queue-local frames",
     );
-    const gpuFrameBody = gpuFramePanel.locator("tbody[data-virtualized-total-rows]");
+    const gpuFrameBody = gpuFramePanel.locator(
+      "tbody[data-virtualized-total-rows]",
+    );
     expect(await virtualizedRowCount(gpuFrameBody)).toBe(200);
     expect(await mountedRowCount(gpuFrameBody)).toBeGreaterThan(0);
     expect(await mountedRowCount(gpuFrameBody)).toBeLessThan(100);
 
-    await page.getByRole("button", { name: /^Timers/ }).click();
-    const rangeStart = page.getByLabel("Range start");
-    const lastFrameIndex = Number(await rangeStart.getAttribute("max"));
-    expect(lastFrameIndex).toBeGreaterThan(1);
-    await rangeStart.evaluate((element, value) => {
-      const input = element as HTMLInputElement;
-      input.value = String(value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-    }, Math.floor(lastFrameIndex / 2));
+    await page.getByRole("button", { name: /^Frames/ }).click();
+    const chart = page.locator(".frame-brush-chart");
+    const bounds = (await chart.boundingBox())!;
+    await page.mouse.move(
+      bounds.x + 48 + (bounds.width - 66) * 0.5,
+      bounds.y + 60,
+    );
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + bounds.width - 20, bounds.y + 60, {
+      steps: 6,
+    });
+    await page.mouse.up();
 
     const sharedRange = page.locator("[data-analysis-range]");
     await expect(sharedRange).toBeVisible();
-    await expect(sharedRange).toContainText("Shared frame range");
+    await expect(sharedRange).toContainText("Selected range");
 
-    await page.getByRole("button", { name: /^CPU/ }).click();
+    await page.getByRole("button", { name: /^Timers/ }).click();
     await expect(sharedRange).toBeVisible();
     await expect(
-      page.getByRole("heading", { name: "Scopes in selected frames" }),
+      page.getByRole("heading", { name: "Timers in selected range" }),
     ).toBeVisible();
 
     await sharedRange.getByRole("button", { name: "Clear range" }).click();
     await expect(sharedRange).toBeHidden();
     await expect(
-      page.getByRole("heading", { name: "Capture-wide scope rollup" }),
+      page.getByRole("heading", { name: "Capture-wide timers" }),
     ).toBeVisible();
   });
 });
@@ -116,9 +126,13 @@ async function mountedRowCount(body: Locator): Promise<number> {
 }
 
 async function highestMountedIndex(body: Locator): Promise<number> {
-  return body.locator("tr[data-virtualized-row]").evaluateAll((rows) =>
-    Math.max(
-      ...rows.map((row) => Number(row.getAttribute("data-virtualized-index"))),
-    ),
-  );
+  return body
+    .locator("tr[data-virtualized-row]")
+    .evaluateAll((rows) =>
+      Math.max(
+        ...rows.map((row) =>
+          Number(row.getAttribute("data-virtualized-index")),
+        ),
+      ),
+    );
 }

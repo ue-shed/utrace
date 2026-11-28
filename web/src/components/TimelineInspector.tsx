@@ -8,6 +8,7 @@ type TimelineInspectorProps = {
   inspection: TimelineIntervalInspection;
   inspections: ReadonlyMap<string, TimelineIntervalInspection>;
   windowDuration: number;
+  windowBegin: number;
   color: string;
   truncated: boolean;
   returnedCount: number;
@@ -45,7 +46,7 @@ export function TimelineInspector(props: TimelineInspectorProps) {
     props.inspection.occurrenceIds[props.inspection.occurrenceIndex + 1];
   const windowShare = () =>
     props.windowDuration > 0
-      ? (duration() / props.windowDuration) * 100
+      ? (Math.max(0, Math.min(interval().end, props.windowBegin + props.windowDuration) - Math.max(interval().start, props.windowBegin)) / props.windowDuration) * 100
       : 0;
 
   return (
@@ -116,7 +117,7 @@ export function TimelineInspector(props: TimelineInspectorProps) {
         <InspectorMetric
           label="Inclusive time"
           value={interval().durationLabel}
-          hint={formatShare(windowShare()) + " of query window"}
+          hint={formatShare(windowShare()) + " overlaps query window"}
           featured
         />
         <InspectorMetric
@@ -140,7 +141,7 @@ export function TimelineInspector(props: TimelineInspectorProps) {
         <section class="timer-inspector-identity" aria-labelledby="span-identity-heading">
           <h4 id="span-identity-heading">Identity</h4>
           <dl>
-            <InspectorField label="Thread" value={threadIdentity(interval())} />
+            <InspectorField label={interval().threadId == null ? "Track" : "Thread"} value={threadIdentity(interval())} />
             <InspectorField label="Timer spec" value={optionalId(interval().specId)} />
             <InspectorField label="Metadata" value={optionalId(interval().metadataId)} />
             <InspectorField label="Start cycle" value={formatExact(interval().start)} />

@@ -4,15 +4,25 @@
 //! are bounded, so returned timer values stay exact even when the response is
 //! truncated.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::utrace_timeline::CpuTimelineIndexInfo;
 
 pub(crate) const MAX_AGGREGATED_TIMER_IDENTITIES: usize = 100_000;
 pub(crate) const MAX_TIMER_STATS_ROWS: usize = 10_000;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum TimerGrouping {
+    #[default]
+    Identity,
+    Timer,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CpuTimerStatsQuery {
+    pub group_by: TimerGrouping,
     pub start_cycle: Option<u64>,
     pub end_cycle: Option<u64>,
     pub thread_id: Option<u16>,

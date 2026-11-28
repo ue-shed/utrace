@@ -10,6 +10,14 @@ browser Worker backed by Rust/WASM.
 - `/utrace/compare` — baseline/candidate frame distributions, CPU attribution,
   independent local range aggregation, and timeline evidence
 
+The single-capture route uses a persistent frame navigator and CPU timing view
+above resizable detail panels. **Timers** shows capture-wide or exact selected-range
+inclusive aggregates; **Frames** contains the correlated frame list. Select a
+timer to inspect a returned occurrence, or zoom the timeline and choose
+**Analyze visible range**. GPU frame queries have their own queue tracks and clock.
+See [the workspace guide](../docs/utrace-timing-workspace.md) for workflows and
+remaining parity boundaries.
+
 The comparison worker retains two captures and releases them on replacement or
 navigation. See [the comparison contract](../docs/utrace-comparison-contract.md)
 for normalization, timer matching, and incomplete-evidence rules.

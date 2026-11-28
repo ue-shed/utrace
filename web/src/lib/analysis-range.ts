@@ -80,8 +80,8 @@ export function frameSelectionForAnalysisSelection(
   let endFrame: number | null = null;
   for (const frame of frames) {
     if (
-      frame.end_cycle < selection.startCycle ||
-      frame.begin_cycle > selection.endCycle
+      frame.end_cycle <= selection.startCycle ||
+      frame.begin_cycle >= selection.endCycle
     ) {
       continue;
     }

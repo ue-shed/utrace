@@ -2,6 +2,7 @@ import { For, Show, createMemo, createSignal, type Accessor } from "solid-js";
 import type { ColumnDef } from "@tanstack/solid-table";
 import { CompositionBars, HorizontalBars, LineSeriesChart } from "../Charts";
 import { VirtualTable } from "../VirtualTable";
+import { ScopeTimeline } from "../ScopeTimeline";
 import { SortableTable, StatCard } from "./SortableTable";
 import {
   aggregateTopBreadcrumbs,
@@ -538,7 +539,7 @@ export function GpuPanel(props: {
       <SortableTable
         eyebrow="GPU frames"
         title="Hottest queue-local frames"
-        subtitle="Click to load a bounded GPU work/breadcrumb timeline (re-parses dashboard for that frame)"
+        subtitle="Select a frame to inspect its GPU queues. GPU timestamps use their own clock."
         data={gpuFrames().slice(0, 200)}
         columns={[
           { accessorKey: "frame_number", header: "Frame" },
@@ -578,6 +579,15 @@ export function GpuPanel(props: {
       <Show when={props.gpuTimeline()}>
         {(timeline) => (
           <section class="panel" data-utrace-gpu-timeline>
+            <ScopeTimeline title={`GPU tracks · frame ${timeline().frame_number}`} clock="gpu"
+              subtitle="GPU timestamps; this axis is independent of the CPU timing view."
+              begin={timeline().begin_timestamp} end={timeline().end_timestamp}
+              truncated={timeline().truncated} totalIntervalCount={timeline().interval_count}
+              intervals={timeline().intervals.map((interval, index) => ({
+                id: `gpu-${index}`, lane: `Queue ${interval.queue_id} · ${interval.kind}`,
+                label: interval.name, start: interval.start_timestamp, end: interval.end_timestamp,
+                durationLabel: `${interval.duration.toLocaleString()} GPU ticks`,
+              }))} />
             <p class="eyebrow">GPU timeline</p>
             <h2>Frame {timeline().frame_number}</h2>
             <p class="muted datatable-meta">

@@ -1,4 +1,11 @@
-import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+} from "solid-js";
 import {
   inspectTimelineIntervals,
   type TimelineLaneInterval,
@@ -17,6 +24,10 @@ type ScopeTimelineProps = {
   totalIntervalCount?: number;
   intervals: TimelineLaneInterval[];
   empty?: string;
+  clock?: "cpu" | "gpu";
+  focusedTimer?: { specId: number; metadataId?: number } | null;
+  onSelectTimer?: (timer: { specId: number; metadataId?: number }) => void;
+  onSelectRange?: (begin: number, end: number) => void;
 };
 
 type TimerTrack = {
@@ -26,7 +37,7 @@ type TimerTrack = {
   intervals: TimelineLaneInterval[];
 };
 
-const MAX_VISIBLE_DEPTH = 7;
+const MAX_VISIBLE_DEPTH = 128;
 const WIDTH = 1200;
 const LEFT = 214;
 const RIGHT = 22;
@@ -34,8 +45,8 @@ const OVERVIEW_TOP = 14;
 const OVERVIEW_HEIGHT = 24;
 const RULER_TOP = 56;
 const TRACK_TOP = 82;
-const TRACK_HEIGHT = 24;
-const TRACK_GAP = 3;
+const TRACK_HEIGHT = 18;
+const TRACK_GAP = 1;
 const BOTTOM = 30;
 
 function colorFor(label: string): string {
@@ -64,7 +75,20 @@ function buildTracks(intervals: TimelineLaneInterval[]): TimerTrack[] {
   }
 
   const tracks: TimerTrack[] = [];
-  for (const [lane, laneIntervals] of byLane) {
+  const lanePriority = (name: string) =>
+    name === "GameThread"
+      ? 0
+      : name.startsWith("RenderThread")
+        ? 1
+        : name.startsWith("RHIThread")
+          ? 2
+          : 3;
+  const orderedLanes = [...byLane].sort(
+    ([a], [b]) =>
+      lanePriority(a) - lanePriority(b) ||
+      a.localeCompare(b, undefined, { numeric: true }),
+  );
+  for (const [lane, laneIntervals] of orderedLanes) {
     const rows = new Map<number, TimelineLaneInterval[]>();
     let active: TimelineLaneInterval[] = [];
     const ordered = [...laneIntervals].sort(
@@ -110,20 +134,30 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
   let svgRef: SVGSVGElement | undefined;
 
   const tracks = createMemo(() => buildTracks(props.intervals));
-  const inspections = createMemo(() => inspectTimelineIntervals(props.intervals));
+  const inspections = createMemo(() =>
+    inspectTimelineIntervals(props.intervals),
+  );
   const selectedInspection = createMemo(() => {
     const id = selectedId();
     return id == null ? undefined : inspections().get(id);
   });
-  const laneCount = createMemo(() => new Set(props.intervals.map((item) => item.lane)).size);
+  const laneCount = createMemo(
+    () => new Set(props.intervals.map((item) => item.lane)).size,
+  );
   const totalIntervalCount = () =>
     props.totalIntervalCount ?? props.intervals.length;
   const domain = createMemo(() => {
-    const full: [number, number] = [props.begin, Math.max(props.end, props.begin + 1)];
+    const full: [number, number] = [
+      props.begin,
+      Math.max(props.end, props.begin + 1),
+    ];
     return zoom() ?? full;
   });
   const height = createMemo(
-    () => TRACK_TOP + Math.max(1, tracks().length) * (TRACK_HEIGHT + TRACK_GAP) + BOTTOM,
+    () =>
+      TRACK_TOP +
+      Math.max(1, tracks().length) * (TRACK_HEIGHT + TRACK_GAP) +
+      BOTTOM,
   );
   const plotWidth = WIDTH - LEFT - RIGHT;
   const ticks = createMemo(() => tickValues(domain()[0], domain()[1]));
@@ -143,7 +177,7 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
 
   createEffect(
     on(
-      () => [props.begin, props.end, props.intervals] as const,
+      () => [props.begin, props.end] as const,
       () => {
         setHover(null);
         setZoom(null);
@@ -160,7 +194,8 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
   };
 
   const overviewX = (value: number) =>
-    LEFT + ((value - props.begin) / Math.max(1, props.end - props.begin)) * plotWidth;
+    LEFT +
+    ((value - props.begin) / Math.max(1, props.end - props.begin)) * plotWidth;
 
   const barBounds = (interval: TimelineLaneInterval): [number, number] => {
     const left = Math.max(LEFT, x(interval.start));
@@ -179,13 +214,14 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
 
   const formatOffset = (value: number) => {
     const relative = value - props.begin;
+    const sign = relative < 0 ? "" : "+";
     if (props.cycleFrequency != null && props.cycleFrequency > 0) {
       const milliseconds = (relative / props.cycleFrequency) * 1000;
-      return milliseconds >= 1000
-        ? `+${(milliseconds / 1000).toFixed(3)} s`
-        : `+${milliseconds.toFixed(milliseconds < 10 ? 3 : 2)} ms`;
+      return Math.abs(milliseconds) >= 1000
+        ? `${sign}${(milliseconds / 1000).toFixed(3)} s`
+        : `${sign}${milliseconds.toFixed(Math.abs(milliseconds) < 10 ? 3 : 2)} ms`;
     }
-    return `+${formatCompact(relative)} cy`;
+    return `${sign}${formatCompact(relative)} ${props.clock === "gpu" ? "GPU ticks" : "cy"}`;
   };
 
   const formatDuration = (cycles: number) => {
@@ -195,7 +231,7 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
         ? `${(milliseconds / 1000).toFixed(3)} s`
         : `${milliseconds.toFixed(milliseconds < 10 ? 3 : 2)} ms`;
     }
-    return `${formatCompact(cycles)} cy`;
+    return `${formatCompact(cycles)} ${props.clock === "gpu" ? "GPU ticks" : "cy"}`;
   };
 
   const resetZoom = () => setZoom(null);
@@ -220,25 +256,44 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
     });
   };
 
-  const selectById = (
-    id: string,
-    reveal = true,
-    moveFocus = false,
-  ) => {
+  const selectById = (id: string, reveal = true, moveFocus = false) => {
     const inspection = inspections().get(id);
     if (!inspection) return;
     setSelectedId(id);
+    if (inspection.interval.specId != null)
+      props.onSelectTimer?.({
+        specId: inspection.interval.specId,
+        metadataId: inspection.interval.metadataId,
+      });
     if (reveal) {
       const [min, max] = domain();
-      if (
-        inspection.interval.start < min ||
-        inspection.interval.end > max
-      ) {
+      if (inspection.interval.start < min || inspection.interval.end > max) {
         zoomTo(inspection.interval);
       }
     }
     if (moveFocus) focusIntervalElement(id);
   };
+
+  createEffect(
+    on(
+      () => props.focusedTimer,
+      (timer) => {
+        if (!timer) return;
+        const current = inspections().get(selectedId() ?? "")?.interval;
+        if (
+          current?.specId === timer.specId &&
+          current.metadataId === timer.metadataId
+        )
+          return;
+        const interval = props.intervals.find(
+          (item) =>
+            item.specId === timer.specId &&
+            item.metadataId === timer.metadataId,
+        );
+        if (interval) setSelectedId(interval.id);
+      },
+    ),
+  );
 
   const onBarKeyDown = (
     event: KeyboardEvent,
@@ -320,7 +375,10 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
     const [min, max] = domain();
     const span = max - min;
     const factor = event.deltaY > 0 ? 1.25 : 0.8;
-    const nextSpan = Math.max(1, Math.min(props.end - props.begin, span * factor));
+    const nextSpan = Math.max(
+      1,
+      Math.min(props.end - props.begin, span * factor),
+    );
     const ratio = (center - min) / span;
     let nextMin = center - nextSpan * ratio;
     let nextMax = center + nextSpan * (1 - ratio);
@@ -336,7 +394,10 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
   };
 
   return (
-    <section class="panel timeline-panel timer-panel" data-utrace-timeline-ready>
+    <section
+      class="panel timeline-panel timer-panel"
+      data-utrace-timeline-ready
+    >
       <header class="timer-head">
         <div>
           <p class="eyebrow">Timer workbench</p>
@@ -346,7 +407,9 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
           </Show>
         </div>
         <div class="timer-readout" aria-label="Timer query summary">
-          <span>{plural(laneCount(), "thread")}</span>
+          <span>
+            {plural(laneCount(), props.clock === "gpu" ? "track" : "thread")}
+          </span>
           <span>
             {props.truncated
               ? `${props.intervals.length.toLocaleString()} of ${totalIntervalCount().toLocaleString()} spans`
@@ -359,9 +422,19 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
       <div class="timer-toolbar">
         <span class="timer-toolbar-label">Shared time ruler</span>
         <span class="muted">
-          click or Enter to inspect · double-click to focus · arrows follow call context
+          click or Enter to inspect · double-click to focus · arrows follow call
+          context
         </span>
         <div class="timer-actions">
+          <Show when={zoom() && props.onSelectRange}>
+            <button
+              type="button"
+              class="btn compact"
+              onClick={() => props.onSelectRange?.(...domain())}
+            >
+              Analyze visible range
+            </button>
+          </Show>
           <Show when={props.truncated}>
             <span class="pill status-partial">
               {props.intervals.length.toLocaleString()} /{" "}
@@ -377,6 +450,22 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
       </div>
 
       <Show
+        when={
+          props.focusedTimer &&
+          !props.intervals.some(
+            (item) =>
+              item.specId === props.focusedTimer!.specId &&
+              item.metadataId === props.focusedTimer!.metadataId,
+          )
+        }
+      >
+        <p class="workspace-notice">
+          This timer has no span in the returned timeline. Narrow the selection
+          to inspect its occurrences.
+        </p>
+      </Show>
+
+      <Show
         when={props.intervals.length > 0}
         fallback={<p class="chart-empty">{props.empty ?? "No intervals."}</p>}
       >
@@ -386,6 +475,7 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
               inspection={inspection()}
               inspections={inspections()}
               windowDuration={Math.max(1, props.end - props.begin)}
+              windowBegin={props.begin}
               color={colorFor(inspection().interval.label)}
               truncated={props.truncated ?? false}
               returnedCount={props.intervals.length}
@@ -413,6 +503,8 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
+            onPointerCancel={() => setBrush(null)}
+            onLostPointerCapture={() => setBrush(null)}
             onWheel={onWheel}
           >
             <rect
@@ -430,7 +522,10 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
                   <rect
                     x={Math.max(LEFT, left)}
                     y={OVERVIEW_TOP + 4 + (index() % 3) * 5}
-                    width={Math.max(1, Math.min(LEFT + plotWidth, right) - Math.max(LEFT, left))}
+                    width={Math.max(
+                      1,
+                      Math.min(LEFT + plotWidth, right) - Math.max(LEFT, left),
+                    )}
                     height={3}
                     fill={colorFor(interval.label)}
                     opacity={0.65}
@@ -441,15 +536,28 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
             <rect
               x={overviewX(domain()[0])}
               y={OVERVIEW_TOP}
-              width={Math.max(2, overviewX(domain()[1]) - overviewX(domain()[0]))}
+              width={Math.max(
+                2,
+                overviewX(domain()[1]) - overviewX(domain()[0]),
+              )}
               height={OVERVIEW_HEIGHT}
               class="timer-overview-window"
             />
 
-            <text x={LEFT - 12} y={OVERVIEW_TOP + 15} text-anchor="end" class="timer-ruler-label">
+            <text
+              x={LEFT - 12}
+              y={OVERVIEW_TOP + 15}
+              text-anchor="end"
+              class="timer-ruler-label"
+            >
               window
             </text>
-            <text x={LEFT - 12} y={RULER_TOP + 13} text-anchor="end" class="timer-ruler-label">
+            <text
+              x={LEFT - 12}
+              y={RULER_TOP + 13}
+              text-anchor="end"
+              class="timer-ruler-label"
+            >
               time
             </text>
 
@@ -463,7 +571,12 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
                     y2={height() - BOTTOM}
                     class="timer-gridline"
                   />
-                  <text x={x(tick)} y={RULER_TOP + 13} text-anchor="middle" class="timer-axis-label">
+                  <text
+                    x={x(tick)}
+                    y={RULER_TOP + 13}
+                    text-anchor="middle"
+                    class="timer-axis-label"
+                  >
                     {formatOffset(tick)}
                   </text>
                 </g>
@@ -481,7 +594,8 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
               {(track, trackIndex) => {
                 const y = TRACK_TOP + trackIndex() * (TRACK_HEIGHT + TRACK_GAP);
                 const laneChanged = () =>
-                  trackIndex() === 0 || tracks()[trackIndex() - 1]?.lane !== track.lane;
+                  trackIndex() === 0 ||
+                  tracks()[trackIndex() - 1]?.lane !== track.lane;
                 return (
                   <g>
                     <rect
@@ -500,13 +614,19 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
                       class="timer-lane-label"
                       classList={{ "timer-lane-child": track.depth > 0 }}
                     >
-                      {track.depth === 0 ? truncate(track.lane, 28) : `↳ depth ${track.depth + 1}`}
+                      {track.depth === 0
+                        ? truncate(track.lane, 28)
+                        : `↳ depth ${track.depth + 1}`}
                     </text>
-                    <For each={track.intervals}>
+                    <For
+                      each={track.intervals.filter((interval) =>
+                        visible().has(interval.id),
+                      )}
+                    >
                       {(interval) => {
-                        if (!visible().has(interval.id)) return null;
-                        const [left, right] = barBounds(interval);
-                        const width = right - left;
+                        const bounds = createMemo(() => barBounds(interval));
+                        const left = () => bounds()[0];
+                        const width = () => bounds()[1] - bounds()[0];
                         const inspection = () => inspections().get(interval.id);
                         return (
                           <g>
@@ -517,9 +637,9 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
                               aria-label={`${interval.label} · ${interval.durationLabel} · ${interval.lane} · depth ${(inspection()?.depth ?? 0) + 1}`}
                               aria-keyshortcuts="Enter Space ArrowLeft ArrowRight ArrowUp ArrowDown Escape"
                               data-timeline-interval-id={interval.id}
-                              x={left}
+                              x={left()}
                               y={y + 3}
-                              width={width}
+                              width={width()}
                               height={TRACK_HEIGHT - 6}
                               rx={2}
                               fill={colorFor(interval.label)}
@@ -541,18 +661,23 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
                                 selectById(interval.id, false);
                                 zoomTo(interval);
                               }}
-                              onKeyDown={(event) => onBarKeyDown(event, interval)}
+                              onKeyDown={(event) =>
+                                onBarKeyDown(event, interval)
+                              }
                             >
                               <title>{`${interval.label} · ${interval.durationLabel}`}</title>
                             </rect>
-                            <Show when={width > 98}>
+                            <Show when={width() > 98}>
                               <text
-                                x={left + 6}
+                                x={left() + 6}
                                 y={y + TRACK_HEIGHT / 2}
                                 dominant-baseline="middle"
                                 class="timer-bar-label"
                               >
-                                {truncate(interval.label, Math.max(8, Math.floor(width / 7)))}
+                                {truncate(
+                                  interval.label,
+                                  Math.max(8, Math.floor(width() / 7)),
+                                )}
                               </text>
                             </Show>
                           </g>
@@ -579,8 +704,15 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
                 );
               }}
             </Show>
-            <text x={LEFT} y={height() - 8} class="timer-axis-label">{formatOffset(domain()[0])}</text>
-            <text x={LEFT + plotWidth} y={height() - 8} text-anchor="end" class="timer-axis-label">
+            <text x={LEFT} y={height() - 8} class="timer-axis-label">
+              {formatOffset(domain()[0])}
+            </text>
+            <text
+              x={LEFT + plotWidth}
+              y={height() - 8}
+              text-anchor="end"
+              class="timer-axis-label"
+            >
               {formatOffset(domain()[1])}
             </text>
           </svg>
@@ -591,13 +723,17 @@ export function ScopeTimeline(props: ScopeTimelineProps) {
             <div class="timeline-tooltip timer-tooltip" aria-live="polite">
               <strong>{interval().label}</strong>
               <span>{interval().lane}</span>
-              <span>{formatOffset(interval().start)} → {formatOffset(interval().end)}</span>
+              <span>
+                {formatOffset(interval().start)} →{" "}
+                {formatOffset(interval().end)}
+              </span>
               <span class="timer-duration">{interval().durationLabel}</span>
-              <span class="muted">click to inspect · double-click to focus</span>
+              <span class="muted">
+                click to inspect · double-click to focus
+              </span>
             </div>
           )}
         </Show>
-
       </Show>
     </section>
   );
