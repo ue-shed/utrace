@@ -60,6 +60,25 @@ timing.
 
 ## Run it
 
+The browser report also records `analysis_to_data_ready_ms` per sample and
+`application_medians_ms.analysis_to_data_ready` as its median. This is the
+elapsed worker-clock interval from `wasm.session.start` to the **start** of
+`wasm.session.finish.json_serialize`: analysis data and retained indexes are
+complete, but final JSON serialization has not started. It includes session
+construction, file-read waits, progressive ingest and its progress reporting,
+provider analysis, CPU timer aggregation, and index completion. WASM module and
+thread-pool initialization, final JSON serialization/transfer, page JSON decoding,
+and painting are excluded.
+
+This interval counts concurrent work once. It is elapsed latency, not CPU time;
+do not derive it by adding child spans or subtracting aggregation from finish
+when other work overlaps. The existing phase spans remain useful for attribution.
+The metric includes more work than Unreal's analysis-only timer because our timer
+aggregates are already complete. No new equivalence ratio is inferred from it.
+Historical aggregate reports lack these endpoints and cannot reconstruct this
+median by adding or subtracting phase medians; rerun the benchmark (or calculate
+from complete per-capture span exports).
+
 From `web/`:
 
 ```powershell

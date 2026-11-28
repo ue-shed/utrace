@@ -6,12 +6,8 @@ import { scaleBand, scaleLinear, scaleOrdinal, scalePoint } from "d3-scale";
 import { For, Show, createMemo, createSignal, type JSX } from "solid-js";
 import { cyclesToMs } from "../lib/analysis-range";
 import { downsampleMinMax } from "../lib/chart-downsampling";
-import {
-  brushForFrameSelection,
-  frameSelectionFromBrush,
-  type BrushRange,
-  type FrameSelection,
-} from "../lib/frame-selection";
+import type { FrameSelection } from "../lib/frame-selection";
+import { FrameNavigatorPlot } from "./utrace/FrameNavigatorPlot";
 import type { FrameTimingSummary } from "../lib/types";
 
 type ChartFrameProps = {
@@ -42,9 +38,14 @@ export function ChartFrame(props: ChartFrameProps) {
       </header>
       <Show
         when={props.hasData}
-        fallback={<p class="chart-empty">{props.empty ?? "No data for this chart."}</p>}
+        fallback={
+          <p class="chart-empty">{props.empty ?? "No data for this chart."}</p>
+        }
       >
-        <div class="chart-canvas" style={{ height: `${props.height ?? 260}px` }}>
+        <div
+          class="chart-canvas"
+          style={{ height: `${props.height ?? 260}px` }}
+        >
           {props.children}
         </div>
       </Show>
@@ -104,7 +105,11 @@ export function HorizontalBars(props: {
   });
 
   return (
-    <ChartFrame title={props.title} subtitle={props.subtitle} hasData={data().length > 0}>
+    <ChartFrame
+      title={props.title}
+      subtitle={props.subtitle}
+      hasData={data().length > 0}
+    >
       <Chart
         definition={definition()}
         height={260}
@@ -135,7 +140,14 @@ export function LineSeriesChart(props: {
         const value = Number(datum[series.key]);
         if (!Number.isFinite(value)) return [];
         const x = String(datum[props.xKey] ?? datumIndex);
-        return [{ x, series: series.name, value, key: `${series.key}:${x}:${datumIndex}` }];
+        return [
+          {
+            x,
+            series: series.name,
+            value,
+            key: `${series.key}:${x}:${datumIndex}`,
+          },
+        ];
       }),
     ),
   );
@@ -158,7 +170,10 @@ export function LineSeriesChart(props: {
         ],
         x: {
           scale: scalePoint<string>().domain(labels).padding(0.25),
-          axis: { ticks: { count: 8 }, tickLabels: { thin: { priority: "ends" } } },
+          axis: {
+            ticks: { count: 8 },
+            tickLabels: { thin: { priority: "ends" } },
+          },
         },
         y: {
           scale: scaleLinear()
@@ -168,7 +183,10 @@ export function LineSeriesChart(props: {
           axis: { ticks: { count: 5, format: formatCompact } },
         },
         color: {
-          scale: scaleOrdinal(seriesNames, CHART_COLORS.slice(0, seriesNames.length)),
+          scale: scaleOrdinal(
+            seriesNames,
+            CHART_COLORS.slice(0, seriesNames.length),
+          ),
           legend: colorLegend({ label: "Series", placement: "top" }),
         },
       },
@@ -223,23 +241,19 @@ export type FramePoint = {
   frame: string;
   frame_number: number;
   frame_ms: number;
+  frame_cycles: number;
   gpu_submitted_work_ms: number;
   gpu_submitted_work: number;
   begin_cycle: number;
   end_cycle: number;
 };
 
-type FrameSeriesDatum = {
-  index: number;
-  frame: string;
-  frame_number: number;
-  series: string;
-  value: number;
-  key: string;
-};
-
-type FrameSeries = {
-  key: "frame_ms" | "gpu_submitted_work_ms" | "gpu_submitted_work";
+export type FrameSeries = {
+  key:
+    | "frame_cycles"
+    | "frame_ms"
+    | "gpu_submitted_work_ms"
+    | "gpu_submitted_work";
   name: string;
   color: string;
 };
@@ -247,7 +261,10 @@ type FrameSeries = {
 const METRIC_OPTIONS: { id: FrameYMetric; label: string }[] = [
   { id: "frame_ms", label: "Frame marker ms" },
   { id: "frame_gpu_ms", label: "Frame + GPU submitted work ms" },
-  { id: "gpu_submitted_work_ms", label: "GPU submitted work ms (sum, not GPU frame time)" },
+  {
+    id: "gpu_submitted_work_ms",
+    label: "GPU submitted work ms (sum, not GPU frame time)",
+  },
   { id: "gpu_submitted_work_cycles", label: "GPU submitted work cycles (sum)" },
 ];
 
@@ -260,13 +277,15 @@ export function buildFramePoints(
     const frame_ms =
       frame.duration_seconds != null
         ? frame.duration_seconds * 1000
-        : cyclesToMs(frame.duration_cycles, cycleFrequency) ?? 0;
+        : (cyclesToMs(frame.duration_cycles, cycleFrequency) ??
+          frame.duration_cycles);
     const gpu_submitted_work_ms =
       cyclesToMs(frame.gpu_submitted_work_cycles, cycleFrequency) ?? 0;
     return {
       frame: frameLabel?.(frame) ?? String(frame.frame_number),
       frame_number: frame.frame_number,
       frame_ms,
+      frame_cycles: frame.duration_cycles,
       gpu_submitted_work_ms,
       gpu_submitted_work: frame.gpu_submitted_work_cycles,
       begin_cycle: frame.begin_cycle,
@@ -297,28 +316,35 @@ export function FrameCostBrushChart(props: {
   const canConvertGpu = () =>
     props.cycleFrequency != null && props.cycleFrequency > 0;
   const renderedFrames = createMemo(() => {
-    if (!props.renderPointBudget) return props.frames;
     return downsampleMinMax({
       values: props.frames,
-      maxPoints: props.renderPointBudget,
-      metrics: (frame) => frameMetricValues(frame, metric(), props.cycleFrequency),
+      maxPoints: props.renderPointBudget ?? 1000,
+      metrics: (frame) =>
+        frameMetricValues(frame, metric(), props.cycleFrequency),
     });
   });
   const points = createMemo(() =>
     buildFramePoints(renderedFrames(), props.cycleFrequency, props.frameLabel),
   );
-  const frameNumbers = createMemo(() => points().map((point) => point.frame_number));
-  const brush = createMemo(() =>
-    brushForFrameSelection({
-      frameNumbers: frameNumbers(),
-      selection: props.selection,
-    }),
-  );
-
   const series = createMemo((): FrameSeries[] => {
+    if (
+      !canConvertGpu() &&
+      props.frames.every((frame) => frame.duration_seconds == null) &&
+      (metric() === "frame_ms" || metric() === "frame_gpu_ms")
+    ) {
+      return [
+        {
+          key: "frame_cycles",
+          name: "Frame cycles (clock unavailable)",
+          color: CHART_COLORS[0],
+        },
+      ];
+    }
     switch (metric()) {
       case "frame_ms":
-        return [{ key: "frame_ms", name: "Frame marker ms", color: CHART_COLORS[0] }];
+        return [
+          { key: "frame_ms", name: "Frame marker ms", color: CHART_COLORS[0] },
+        ];
       case "gpu_submitted_work_ms":
         return [
           {
@@ -340,7 +366,9 @@ export function FrameCostBrushChart(props: {
         return [
           { key: "frame_ms", name: "Frame marker ms", color: CHART_COLORS[0] },
           {
-            key: canConvertGpu() ? "gpu_submitted_work_ms" : "gpu_submitted_work",
+            key: canConvertGpu()
+              ? "gpu_submitted_work_ms"
+              : "gpu_submitted_work",
             name: canConvertGpu()
               ? "GPU submitted work ms"
               : "GPU submitted work cycles",
@@ -349,54 +377,24 @@ export function FrameCostBrushChart(props: {
         ];
     }
   });
-  const dualUnits = createMemo(() => metric() === "frame_gpu_ms" && !canConvertGpu());
+  const dualUnits = createMemo(
+    () => metric() === "frame_gpu_ms" && !canConvertGpu(),
+  );
   const subtitle = createMemo(() => {
-    if (metric() === "gpu_submitted_work_ms" || metric() === "gpu_submitted_work_cycles") {
+    if (
+      metric() === "gpu_submitted_work_ms" ||
+      metric() === "gpu_submitted_work_cycles"
+    ) {
       return "GPU submitted work is the sum of overlapping GPU intervals whose CPU submit time fell in the marker — not Insights GPU frame time.";
     }
     if (metric() === "frame_gpu_ms" && canConvertGpu()) {
       return "Frame marker ms is BeginFrame→EndFrame. GPU submitted work is a sum of scopes, not GPU frame duration.";
     }
     if (dualUnits()) {
-      return "The capture has no cycle frequency, so milliseconds and GPU cycles are shown as aligned small multiples instead of a misleading dual axis.";
+      return "Clock frequency is unavailable. Select a metric in raw cycles.";
     }
-    return "BeginFrame→EndFrame marker duration (Insights Frames track). Use the range controls to focus this chart without changing the CPU query range.";
+    return "BeginFrame→EndFrame marker duration. Commit a range to inspect its CPU work.";
   });
-
-  const rowsFor = (selectedSeries: readonly FrameSeries[]) =>
-    points().flatMap((point, index) =>
-      selectedSeries.map((item) => ({
-        index,
-        frame: point.frame,
-        frame_number: point.frame_number,
-        series: item.name,
-        value: point[item.key],
-        key: `${item.key}:${point.frame_number}:${index}`,
-      })),
-    );
-
-  const primarySeries = createMemo(() => (dualUnits() ? series().slice(0, 1) : series()));
-  const primaryRows = createMemo(() => rowsFor(primarySeries()));
-  const primaryDefinition = createMemo(() =>
-    createFrameDefinition(primaryRows(), primarySeries(), points()),
-  );
-  const secondarySeries = createMemo(() => (dualUnits() ? series().slice(1) : []));
-  const secondaryRows = createMemo(() => rowsFor(secondarySeries()));
-  const secondaryDefinition = createMemo(() =>
-    createFrameDefinition(secondaryRows(), secondarySeries(), points()),
-  );
-
-  const changeRange = (edge: "start" | "end", nextIndex: number, commit: boolean) => {
-    const current = brush();
-    if (!current) return;
-    const next: BrushRange =
-      edge === "start"
-        ? { startIndex: Math.min(nextIndex, current.endIndex), endIndex: current.endIndex }
-        : { startIndex: current.startIndex, endIndex: Math.max(nextIndex, current.startIndex) };
-    const selection = frameSelectionFromBrush({ frameNumbers: frameNumbers(), brush: next });
-    if (commit) props.onSelectionCommit?.(selection);
-    else props.onSelectionChange?.(selection);
-  };
 
   return (
     <ChartFrame
@@ -409,7 +407,9 @@ export function FrameCostBrushChart(props: {
           <span>Y metric</span>
           <select
             value={metric()}
-            onChange={(event) => setMetric(event.currentTarget.value as FrameYMetric)}
+            onChange={(event) =>
+              setMetric(event.currentTarget.value as FrameYMetric)
+            }
           >
             <For each={METRIC_OPTIONS}>
               {(option) => <option value={option.id}>{option.label}</option>}
@@ -418,123 +418,17 @@ export function FrameCostBrushChart(props: {
         </label>
       }
     >
-      <div class="frame-chart-stack">
-        <Chart
-          definition={primaryDefinition()}
-          height={dualUnits() ? 190 : props.height ?? 300}
-          ariaLabel="Frame marker timing across the capture"
-        />
-        <Show when={dualUnits()}>
-          <Chart
-            definition={secondaryDefinition()}
-            height={150}
-            ariaLabel="GPU submitted work cycles across the capture"
-          />
-        </Show>
-        <Show when={brush()} keyed>
-          {(range) => (
-            <div class="chart-range-editor" aria-label="Visible frame range">
-              <label>
-                <span>Range start</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0, frameNumbers().length - 1)}
-                  value={range.startIndex}
-                  onInput={(event) =>
-                    changeRange("start", Number(event.currentTarget.value), false)
-                  }
-                  onChange={(event) =>
-                    changeRange("start", Number(event.currentTarget.value), true)
-                  }
-                />
-                <output>{points()[range.startIndex]?.frame ?? "—"}</output>
-              </label>
-              <label>
-                <span>Range end</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0, frameNumbers().length - 1)}
-                  value={range.endIndex}
-                  onInput={(event) =>
-                    changeRange("end", Number(event.currentTarget.value), false)
-                  }
-                  onChange={(event) =>
-                    changeRange("end", Number(event.currentTarget.value), true)
-                  }
-                />
-                <output>{points()[range.endIndex]?.frame ?? "—"}</output>
-              </label>
-              <button
-                type="button"
-                class="btn ghost compact"
-                disabled={!props.selection}
-                onClick={() => props.onSelectionClear?.()}
-              >
-                Full capture
-              </button>
-            </div>
-          )}
-        </Show>
-      </div>
+      <FrameNavigatorPlot
+        frames={props.frames}
+        points={points()}
+        series={series()}
+        cycleFrequency={props.cycleFrequency}
+        selection={props.selection}
+        onChange={props.onSelectionChange}
+        onCommit={props.onSelectionCommit}
+        onClear={props.onSelectionClear}
+      />
     </ChartFrame>
-  );
-}
-
-function createFrameDefinition(
-  rows: FrameSeriesDatum[],
-  series: readonly FrameSeries[],
-  points: readonly FramePoint[],
-) {
-  const upperIndex = Math.max(1, points.length - 1);
-  const labels = points.map((point) => point.frame);
-  const names = series.map((item) => item.name);
-  return defineChart(
-    {
-      marks: [
-        lineY(rows, {
-          x: "index",
-          y: "value",
-          z: "series",
-          color: "series",
-          key: "key",
-          strokeWidth: 2,
-          points: rows.length < 160,
-        }),
-      ],
-      x: {
-        scale: scaleLinear().domain([0, upperIndex]),
-        axis: {
-          ticks: {
-            count: 8,
-            format: (value) => labels[Math.round(Number(value))] ?? "",
-          },
-          tickLabels: { thin: { priority: "ends" } },
-        },
-      },
-      y: {
-        scale: scaleLinear()
-          .domain([0, max(rows, (row) => row.value) ?? 1])
-          .nice(),
-        grid: true,
-        axis: { ticks: { count: 5, format: formatCompact } },
-      },
-      color: {
-        scale: scaleOrdinal(
-          names,
-          series.map((item) => item.color),
-        ),
-        legend: colorLegend({ placement: "top" }),
-      },
-    },
-    {
-      tooltip: {
-        use: tooltip,
-        format: (point) => `${formatNumber(Number(point.yValue))}`,
-        formatGroup: (focused) => focused[0]?.datum.frame ?? "Frame",
-      },
-    },
   );
 }
 
@@ -546,7 +440,8 @@ function frameMetricValues(
   const frameMs =
     frame.duration_seconds != null
       ? frame.duration_seconds * 1000
-      : cyclesToMs(frame.duration_cycles, cycleFrequency) ?? 0;
+      : (cyclesToMs(frame.duration_cycles, cycleFrequency) ??
+        frame.duration_cycles);
   const gpuSubmittedWorkMs =
     cyclesToMs(frame.gpu_submitted_work_cycles, cycleFrequency) ?? 0;
   switch (metric) {
@@ -572,7 +467,9 @@ function truncate(value: string, maximum: number): string {
 
 function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return "—";
-  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 3 }).format(value);
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 3 }).format(
+    value,
+  );
 }
 
 function formatCompact(value: number): string {

@@ -6,8 +6,8 @@ export function Shell(props: ParentProps) {
     <div class="shell">
       <header class="topbar">
         <A href="/" class="brand">
-          <span class="brand-mark">UE</span>
-          <span class="brand-name">parser</span>
+          <span class="brand-mark">UT</span>
+          <span class="brand-name">utrace</span>
         </A>
         <nav class="nav">
           <A href="/uasset" activeClass="active" end={false}>

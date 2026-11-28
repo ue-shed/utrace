@@ -37,6 +37,7 @@ export const UTRACE_SPAN = {
   sessionFinishJson: "wasm.session.finish.json_serialize",
   sessionCancel: "wasm.session.cancel",
   timelineQuery: "wasm.timeline.query_and_serialize",
+  timerStatsQuery: "wasm.timer_stats.query_and_serialize",
   gpuTimelineQuery: "wasm.gpu_timeline.query_and_serialize",
 } as const;
 

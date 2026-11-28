@@ -8,6 +8,10 @@ use crate::utrace::{
 #[derive(Clone, Copy)]
 pub(super) enum LiveEventKind {
     Other,
+    NewTrace,
+    ThreadInfo,
+    CpuSpec,
+    CpuMetadata,
     CpuBatch,
     Frame(FrameMarkerKind),
     GpuBeginWork,
@@ -15,6 +19,16 @@ pub(super) enum LiveEventKind {
 }
 
 pub(super) enum LiveEvent {
+    NewTrace(crate::utrace::TracePrologue),
+    ThreadInfo(crate::utrace::TraceThreadInfo),
+    CpuSpec {
+        id: u32,
+        name: String,
+    },
+    CpuMetadata {
+        id: u32,
+        spec_id: u32,
+    },
     Frame(FrameMarker),
     GpuBeginWork {
         queue_id: u32,
@@ -30,6 +44,10 @@ pub(super) enum LiveEvent {
 impl From<&EventTypeInfo> for LiveEventKind {
     fn from(event: &EventTypeInfo) -> Self {
         match (event.logger.as_str(), event.event.as_str()) {
+            ("$Trace", "NewTrace") => Self::NewTrace,
+            ("$Trace", "ThreadInfo") => Self::ThreadInfo,
+            ("CpuProfiler", "EventSpec") => Self::CpuSpec,
+            ("CpuProfiler", "Metadata") => Self::CpuMetadata,
             ("CpuProfiler", "EventBatchV3") => Self::CpuBatch,
             ("Misc", "BeginFrame") => Self::Frame(FrameMarkerKind::Begin),
             ("Misc", "EndFrame") => Self::Frame(FrameMarkerKind::End),
@@ -42,7 +60,7 @@ impl From<&EventTypeInfo> for LiveEventKind {
 
 impl LiveEventKind {
     pub(super) fn needs_provider(self) -> bool {
-        matches!(self, Self::Frame(_) | Self::GpuBeginWork | Self::GpuEndWork)
+        !matches!(self, Self::Other | Self::CpuBatch)
     }
 
     pub(super) fn decode(
@@ -53,6 +71,23 @@ impl LiveEventKind {
         thread_id: u16,
     ) -> Result<Option<LiveEvent>, TraceError> {
         Ok(Some(match self {
+            Self::NewTrace => {
+                LiveEvent::NewTrace(crate::utrace::decode_new_trace(event, data, base_offset)?)
+            }
+            Self::ThreadInfo => {
+                LiveEvent::ThreadInfo(crate::utrace::decode_thread_info(event, data, base_offset)?)
+            }
+            Self::CpuSpec => {
+                let spec = crate::utrace::decode_cpu_event_spec(event, data, base_offset)?;
+                LiveEvent::CpuSpec {
+                    id: spec.id,
+                    name: spec.name,
+                }
+            }
+            Self::CpuMetadata => LiveEvent::CpuMetadata {
+                id: read_u32_field(event, data, "Id", base_offset)?,
+                spec_id: read_u32_field(event, data, "SpecId", base_offset)?,
+            },
             Self::Frame(kind) => LiveEvent::Frame(decode_frame_marker(
                 event,
                 data,

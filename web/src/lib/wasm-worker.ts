@@ -199,6 +199,7 @@ self.onmessage = async (event: MessageEvent<WasmRequest>) => {
       if (progressiveReaders.has(request.session_id)) throw new Error("capture is already being read");
       const reader = request.file.stream().getReader();
       progressiveReaders.set(request.session_id, reader);
+      let lastYield = performance.now();
       try {
         for (;;) {
           const { value, done } = await reader.read();
@@ -207,6 +208,11 @@ self.onmessage = async (event: MessageEvent<WasmRequest>) => {
           }
           if (done) break;
           for (let offset = 0; offset < value.byteLength; offset += 1024 * 1024) {
+            if (performance.now() - lastYield >= 32) {
+              await new Promise<void>(resolve => setTimeout(resolve, 0));
+              lastYield = performance.now();
+              if (progressiveSessions.get(request.session_id) !== session) throw new Error("WASM parsing cancelled");
+            }
             const chunk = value.subarray(offset, Math.min(value.byteLength, offset + 1024 * 1024));
             const beforeParse = performance.now();
             const json = session.push_chunk(chunk);
@@ -276,7 +282,7 @@ self.onmessage = async (event: MessageEvent<WasmRequest>) => {
       const beforeParse = performance.now();
       const json = session.query_timer_stats(JSON.stringify(request.options));
       const parseMs = performance.now() - beforeParse;
-      spans.push(remoteSpan({ name: UTRACE_SPAN.timelineQuery, domain: "wasm", started: beforeParse }));
+      spans.push(remoteSpan({ name: UTRACE_SPAN.timerStatsQuery, domain: "wasm", started: beforeParse }));
       spans.push(requestSpan(request, started));
       self.postMessage({ id: request.id, ok: true, json, timing: { wasm_copy_ms: 0, parse_ms: parseMs, spans }, sent_at: performance.now() } satisfies WasmResponse);
       return;

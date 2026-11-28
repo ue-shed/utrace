@@ -263,7 +263,6 @@ impl<'a> ThreadCursor<'a> {
 /// Protocol 5 appends events to a thread-local stream. Consumers whose state is
 /// entirely thread-local can therefore process different streams in parallel
 /// while retaining the exact event order within each stream.
-#[cfg(feature = "utrace-parallel")]
 pub(crate) fn visit_normal_thread_events<'a>(
     thread_id: u16,
     stream: &'a [u8],

@@ -72,9 +72,54 @@ impl CpuMonotonicTimelineIndex {
         &self.stats
     }
 
+    fn view(&self) -> TimelineView<'_> {
+        TimelineView {
+            info: &self.info,
+            strings: &self.strings,
+            threads: &self.threads,
+            specs: Catalog::Sorted(&self.specs),
+            metadata: Catalog::Sorted(&self.metadata),
+            incomplete: self.stats.completed_scope_count < self.stats.begin_count,
+        }
+    }
     pub fn query(
         &self,
         query: &CpuTimelineQuery,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.view().query(query, false)
+    }
+    /// Retain the longest visible spans when drawing a bounded overview.
+    pub fn query_overview(
+        &self,
+        query: &CpuTimelineQuery,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.view().query(query, true)
+    }
+    pub fn aggregate_timers(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        self.view().aggregate_timers(query)
+    }
+}
+
+enum Catalog<'a, T> {
+    Sorted(&'a [T]),
+    Building(&'a FxHashMap<u32, T>),
+}
+struct TimelineView<'a> {
+    info: &'a CpuTimelineIndexInfo,
+    strings: &'a [u8],
+    threads: &'a FxHashMap<u16, ThreadTimeline>,
+    specs: Catalog<'a, SpecCatalogRecord>,
+    metadata: Catalog<'a, MetadataCatalogRecord>,
+    incomplete: bool,
+}
+impl TimelineView<'_> {
+    pub fn query(
+        &self,
+        query: &CpuTimelineQuery,
+        overview: bool,
     ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
         let start_cycle = query.start_cycle.or(self.info.begin_cycle).unwrap_or(0);
         let end_cycle = query
@@ -90,7 +135,7 @@ impl CpuMonotonicTimelineIndex {
         let needle = query.search.as_ref().map(|value| value.to_lowercase());
         let mut hits = BinaryHeap::with_capacity(limit);
         let mut interval_count = 0_u64;
-        for (&thread_id, timeline) in &self.threads {
+        for (&thread_id, timeline) in self.threads {
             if query.thread_id.is_some_and(|wanted| wanted != thread_id) {
                 continue;
             }
@@ -100,7 +145,7 @@ impl CpuMonotonicTimelineIndex {
                     let name = self.timer_name(timer);
                     let rendered_name = timer
                         .rendered_name
-                        .and_then(|reference| text_at(&self.strings, reference));
+                        .and_then(|reference| text_at(self.strings, reference));
                     !name.to_lowercase().contains(needle)
                         && !rendered_name.is_some_and(|name| name.to_lowercase().contains(needle))
                 }) {
@@ -108,6 +153,11 @@ impl CpuMonotonicTimelineIndex {
                 }
                 interval_count = interval_count.saturating_add(1);
                 let hit = QueryHit {
+                    priority: if overview {
+                        u64::MAX - end.min(end_cycle).saturating_sub(begin.max(start_cycle))
+                    } else {
+                        0
+                    },
                     start_cycle: begin,
                     end_cycle: end,
                     thread_id,
@@ -120,7 +170,7 @@ impl CpuMonotonicTimelineIndex {
                 }
             });
         }
-        let intervals = hits
+        let mut intervals: Vec<CpuTimelineInterval> = hits
             .into_sorted_vec()
             .into_iter()
             .map(|hit| {
@@ -141,11 +191,19 @@ impl CpuMonotonicTimelineIndex {
                     metadata_id: timer.metadata_id,
                     rendered_name: timer
                         .rendered_name
-                        .and_then(|reference| text_at(&self.strings, reference))
+                        .and_then(|reference| text_at(self.strings, reference))
                         .map(str::to_owned),
                 }
             })
             .collect();
+        intervals.sort_by_key(|interval| {
+            (
+                interval.start_cycle,
+                interval.end_cycle,
+                interval.thread_id,
+                interval.spec_id,
+            )
+        });
         Ok(CpuTimelineQueryResult {
             index: self.info.clone(),
             begin_cycle: start_cycle,
@@ -179,7 +237,7 @@ impl CpuMonotonicTimelineIndex {
         let mut aggregates = FxHashMap::<CpuTimerRef, TimerStatsAccumulator>::default();
         let mut interval_count = 0_u64;
         let mut exceeded_identity_limit = false;
-        for (&thread_id, timeline) in &self.threads {
+        for (&thread_id, timeline) in self.threads {
             if query.thread_id.is_some_and(|wanted| wanted != thread_id) {
                 continue;
             }
@@ -192,12 +250,26 @@ impl CpuMonotonicTimelineIndex {
                     let name = self.timer_name(timer);
                     let rendered_name = timer
                         .rendered_name
-                        .and_then(|reference| text_at(&self.strings, reference));
+                        .and_then(|reference| text_at(self.strings, reference));
                     !name.to_lowercase().contains(needle)
                         && !rendered_name.is_some_and(|name| name.to_lowercase().contains(needle))
                 }) {
                     return;
                 }
+                let timer_ref = match query.group_by {
+                    crate::utrace_timer_stats::TimerGrouping::Identity => timer_ref,
+                    crate::utrace_timer_stats::TimerGrouping::Timer => {
+                        let timer = self.resolve_timer(timer_ref);
+                        // Preserve unresolved identities until their catalog record arrives.
+                        if self.spec(timer.spec_id).is_some()
+                            || matches!(timer_ref, CpuTimerRef::Spec(_))
+                        {
+                            CpuTimerRef::Spec(timer.spec_id)
+                        } else {
+                            timer_ref
+                        }
+                    }
+                };
                 if !aggregates.contains_key(&timer_ref)
                     && aggregates.len() >= MAX_AGGREGATED_TIMER_IDENTITIES
                 {
@@ -233,7 +305,7 @@ impl CpuMonotonicTimelineIndex {
                     name: self.timer_name(timer).into_owned(),
                     rendered_name: timer
                         .rendered_name
-                        .and_then(|reference| text_at(&self.strings, reference))
+                        .and_then(|reference| text_at(self.strings, reference))
                         .map(str::to_owned),
                     overlap_count: aggregate.overlap_count,
                     begin_count: aggregate.begin_count,
@@ -256,7 +328,7 @@ impl CpuMonotonicTimelineIndex {
         let response_truncated = timers.len() > limit;
         timers.truncate(limit);
         let mut index = self.info.clone();
-        index.truncated |= self.stats.completed_scope_count < self.stats.begin_count;
+        index.truncated |= self.incomplete;
         let truncated = index.truncated || response_truncated;
         Ok(CpuTimerStatsResult {
             index,
@@ -298,28 +370,34 @@ impl CpuMonotonicTimelineIndex {
     fn timer_name<'a>(&'a self, timer: ResolvedTimer) -> Cow<'a, str> {
         timer
             .name
-            .and_then(|reference| text_at(&self.strings, reference))
+            .and_then(|reference| text_at(self.strings, reference))
             .map(Cow::Borrowed)
             .unwrap_or_else(|| Cow::Owned(format!("#{}", timer.spec_id)))
     }
 
     fn spec(&self, id: u32) -> Option<&SpecCatalogRecord> {
-        self.specs
-            .binary_search_by_key(&id, |spec| spec.id)
-            .ok()
-            .map(|index| &self.specs[index])
+        match self.specs {
+            Catalog::Sorted(rows) => rows
+                .binary_search_by_key(&id, |row| row.id)
+                .ok()
+                .map(|i| &rows[i]),
+            Catalog::Building(rows) => rows.get(&id),
+        }
     }
-
     fn metadata(&self, id: u32) -> Option<&MetadataCatalogRecord> {
-        self.metadata
-            .binary_search_by_key(&id, |metadata| metadata.id)
-            .ok()
-            .map(|index| &self.metadata[index])
+        match self.metadata {
+            Catalog::Sorted(rows) => rows
+                .binary_search_by_key(&id, |row| row.id)
+                .ok()
+                .map(|i| &rows[i]),
+            Catalog::Building(rows) => rows.get(&id),
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct QueryHit {
+    priority: u64,
     start_cycle: u64,
     end_cycle: u64,
     thread_id: u16,
@@ -657,6 +735,42 @@ pub(crate) struct CpuMonotonicTimelineBuilder {
 }
 
 impl CpuMonotonicTimelineBuilder {
+    fn info(&self, cycle_frequency: Option<u64>) -> CpuTimelineIndexInfo {
+        CpuTimelineIndexInfo {
+            source_bytes: 0,
+            source_fingerprint: 0,
+            cycle_frequency,
+            total_interval_count: self.begin_count,
+            indexed_interval_count: self.threads.values().map(|t| t.completed_scope_count).sum(),
+            truncated: true,
+            begin_cycle: self.begin_cycle,
+            end_cycle: self.end_cycle,
+        }
+    }
+    fn view<'a>(&'a self, info: &'a CpuTimelineIndexInfo) -> TimelineView<'a> {
+        TimelineView {
+            info,
+            strings: &self.strings,
+            threads: &self.threads,
+            specs: Catalog::Building(&self.specs),
+            metadata: Catalog::Building(&self.metadata),
+            incomplete: true,
+        }
+    }
+    pub(crate) fn query(
+        &self,
+        query: &CpuTimelineQuery,
+        frequency: Option<u64>,
+    ) -> Result<CpuTimelineQueryResult, TimelineIndexError> {
+        self.view(&self.info(frequency)).query(query, true)
+    }
+    pub(crate) fn aggregate_timers(
+        &self,
+        query: &CpuTimerStatsQuery,
+        frequency: Option<u64>,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        self.view(&self.info(frequency)).aggregate_timers(query)
+    }
     /// Merge disjoint physical-thread pages without copying their columns.
     #[cfg(feature = "utrace-parallel")]
     pub(crate) fn merge_threads(&mut self, other: Self) {
@@ -800,7 +914,11 @@ impl CpuTimelineCatalogSink for CpuMonotonicTimelineBuilder {
     }
 
     fn register_metadata(&mut self, metadata_id: u32, spec_id: u32, rendered_name: Option<&str>) {
-        if self.metadata.contains_key(&metadata_id) {
+        if let Some(existing) = self.metadata.get_mut(&metadata_id) {
+            if existing.rendered_name.is_none() {
+                existing.rendered_name =
+                    rendered_name.map(|name| append_text(&mut self.strings, name));
+            }
             return;
         }
         let rendered_name = rendered_name.map(|name| append_text(&mut self.strings, name));
@@ -1177,6 +1295,54 @@ mod tests {
             .unwrap();
         assert_eq!(result.interval_count, 1);
         assert_eq!(result.timers[0].name, "selected");
+    }
+
+    #[test]
+    fn timer_grouping_combines_metadata_instances_without_losing_time() {
+        let mut builder = CpuMonotonicTimelineBuilder::new();
+        builder.register_spec(7, "Load object");
+        let count = MAX_AGGREGATED_TIMER_IDENTITIES as u32 + 1;
+        for id in 0..count {
+            builder.register_metadata(id, 7, None);
+            builder.append_begin(2, u64::from(id) * 2, CpuTimerRef::Metadata(id));
+            builder.append_end(2, u64::from(id) * 2 + 1);
+        }
+        let index = builder.finish(SourceIdentity::from_bytes(b"trace"), Some(10));
+        let result = index
+            .aggregate_timers(&CpuTimerStatsQuery {
+                group_by: crate::utrace_timer_stats::TimerGrouping::Timer,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(result.distinct_timer_count, 1);
+        assert_eq!(result.timers[0].overlap_count, u64::from(count));
+        assert_eq!(result.timers[0].clipped_inclusive_cycles, u64::from(count));
+        assert_eq!(result.timers[0].metadata_id, None);
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn overview_retains_late_visible_work_instead_of_only_the_first_events() {
+        let mut builder = CpuMonotonicTimelineBuilder::new();
+        builder.register_spec(1, "tiny");
+        builder.register_spec(2, "late work");
+        for cycle in 0..20 {
+            builder.append_begin(2, cycle * 2, CpuTimerRef::Spec(1));
+            builder.append_end(2, cycle * 2 + 1);
+        }
+        builder.append_begin(2, 100, CpuTimerRef::Spec(2));
+        builder.append_end(2, 200);
+        let index = builder.finish(SourceIdentity::from_bytes(b"trace"), Some(10));
+        let query = CpuTimelineQuery {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let exact = index.query(&query).unwrap();
+        assert!(exact.intervals.iter().all(|row| row.name == "tiny"));
+        let overview = index.query_overview(&query).unwrap();
+        assert_eq!(overview.interval_count, 21);
+        assert!(overview.truncated);
+        assert_eq!(overview.intervals[1].name, "late work");
     }
 
     #[test]
