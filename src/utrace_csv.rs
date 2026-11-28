@@ -6,6 +6,7 @@ use crate::utrace::{
     CsvDashboard, CsvDurationSample, CsvValueSample, EventTypeInfo, TraceError, read_f32_field,
     read_i32_field, read_u8_field, read_u64_field,
 };
+use crate::utrace_csv_capture::{CsvCaptureProvider, CsvCaptureRoute};
 
 const MAX_DURATION_SAMPLES: usize = 40;
 const MAX_VALUE_SAMPLES: usize = 40;
@@ -31,6 +32,7 @@ pub(crate) struct CsvSampleProvider {
     duration_samples: Vec<CsvDurationSample>,
     value_samples: Vec<CsvValueSample>,
     unresolved_stats: u64,
+    captures: CsvCaptureProvider,
 }
 
 impl CsvSampleProvider {
@@ -131,6 +133,19 @@ impl CsvSampleProvider {
         Ok(())
     }
 
+    /// Capture bookkeeping, metadata, and CSV events (`BeginCapture`,
+    /// `EndCapture`, `Metadata`, `Event`), routed by a pre-resolved layout.
+    pub(crate) fn record_capture_event(
+        &mut self,
+        route: CsvCaptureRoute,
+        data: &[u8],
+        thread_id: u16,
+        base_offset: u64,
+    ) -> Result<(), TraceError> {
+        self.captures
+            .record_event(route, data, thread_id, base_offset)
+    }
+
     pub(crate) fn apply_to_dashboard(self, dashboard: &mut CsvDashboard) {
         dashboard.sample_events = self.sample_events;
         dashboard.begin_events = self.begin_events;
@@ -142,6 +157,7 @@ impl CsvSampleProvider {
         dashboard.sample_unresolved_stats = self.unresolved_stats;
         dashboard.duration_samples = self.duration_samples;
         dashboard.value_samples = self.value_samples;
+        self.captures.apply_to_dashboard(dashboard);
     }
 }
 
