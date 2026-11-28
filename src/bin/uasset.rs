@@ -117,6 +117,7 @@ enum UtraceCommand {
     Coverage(CoverageOptions),
     Html(UtraceHtmlOptions),
     Timeline(TimelineCommand),
+    Digest(DigestCommand),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -220,6 +221,9 @@ impl Command {
                 arguments.collect(),
             )?))),
             Some("html") => Ok(Self::Utrace(UtraceCommand::Html(Self::parse_utrace_html(
+                arguments.collect(),
+            )?))),
+            Some("digest") => Ok(Self::Utrace(UtraceCommand::Digest(parse_utrace_digest(
                 arguments.collect(),
             )?))),
             Some("timeline") => Ok(Self::Utrace(UtraceCommand::Timeline(
@@ -889,6 +893,8 @@ fn run_utrace(command: UtraceCommand) -> u8 {
         UtraceCommand::Html(options) => html_utrace(&options),
         UtraceCommand::Timeline(TimelineCommand::Index(options)) => timeline_index_utrace(&options),
         UtraceCommand::Timeline(TimelineCommand::Query(options)) => timeline_query_utrace(&options),
+        UtraceCommand::Digest(DigestCommand::Run(options)) => digest_utrace(&options),
+        UtraceCommand::Digest(DigestCommand::Help) => write_stdout(UTRACE_DIGEST_HELP.as_bytes()),
         UtraceCommand::Timeline(TimelineCommand::Help) => {
             write_stdout(UTRACE_TIMELINE_HELP.as_bytes())
         }
@@ -2894,6 +2900,191 @@ fn exit_code_for_package_error(error: &PackageError) -> u8 {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum DigestCommand {
+    Run(DigestCliOptions),
+    Help,
+}
+
+#[derive(Debug, PartialEq)]
+struct DigestCliOptions {
+    input: Input,
+    format: OutputFormat,
+    digest: utrace_parser::utrace_digest::DigestOptions,
+}
+
+// The only float option, `tree_min_share`, is validated into 0..=1, never NaN.
+impl Eq for DigestCliOptions {}
+impl Eq for DigestCommand {}
+
+const UTRACE_DIGEST_HELP: &str = "\
+Usage: uasset utrace digest <path|-> [options]
+
+Summarize a capture into a small, comparable digest (JSON is the product).
+
+Range (default: first to last completed Game frame):
+  --start-cycle <n>       Explicit half-open range start cycle.
+  --end-cycle <n>         Explicit half-open range end cycle.
+  --from-bookmark <text>  Start at the first bookmark whose message contains <text>.
+  --to-bookmark <text>    End at the first later bookmark containing <text>.
+
+Options:
+  --format text|json      Output format (default text).
+  --top <n>               Rows per thread table: top n by self plus top n by inclusive (default 10).
+  --tree-min-share <f>    Prune call-tree nodes below this share of traced time (default 0.01).
+  --max-regimes <n>       Cap on frame-time regimes (default 6, at most 16).
+";
+
+fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String> {
+    use utrace_parser::utrace_digest::RangeBoundRequest;
+    if matches!(
+        arguments.first().and_then(|argument| argument.to_str()),
+        Some("-h" | "--help")
+    ) {
+        return Ok(DigestCommand::Help);
+    }
+    let mut format = OutputFormat::Text;
+    let mut input = None;
+    let mut digest = utrace_parser::utrace_digest::DigestOptions::default();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let text = argument
+            .to_str()
+            .ok_or_else(|| "digest arguments must be valid UTF-8".to_owned())?;
+        let (flag, inline) = match text.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(OsString::from(value))),
+            _ => (text, None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| arguments.next())
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        let (slot, bound) = match flag {
+            "--start-cycle" => (
+                &mut digest.start,
+                RangeBoundRequest::Cycle(parse_u64_arg(&value()?, flag)?),
+            ),
+            "--from-bookmark" => (
+                &mut digest.start,
+                RangeBoundRequest::Bookmark(os_text(&value()?, flag)?),
+            ),
+            "--end-cycle" => (
+                &mut digest.end,
+                RangeBoundRequest::Cycle(parse_u64_arg(&value()?, flag)?),
+            ),
+            "--to-bookmark" => (
+                &mut digest.end,
+                RangeBoundRequest::Bookmark(os_text(&value()?, flag)?),
+            ),
+            "--format" => {
+                format = parse_format(&value()?)?;
+                continue;
+            }
+            "--top" => {
+                digest.top_rows = parse_usize_arg(&value()?, flag)?.max(1);
+                continue;
+            }
+            "--max-regimes" => {
+                digest.max_regimes = parse_usize_arg(&value()?, flag)?;
+                continue;
+            }
+            "--tree-min-share" => {
+                let raw = os_text(&value()?, flag)?;
+                digest.tree_min_share = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|share| (0.0..=1.0).contains(share))
+                    .ok_or_else(|| format!("{flag} requires a number in 0..=1, got {raw:?}"))?;
+                continue;
+            }
+            "-h" | "--help" => return Err("use `uasset utrace digest --help`".to_owned()),
+            _ if text.starts_with('-') && text != "-" => {
+                return Err(format!("unknown digest option {text:?}"));
+            }
+            _ if input.is_some() => return Err("digest accepts exactly one input".to_owned()),
+            "-" => {
+                input = Some(Input::Stdin);
+                continue;
+            }
+            _ => {
+                input = Some(Input::File(PathBuf::from(text)));
+                continue;
+            }
+        };
+        if slot.replace(bound).is_some() {
+            return Err(format!(
+                "{flag} conflicts with another bound for the same range edge"
+            ));
+        }
+    }
+    Ok(DigestCommand::Run(DigestCliOptions {
+        input: input.ok_or_else(|| "digest requires a file path or `-`".to_owned())?,
+        format,
+        digest,
+    }))
+}
+
+fn os_text(value: &std::ffi::OsStr, flag: &str) -> Result<String, String> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{flag} value is not valid UTF-8"))
+}
+
+#[cfg(feature = "utrace")]
+fn digest_utrace(options: &DigestCliOptions) -> u8 {
+    use utrace_parser::utrace_digest::DigestError;
+    let input_name = options.input.display_name();
+    let bytes = match read_input(&options.input) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput::io(input_name, error.to_string()),
+            );
+            return EXIT_IO;
+        }
+    };
+    let digest = match utrace_parser::utrace_digest::digest(&bytes, &options.digest) {
+        Ok(digest) => digest,
+        Err(DigestError::Trace(error)) => {
+            let exit_code = exit_code_for_trace_error(&error);
+            write_utrace_error(options.format, UtraceErrorOutput::trace(input_name, &error));
+            return exit_code;
+        }
+        Err(error) => {
+            let (kind, exit_code) = match error {
+                DigestError::Range(_) => ("range", EXIT_USAGE),
+                _ => ("unsupported_format", EXIT_UNSUPPORTED),
+            };
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput {
+                    kind,
+                    ..UtraceErrorOutput::io(input_name, error.to_string())
+                },
+            );
+            return exit_code;
+        }
+    };
+    let rendered = match options.format {
+        OutputFormat::Text => Ok(utrace_parser::utrace_digest::render_text(&digest).into_bytes()),
+        OutputFormat::Json => serde_json::to_vec(&digest).map(|mut rendered| {
+            rendered.push(b'\n');
+            rendered
+        }),
+    };
+    match rendered {
+        Ok(rendered) => write_stdout(&rendered),
+        Err(error) => {
+            eprintln!("uasset: failed to serialize utrace digest: {error}");
+            EXIT_INTERNAL
+        }
+    }
+}
+
 #[cfg(feature = "utrace")]
 fn exit_code_for_trace_error(error: &TraceError) -> u8 {
     match error.kind() {
@@ -4224,6 +4415,7 @@ Usage:
   uasset utrace html <path|-> [--output <file>]
   uasset utrace timeline index <path|-> --output <path> [--max-intervals <n>] [--format text|json]
   uasset utrace timeline query <index> [--start-cycle <n>] [--end-cycle <n>] [--thread <id>] [--search <text>] [--limit <n>] [--format text|json]
+  uasset utrace digest <path|-> [--format text|json] [--start-cycle <n>|--from-bookmark <text>] [--end-cycle <n>|--to-bookmark <text>] [--top <n>] [--tree-min-share <f>] [--max-regimes <n>]
   uasset help
   uasset version
 

@@ -152,3 +152,126 @@ fn utrace_inspect_rejects_corrupt_and_truncated_minimal_fixture() {
     assert_eq!(error.kind(), TraceErrorKind::MalformedData);
     assert_eq!(error.path(), "Header.Magic");
 }
+
+#[cfg(feature = "utrace")]
+const COMPARISON_WORK_TRACE: &str = include_str!("fixtures/tiny/comparison-work.utrace.hex");
+
+#[cfg(feature = "utrace")]
+fn digest_tiny(
+    start: Option<utrace_parser::utrace_digest::RangeBoundRequest>,
+    end: Option<utrace_parser::utrace_digest::RangeBoundRequest>,
+) -> utrace_parser::utrace_digest::TraceDigest {
+    let options = utrace_parser::utrace_digest::DigestOptions {
+        start,
+        end,
+        ..Default::default()
+    };
+    utrace_parser::utrace_digest::digest(&fixture_bytes(COMPARISON_WORK_TRACE), &options)
+        .expect("tiny trace digests")
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn digest_of_tiny_trace_covers_frames_scopes_and_windows() {
+    use utrace_parser::utrace_digest::{RangeBound, ThreadRole, WindowReason};
+
+    let digest = digest_tiny(None, None);
+    assert_eq!(digest.schema, "utrace-digest");
+    assert_eq!(digest.capture.cycle_frequency, 1_000_000);
+    assert_eq!(
+        digest.range.start,
+        RangeBound::FirstGameFrameBegin { cycle: 100 }
+    );
+    assert_eq!(
+        digest.range.end,
+        RangeBound::LastGameFrameEnd { cycle: 300_100 }
+    );
+    assert_eq!(digest.frames.count, 3);
+    assert_eq!(digest.frames.duration_ms, vec![100.0; 3]);
+    assert_eq!(digest.regimes.regimes.len(), 1);
+
+    let game = &digest.threads[0];
+    assert_eq!(
+        (game.thread.as_str(), game.role),
+        ("GameThread", ThreadRole::Game)
+    );
+    assert!(
+        game.regimes.is_empty(),
+        "one regime repeats the range table"
+    );
+    let work = &game.range.rows[0];
+    assert_eq!((work.name.as_str(), work.calls), ("Work", 3));
+    assert_eq!((work.incl_ms, work.self_ms), (300.0, 300.0));
+    assert_eq!(work.self_ms_per_frame, Some(100.0));
+    assert!(game.range.remainder.is_none());
+
+    // All three picks land on frame 0 and merge into one window that runs
+    // through the following frame.
+    assert_eq!(digest.windows.len(), 1);
+    let window = &digest.windows[0];
+    assert_eq!(window.window, "100:200100");
+    assert!(window.includes_following_frame);
+    assert!(matches!(
+        window.reasons.as_slice(),
+        [
+            WindowReason::RegimeRepresentative { .. },
+            WindowReason::WorstFrame { .. },
+            WindowReason::NearP95 { .. }
+        ]
+    ));
+    let tree = &digest.call_trees[0];
+    assert_eq!((tree.thread.as_str(), tree.nodes.len()), ("GameThread", 1));
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn digest_clips_scope_time_to_an_explicit_range() {
+    use utrace_parser::utrace_digest::RangeBoundRequest;
+
+    // [50100, 300100): half of the first Work scope, then two whole ones.
+    let digest = digest_tiny(
+        Some(RangeBoundRequest::Cycle(50_100)),
+        Some(RangeBoundRequest::Cycle(300_100)),
+    );
+    assert_eq!(digest.frames.count, 2, "only frames fully inside the range");
+    let work = &digest.threads[0].range.rows[0];
+    assert_eq!(work.calls, 2, "calls are counted where the scope began");
+    assert_eq!(work.incl_ms, 250.0);
+    assert_eq!(work.self_ms, 250.0);
+    assert_eq!(digest.range.duration_ms, 250.0);
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn digest_cli_rejects_empty_and_conflicting_ranges() {
+    let path = temp_fixture_path("utrace");
+    std::fs::write(&path, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    let run = |arguments: &[&str]| {
+        let mut command = binary();
+        command.args(["utrace", "digest", path.to_str().unwrap()]);
+        command.args(arguments);
+        command.output().unwrap()
+    };
+    let empty = run(&[
+        "--start-cycle",
+        "500",
+        "--end-cycle",
+        "500",
+        "--format",
+        "json",
+    ]);
+    let missing = run(&["--from-bookmark", "Measuring"]);
+    let conflicting = run(&["--start-cycle", "1", "--from-bookmark", "Measuring"]);
+    let ok = run(&["--format=json", "--top=3"]);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(empty.status.code(), Some(64));
+    let error: Value = serde_json::from_slice(&empty.stderr).unwrap();
+    assert_eq!(error["kind"], "range");
+    assert_eq!(missing.status.code(), Some(64));
+    assert_eq!(conflicting.status.code(), Some(64));
+    assert_eq!(ok.status.code(), Some(0));
+    let json: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(json["schema"], "utrace-digest");
+    assert_eq!(json["windows"][0]["window"], "100:200100");
+}
