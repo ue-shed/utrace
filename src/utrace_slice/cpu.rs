@@ -191,9 +191,10 @@ pub struct CpuSliceReport {
     /// Referenced metadata ids defined more than once; their records stay in
     /// place because the active definition depends on position.
     pub metadata_ids_redefined: u64,
-    /// Kept metadata scopes whose metadata the reader had not yet dispatched
-    /// when the scope began in the source, so the full trace shows no interval
-    /// for them. The slice defines metadata first and shows them.
+    /// Kept metadata scopes that begin, in the source's dispatch order,
+    /// before their metadata record. CPU metadata is unsynchronized, so this
+    /// is common across threads; the reader resolves such scopes from the
+    /// complete metadata catalog, and the slice also defines metadata first.
     pub metadata_scopes_unresolved_in_source: u64,
 }
 

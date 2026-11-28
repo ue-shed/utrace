@@ -52,9 +52,13 @@ pub use crate::utrace_timer_stats::{
 };
 use crate::{ArchiveError, ArchiveErrorKind, Reader};
 
+mod cpu_metadata_catalog;
 #[cfg(feature = "utrace-parallel")]
 mod cpu_parallel;
 mod cpu_rendered_totals;
+use cpu_metadata_catalog::{
+    CpuMetadataCatalog, DispatchedCpuMetadata, collect_cpu_metadata_catalog,
+};
 use cpu_rendered_totals::CpuRenderedScopeTotals;
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -4285,7 +4289,6 @@ fn read_dashboard_events(
     let mut decoded = DecodedDashboardEvents::default();
     let mut spec_by_id = BTreeMap::<u32, CpuScopeSpec>::new();
     let mut metadata_spec_by_id = BTreeMap::<u32, CpuMetadataSpec>::new();
-    let mut metadata_by_id = FxHashMap::<u32, CpuMetadataRecord>::default();
     let mut cpu_metadata_cache = CpuMetadataCache::default();
     let mut metadata_generation = 0_u64;
     let mut metadata_scope_totals = FxHashMap::<u32, (u64, u64)>::default();
@@ -4628,14 +4631,45 @@ fn read_dashboard_events(
         (None, Some(index)) => Some(GpuTimelineSinks::Index(index)),
         (None, None) => None,
     };
+    // CPU metadata is unsynchronized, so batches cannot rely on dispatch order
+    // to see it first: read the whole catalog up front. Without a prepared
+    // serial origin, the same framing pass prepares it for dispatch.
+    let mut serial_preparation = decode_options
+        .serial_dispatch_hint
+        .is_none()
+        .then(crate::utrace_dispatch::SerialDispatchPreparation::new);
+    let cpu_metadata_catalog = match events.iter().find(|event| {
+        event_kinds.get(usize::from(event.uid)).copied()
+            == Some(DashboardEventKind::CpuProfilerMetadata)
+    }) {
+        Some(metadata_event) if decode_scope.includes_normal_event(metadata_event) => {
+            collect_cpu_metadata_catalog(
+                streams,
+                &registry,
+                metadata_event,
+                &metadata_spec_by_id,
+                &mut cpu_metadata_cache,
+                serial_preparation.as_mut(),
+            )?
+        }
+        _ => {
+            serial_preparation = None;
+            CpuMetadataCatalog::default()
+        }
+    };
+    let serial_dispatch_hint = match serial_preparation {
+        Some(preparation) => Some(preparation.finish()?),
+        None => decode_options.serial_dispatch_hint,
+    };
+    let mut cpu_metadata = DispatchedCpuMetadata::new(&cpu_metadata_catalog);
     #[cfg(feature = "utrace-parallel")]
     let parallel_cpu_candidate = decode_options.serial_dispatch_hint.is_some()
         && cpu_timeline_sink.is_none()
         && monotonic_cpu_timeline_sink.is_none();
+    // Parallel replay resolves each id to one definition; redefinitions need
+    // dispatch order.
     #[cfg(feature = "utrace-parallel")]
-    let mut parallel_cpu_unsupported = false;
-    #[cfg(feature = "utrace-parallel")]
-    let mut metadata_introductions = FxHashMap::<u32, u32>::default();
+    let mut parallel_cpu_unsupported = cpu_metadata_catalog.has_redefinitions();
     #[cfg(feature = "utrace-parallel")]
     let mut parallel_batch_contexts = FxHashMap::<u16, Vec<cpu_parallel::BatchContext>>::default();
     #[cfg(feature = "utrace-parallel")]
@@ -4644,7 +4678,7 @@ fn read_dashboard_events(
         streams,
         &registry,
         sync_count,
-        decode_options.serial_dispatch_hint,
+        serial_dispatch_hint,
         |raw_event| {
             let thread_id = raw_event.thread_id;
             let Some(event) = events_by_uid
@@ -4671,35 +4705,21 @@ fn read_dashboard_events(
             }
             match kind {
                 DashboardEventKind::CpuProfilerMetadata => {
-                    let record = decode_cpu_metadata_record(
+                    let record = cpu_metadata.dispatch(
                         event,
                         raw_event.data,
                         &metadata_spec_by_id,
                         Some(&mut cpu_metadata_cache),
-                        0,
                     )?;
-                    if let Some(timeline) = monotonic_cpu_catalog_sink.as_mut() {
+                    if let (Some(timeline), Some(record)) =
+                        (monotonic_cpu_catalog_sink.as_mut(), record)
+                    {
                         timeline.register_metadata(
                             record.metadata_id,
                             record.spec_id,
                             record.rendered_name.as_deref(),
                         );
                     }
-                    #[cfg(feature = "utrace-parallel")]
-                    if parallel_cpu_candidate && !parallel_cpu_unsupported {
-                        let introduction_generation = metadata_generation
-                            .checked_add(1)
-                            .and_then(|generation| u32::try_from(generation).ok());
-                        match introduction_generation {
-                            Some(generation)
-                                if !metadata_by_id.contains_key(&record.metadata_id) =>
-                            {
-                                metadata_introductions.insert(record.metadata_id, generation);
-                            }
-                            _ => parallel_cpu_unsupported = true,
-                        }
-                    }
-                    metadata_by_id.insert(record.metadata_id, record);
                     metadata_generation = metadata_generation.saturating_add(1);
                 }
                 DashboardEventKind::CpuProfilerEventBatchV3 => {
@@ -4748,7 +4768,7 @@ fn read_dashboard_events(
                     decode_cpu_batch::<false, _>(
                         &data,
                         &spec_by_id,
-                        &metadata_by_id,
+                        &cpu_metadata,
                         &mut batch_state,
                     )?;
                     cpu_timeline_sink = batch_state.timeline.take();
@@ -4920,6 +4940,7 @@ fn read_dashboard_events(
         },
     )?;
     decoded.dispatch = Some(dispatch_summary);
+    let dispatched_cpu_metadata = cpu_metadata.into_dispatched();
     // Cache keys and their extra strong references are only useful during
     // serial dispatch. Release them before parallel CPU aggregation starts.
     drop(gpu_breadcrumb_metadata_cache);
@@ -4939,8 +4960,7 @@ fn read_dashboard_events(
                     events_by_uid: &events_by_uid,
                     event_kinds: &event_kinds,
                     specs: &spec_by_id,
-                    metadata: &metadata_by_id,
-                    metadata_introductions: &metadata_introductions,
+                    metadata: &cpu_metadata_catalog,
                     batch_contexts: &parallel_batch_contexts,
                     known_scope_ids: known_scope_ids.as_deref(),
                     cycle_frequency,
@@ -4948,7 +4968,7 @@ fn read_dashboard_events(
                 },
                 &metadata_spec_by_id,
                 sync_count,
-                decode_options.serial_dispatch_hint,
+                serial_dispatch_hint,
             )?
         } else {
             cpu_parallel::aggregate(cpu_parallel::ParallelCpuInputs {
@@ -4957,8 +4977,7 @@ fn read_dashboard_events(
                 events_by_uid: &events_by_uid,
                 event_kinds: &event_kinds,
                 specs: &spec_by_id,
-                metadata: &metadata_by_id,
-                metadata_introductions: &metadata_introductions,
+                metadata: &cpu_metadata_catalog,
                 batch_contexts: &parallel_batch_contexts,
                 known_scope_ids: known_scope_ids.as_deref(),
                 cycle_frequency,
@@ -4989,6 +5008,7 @@ fn read_dashboard_events(
         );
 
     decoded.cpu.specs = spec_by_id.values().cloned().collect();
+    let metadata_by_id = cpu_metadata_catalog.into_records(dispatched_cpu_metadata);
     let cpu_metadata_rendered_totals = metadata_interval_state
         .rendered_scope_totals
         .clone()

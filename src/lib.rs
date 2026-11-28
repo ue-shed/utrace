@@ -47,6 +47,8 @@ pub(crate) mod utrace_stats_batch;
 pub mod utrace_symbols;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_tasks;
+#[cfg(all(test, feature = "utrace"))]
+mod utrace_test_trace;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_timeline;
 #[cfg(feature = "utrace")]
