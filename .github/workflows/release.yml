@@ -134,7 +134,13 @@ jobs:
       # the missing archives and checksums whatever the release then holds.
       - name: Upload missing archives
         run: |
-          existing=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name')
+          # A failed upload can leave an empty placeholder asset ("starter"
+          # state); remove those so their archives are uploaded again.
+          gh release view "$RELEASE_TAG" --json assets -q '.assets[] | select(.state != "uploaded") | .name' \
+            | while read -r name; do
+                [ -n "$name" ] && gh release delete-asset "$RELEASE_TAG" "$name" --yes
+              done
+          existing=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[] | select(.state == "uploaded") | .name')
           for file in dist/uasset-*; do
             name=$(basename "$file")
             if grep -qxF "$name" <<< "$existing"; then
