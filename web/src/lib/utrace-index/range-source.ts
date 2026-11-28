@@ -190,7 +190,8 @@ export function urlBackend(
   };
   return {
     label: url,
-    coalesceGap: 64 * 1024,
+    // About two real pages: worth reading through to save a request.
+    coalesceGap: 16 * 1024,
     async open(signal) {
       const { response, stop } = await request(`bytes=-${URL_TAIL_BYTES}`, signal);
       if (response.status === 200) {
@@ -277,16 +278,29 @@ export type ReadGroup = { offset: number; len: number; members: ByteRange[] };
 
 /**
  * Group ranges into reads: sorted by offset, a range joins the current read
- * when the gap before it is at most `gap` and the read stays within `maxLen`.
- * Overlapping and duplicate ranges share a read.
+ * when the gap before it is at most `gap`, the read stays within `maxLen`,
+ * and `bridgeable` allows reading through the gap (a source refuses gaps it
+ * already holds, so no byte is downloaded twice). Overlapping and duplicate
+ * ranges share a read.
  */
-export function coalesce(ranges: readonly ByteRange[], gap: number, maxLen: number): ReadGroup[] {
+export function coalesce(
+  ranges: readonly ByteRange[],
+  gap: number,
+  maxLen: number,
+  bridgeable: (from: number, to: number) => boolean = () => true,
+): ReadGroup[] {
   const sorted = [...ranges].filter((range) => range.len > 0).sort((a, b) => a.offset - b.offset || b.len - a.len);
   const groups: ReadGroup[] = [];
   for (const range of sorted) {
     const last = groups[groups.length - 1];
     const end = range.offset + range.len;
-    if (last && range.offset <= last.offset + last.len + gap && Math.max(end, last.offset + last.len) - last.offset <= maxLen) {
+    const lastEnd = last ? last.offset + last.len : 0;
+    if (
+      last &&
+      range.offset <= lastEnd + gap &&
+      Math.max(end, lastEnd) - last.offset <= maxLen &&
+      (range.offset <= lastEnd || bridgeable(lastEnd, range.offset))
+    ) {
       last.len = Math.max(end, last.offset + last.len) - last.offset;
       last.members.push(range);
     } else {
@@ -373,7 +387,9 @@ export class ByteRangeSource {
   /** Bytes a round would read: what is not cached, after coalescing. */
   plan(ranges: readonly ByteRange[]): ReadGroup[] {
     const missing = ranges.filter((range) => !this.#lookup(range));
-    return coalesce(missing, this.backend.coalesceGap, this.#maxReadBytes);
+    const uncached = (from: number, to: number) =>
+      !this.#blocks.some((block) => block.offset < to && block.offset + block.bytes.length > from);
+    return coalesce(missing, this.backend.coalesceGap, this.#maxReadBytes, uncached);
   }
 
   /**

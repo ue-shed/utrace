@@ -64,7 +64,12 @@ export async function openIndexSession(
   }
   const backend = input.kind === "url" ? urlBackend(input.url) : fileBackend(input.file);
   const source = new ByteRangeSource(backend);
-  const size = await source.open(signal);
+  let size: number;
+  try {
+    size = await source.open(signal);
+  } catch (error) {
+    throw tagged(error);
+  }
   const name = input.kind === "url" ? decodeURIComponent(new URL(input.url).pathname.split("/").pop() || "index.utidx") : input.file.name;
   const hosted: HostedSession = { session: new Session(name, size), source, queue: Promise.resolve(), size };
   sessions.set(id, hosted);
@@ -140,12 +145,14 @@ async function drive(
     }
   } catch (error) {
     hosted.session.release();
-    if (error instanceof RangeSourceError) {
-      // Keep the kind across the Worker boundary.
-      throw new Error(`[${error.kind}${error.neededBytes != null ? `:${error.neededBytes}` : ""}] ${error.message}`);
-    }
-    throw error;
+    throw tagged(error);
   }
+}
+
+/** Keep a range error's kind across the Worker boundary, which keeps only messages. */
+function tagged(error: unknown): unknown {
+  if (!(error instanceof RangeSourceError)) return error;
+  return new Error(`[${error.kind}${error.neededBytes != null ? `:${error.neededBytes}` : ""}] ${error.message}`);
 }
 
 export function indexSessionIo(id: number): RangeIo | undefined {

@@ -1255,3 +1255,147 @@ fn byte_range_accounting_matches_what_queries_need() {
     assert_eq!(second.round_trips, 1);
     assert_eq!(second.bytes, page_bytes);
 }
+
+/// A capture shaped like a short benchmark run: a steady regime, a slow
+/// regime, and one outlier frame, on a named game thread with a worker.
+fn synthetic_run_trace() -> Vec<u8> {
+    use crate::utrace_test_trace::{B, Batch, TraceBuilder};
+    const GAME: u16 = 2;
+    const WORKER: u16 = 3;
+    // 10 MHz: 1 ms is 10,000 cycles.
+    const MS: u64 = 10_000;
+    let mut trace = TraceBuilder::new();
+    trace.thread_name(GAME, "GameThread");
+    trace.thread_name(WORKER, "Foreground Worker #0");
+    // Deterministic jitter, so pages compress like real ones rather than to
+    // nothing.
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut jitter = move |range: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % range.max(1)
+    };
+    let mut cycle = B;
+    for frame in 0..120_u64 {
+        let duration = match frame {
+            90 => 140 * MS,
+            40..=69 => 33 * MS,
+            _ => 16 * MS + (frame % 5) * MS / 10,
+        };
+        let begin = cycle;
+        let end = begin + duration;
+        trace.frame(GAME, true, begin);
+        // Outer spans the frame; Child calls fill most of it; slow frames
+        // add a Long call.
+        let mut game = Batch::default().enter(begin + 10, 1);
+        let children = 400_u64;
+        let work = duration * 7 / 10;
+        let step = work / children;
+        for child in 0..children {
+            let at = begin + 100 + child * step + jitter(step / 8);
+            game = game.enter(at, 2).leave(at + step / 2 + jitter(step / 4));
+        }
+        let mut at = begin + 200 + work;
+        if duration > 30 * MS {
+            game = game.enter(at, 3).leave(at + duration / 5);
+            at += duration / 5 + 10;
+        }
+        let _ = at;
+        game = game.leave(end - 50);
+        trace.batch(GAME, game);
+        let mut worker = Batch::default();
+        for task in 0..100_u64 {
+            let at = begin + 500 + task * (duration / 120) + jitter(duration / 400);
+            worker = worker
+                .enter(at, 5)
+                .leave(at + duration / 400 + jitter(duration / 400));
+        }
+        trace.batch(WORKER, worker);
+        trace.frame(GAME, false, end);
+        cycle = end + 20;
+    }
+    trace.build()
+}
+
+/// The web end-to-end tests read this index by HTTP range requests and as a
+/// local file. Regenerate it with
+/// `UTRACE_UPDATE_WEB_BUNDLE=1 cargo test --lib web_index_fixture`.
+#[test]
+fn web_index_fixture_matches_the_builder() {
+    let dir = temp_dir("web-index-fixture");
+    let trace_path = dir.join("synthetic-run.utrace");
+    std::fs::write(&trace_path, synthetic_run_trace()).unwrap();
+    let index_path = dir.join("synthetic-run.utidx");
+    build_index(&trace_path, &index_path, BuildOptions::default()).unwrap();
+    let fresh = std::fs::read(&index_path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let committed_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("web/e2e/fixtures/index/synthetic-run.utidx");
+    if std::env::var_os("UTRACE_UPDATE_WEB_BUNDLE").is_some() {
+        std::fs::create_dir_all(committed_path.parent().unwrap()).unwrap();
+        std::fs::write(&committed_path, &fresh).unwrap();
+    }
+    let committed = std::fs::read(&committed_path).unwrap_or_else(|error| {
+        panic!(
+            "{}: {error}; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1",
+            committed_path.display()
+        )
+    });
+    // The builder string carries the crate version, so compare what the
+    // index answers rather than its bytes.
+    let fresh = TraceIndex::open(MemorySource(fresh)).unwrap();
+    let committed = TraceIndex::open(MemorySource(committed)).unwrap();
+    let stale = "synthetic-run.utidx is stale; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1";
+    let mut expected = fresh.manifest().clone();
+    let mut actual = committed.manifest().clone();
+    expected.builder.clear();
+    actual.builder.clear();
+    // Sections move when the builder string changes length.
+    for section in expected
+        .sections
+        .iter_mut()
+        .chain(actual.sections.iter_mut())
+    {
+        section.offset = 0;
+    }
+    assert_eq!(actual, expected, "{stale}");
+    assert_eq!(
+        committed.frames().unwrap(),
+        fresh.frames().unwrap(),
+        "{stale}"
+    );
+    let without_tool = |index: &TraceIndex<MemorySource<Vec<u8>>>| {
+        let mut digest: serde_json::Value =
+            serde_json::from_str(&index.json_section(SectionKind::Digest).unwrap().unwrap())
+                .unwrap();
+        digest["capture"]["tool"] = serde_json::Value::Null;
+        digest
+    };
+    assert_eq!(without_tool(&committed), without_tool(&fresh), "{stale}");
+    let frame = fresh.frames().unwrap()[10];
+    let range = Some(CycleRange::new(frame.begin_cycle, frame.end_cycle));
+    let overview = IntervalQuery {
+        range,
+        thread_id: None,
+        search: None,
+        limit: 100,
+    };
+    assert_eq!(
+        committed.overview(&overview).unwrap(),
+        fresh.overview(&overview).unwrap(),
+        "{stale}"
+    );
+    // The fixture has what the web tests rely on: findings, every frame and
+    // enough pages that one frame reads a small part of the index.
+    let digest = without_tool(&fresh);
+    assert!(
+        !digest["findings"]["findings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the synthetic run should produce at least one finding"
+    );
+    assert_eq!(fresh.frames().unwrap().len(), 120);
+    assert!(fresh.manifest().page_count >= 4);
+}
