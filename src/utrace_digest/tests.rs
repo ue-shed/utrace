@@ -217,7 +217,7 @@ fn remainder_row_keeps_self_time_sums_honest() {
             )
         })
         .collect::<Vec<(NameId, scopes::ScopeTotals)>>();
-    let table = tables::timer_table(&names, rows, 4, 2, 1_000);
+    let table = tables::timer_table(&names, rows, 4, tables::RowLimit::TopN(2), 1_000);
     // Top 2 by self (Scope7, Scope6) plus top 2 by inclusive (Scope0, Scope1).
     assert_eq!(table.rows.len(), 4);
     assert_eq!(
@@ -257,7 +257,7 @@ fn small_tables_are_exact() {
             self_cycles: 5,
         },
     )];
-    let table = tables::timer_table(&names, rows, 0, 10, 1_000);
+    let table = tables::timer_table(&names, rows, 0, tables::RowLimit::TopN(10), 1_000);
     assert_eq!(table.evidence, RowEvidence::Exact);
     assert!(table.remainder.is_none());
     assert_eq!(table.rows[0].self_ms_per_frame, None);
@@ -428,4 +428,126 @@ fn thread_roles_and_duplicate_names() {
     assert_eq!(labels[&6].name, "Foreground Worker #0 #2");
     assert_eq!(labels[&9].name, "thread 9");
     assert_eq!(labels[&9].source, ThreadNameSource::CaptureLocalId);
+}
+
+#[test]
+fn complete_rows_keep_every_scope_above_the_share_plus_a_remainder() {
+    let mut names = scopes::NameTable::default();
+    let mut row = |name: &str, calls: u64, inclusive: u64, self_cycles: u64| {
+        (
+            names.intern(name),
+            scopes::ScopeTotals {
+                calls,
+                inclusive,
+                self_cycles,
+            },
+        )
+    };
+    let rows = vec![
+        row("Big", 1, 1_000, 1_000),
+        row("Edge", 3, 10, 10),
+        row("Tiny", 7, 9, 9),
+        // Kept by inclusive time although its self time is under the bar.
+        row("Parent", 1, 600, 1),
+    ];
+    // 1e-5 of 1,000,000 cycles: scopes need 10 cycles of self or inclusive.
+    let limit = tables::RowLimit::AboveShare {
+        min_share: 0.000_01,
+        span_cycles: 1_000_000,
+    };
+    let table = tables::timer_table(&names, rows.clone(), 5, limit, 1_000);
+    assert_eq!(
+        table
+            .rows
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Big", "Edge", "Parent"]
+    );
+    let remainder = table.remainder.as_ref().expect("Tiny is below the bar");
+    assert_eq!((remainder.rows, remainder.calls), (1, 7));
+    assert_eq!(remainder.self_ms, 9.0);
+    let emitted = table.rows.iter().map(|row| row.self_ms).sum::<f64>();
+    assert!((emitted + remainder.self_ms - table.traced_ms).abs() < 1e-9);
+    assert_eq!(
+        table.evidence,
+        RowEvidence::CompleteAboveThreshold {
+            min_share: 0.000_01,
+            min_ms: 10.0,
+            emitted: 3,
+            total: 4
+        }
+    );
+    // Everything above the bar: exact.
+    let all = tables::RowLimit::AboveShare {
+        min_share: 0.000_001,
+        span_cycles: 1_000_000,
+    };
+    let exact = tables::timer_table(&names, rows, 5, all, 1_000);
+    assert_eq!(exact.evidence, RowEvidence::Exact);
+    assert_eq!(exact.rows.len(), 4);
+}
+
+#[test]
+fn all_workers_table_sums_worker_threads_and_follows_the_row_mode() {
+    let mut aggregator = ScopeAggregator::new(
+        Segments::new(vec![0, 1_000]),
+        Vec::new(),
+        FxHashMap::default(),
+    );
+    aggregator.register_spec(1, "Job");
+    aggregator.register_spec(2, "Other");
+    let job = CpuTimerRef::Spec(1);
+    for (thread, start, end) in [(10, 0, 30), (11, 0, 20), (11, 20, 25)] {
+        let timer = if end == 25 { CpuTimerRef::Spec(2) } else { job };
+        aggregator.begin(thread, start, timer);
+        aggregator.end(thread, end);
+    }
+    let aggregate = aggregator.finish();
+    let labels = [(10, "Foreground Worker #0"), (11, "Background Worker #0")]
+        .into_iter()
+        .map(|(id, name)| {
+            (
+                id,
+                tables::ThreadLabel {
+                    name: name.to_owned(),
+                    role: ThreadRole::Worker,
+                    source: ThreadNameSource::ThreadInfo,
+                },
+            )
+        })
+        .collect::<FxHashMap<_, _>>();
+    let report = |rows| {
+        let context = tables::ReportContext {
+            frequency: 1_000,
+            top_rows: 1,
+            rows,
+            tree_min_share: 0.01,
+            segment_frames: &[2],
+            segment_cycles: &[1_000],
+            range_frames: 2,
+            range_cycles: 1_000,
+            regimes: true,
+        };
+        tables::workers(&aggregate, &labels, &context)
+    };
+    let top = report(RowMode::Top);
+    let all = &top.all_workers;
+    assert_eq!(all.thread, ALL_WORKERS);
+    assert_eq!(all.range.traced_ms, 55.0);
+    assert_eq!(all.range.rows[0].name, "Job");
+    assert_eq!(
+        (all.range.rows[0].calls, all.range.rows[0].self_ms),
+        (2, 50.0)
+    );
+    assert!(matches!(
+        all.range.evidence,
+        RowEvidence::BoundedTopN { .. }
+    ));
+    assert!(all.regimes.is_empty(), "one segment repeats the range");
+    let complete = report(RowMode::Complete {
+        min_share: COMPLETE_MIN_SHARE,
+    });
+    assert_eq!(complete.all_workers.range.rows.len(), 2);
+    assert_eq!(complete.all_workers.range.evidence, RowEvidence::Exact);
 }

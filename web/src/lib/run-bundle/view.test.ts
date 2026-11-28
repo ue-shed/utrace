@@ -118,6 +118,15 @@ describe("timer tables", () => {
   it("labels evidence grades", () => {
     expect(evidenceLabel({ grade: "exact" })).toEqual({ text: "Exact: every scope is listed", exact: true });
     expect(evidenceLabel({ grade: "future_grade" }).exact).toBe(false);
+    const complete = evidenceLabel({
+      grade: "complete_above_threshold",
+      min_share: 0.00001,
+      min_ms: 0.5,
+      emitted: 3,
+      total: 9,
+    });
+    expect(complete.exact).toBe(false);
+    expect(complete.text).toContain("at least 0.5 ms");
   });
 
   it("orders game, render and RHI first, then busiest threads", () => {

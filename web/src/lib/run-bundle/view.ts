@@ -211,6 +211,13 @@ export function evidenceLabel(evidence: RowEvidence): { text: string; exact: boo
       exact: false,
     };
   }
+  if (evidence.grade === "complete_above_threshold") {
+    const complete = evidence as Extract<RowEvidence, { grade: "complete_above_threshold" }>;
+    return {
+      text: `Every scope with at least ${complete.min_ms} ms of self or inclusive time (${complete.emitted} of ${complete.total}); the rest are summed in the remainder row.`,
+      exact: false,
+    };
+  }
   return { text: `Evidence: ${evidence.grade.replace(/_/g, " ")}`, exact: false };
 }
 
