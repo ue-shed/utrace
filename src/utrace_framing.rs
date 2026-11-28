@@ -57,6 +57,16 @@ pub(crate) fn decode_known_scope_cycle(uid: u16, data: &[u8]) -> Option<u64> {
     }
 }
 
+/// Timestamp carried by a timestamped `LeaveScope_TA` (7) or `LeaveScope_TB`
+/// (9) known event, decoded with the same widths as the matching enter.
+pub(crate) fn decode_known_scope_leave_cycle(uid: u16, data: &[u8]) -> Option<u64> {
+    match uid {
+        7 => decode_known_scope_cycle(6, data),
+        9 => decode_known_scope_cycle(8, data),
+        _ => None,
+    }
+}
+
 #[inline(always)]
 pub(crate) fn parse_protocol5_normal_event(
     reader: &mut Reader<'_>,

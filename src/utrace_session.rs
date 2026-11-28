@@ -85,6 +85,14 @@ struct ProgressiveFrameSlot {
     published_index: Option<usize>,
 }
 
+/// Decoded transport handed to callers that own their provider passes.
+pub(crate) struct SessionTransport {
+    pub(crate) header: TraceHeader,
+    pub(crate) decoded: DecodedStreams,
+    pub(crate) frame_timing: FrameTimingDashboard,
+    pub(crate) source_identity: crate::utrace_timeline::SourceIdentity,
+}
+
 enum CpuTimelineDecode {
     Disabled,
     Eager(Box<ProgressiveCpuTimelineDecoder>),
@@ -435,6 +443,21 @@ impl ProgressiveDashboardSession {
                 "live timeline is not enabled".into(),
             )),
         }
+    }
+
+    /// Transport-only finish for callers that run their own provider passes
+    /// over the decoded streams (the digest). Frame timing is the same
+    /// exhaustive progressive list that `finish` attaches to the dashboard.
+    pub(crate) fn finish_transport(self) -> Result<SessionTransport, TraceError> {
+        let source_identity = self.source_fingerprint.finish();
+        let frame_timing = self.frame_timing_dashboard();
+        let (header, decoded, _, _) = self.finish_decoding()?;
+        Ok(SessionTransport {
+            header,
+            decoded,
+            frame_timing,
+            source_identity,
+        })
     }
 
     fn frame_timing_dashboard(&self) -> FrameTimingDashboard {

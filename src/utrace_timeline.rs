@@ -624,6 +624,34 @@ fn next_reservoir_value(state: &mut u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// Visit every interval of a CPU timeline sidecar that overlaps the closed
+/// range `[start_cycle, end_cycle]`, in index order, with one sequential read
+/// and no result cap. Use this for exports and exhaustive comparisons; use
+/// [`query_cpu_timeline_index`] for bounded interactive pages.
+pub fn visit_cpu_timeline_index(
+    path: &Path,
+    start_cycle: u64,
+    end_cycle: u64,
+    mut visit: impl FnMut(CpuTimelineInterval),
+) -> Result<CpuTimelineIndexInfo, TimelineIndexError> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let header = read_header(&mut reader)?;
+    let strings = read_dictionary(&mut reader, &header)?;
+    reader.seek(SeekFrom::Start(header.records_offset))?;
+    for _ in 0..header.info.indexed_interval_count {
+        let record = read_next_record(&mut reader)?;
+        // Records are sorted by start cycle.
+        if record.start_cycle > end_cycle {
+            break;
+        }
+        if record.end_cycle >= start_cycle {
+            visit(record.into_interval(&strings, header.info.cycle_frequency));
+        }
+    }
+    Ok(header.info)
+}
+
 /// Query a previously-built CPU timeline sidecar without reparsing the trace.
 pub fn query_cpu_timeline_index(
     path: &Path,
@@ -871,6 +899,10 @@ fn read_record_at(
             )
         })?;
     reader.seek(SeekFrom::Start(offset))?;
+    read_next_record(reader)
+}
+
+fn read_next_record(reader: &mut impl Read) -> Result<StoredRecord, TimelineIndexError> {
     Ok(StoredRecord {
         start_cycle: read_u64(reader)?,
         end_cycle: read_u64(reader)?,
