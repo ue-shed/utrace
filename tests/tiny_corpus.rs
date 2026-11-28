@@ -275,3 +275,57 @@ fn digest_cli_rejects_empty_and_conflicting_ranges() {
     assert_eq!(json["schema"], "utrace-digest");
     assert_eq!(json["windows"][0]["window"], "100:200100");
 }
+
+#[cfg(feature = "utrace")]
+#[test]
+fn cli_slices_committed_comparison_fixture_to_one_frame() {
+    let input = temp_fixture_path("utrace");
+    let output = temp_fixture_path("slice.utrace");
+    std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+
+    // The fixture has three 100 ms frames and Work scopes over [100, 300100);
+    // this window sits inside the middle one.
+    let result = binary()
+        .args([
+            "utrace",
+            "slice",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--window",
+            "150000:160000",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let sliced = std::fs::read(&output);
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&output);
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["report"]["cpu"]["scopes_kept"], 1);
+    assert_eq!(json["report"]["cpu"]["scopes_dropped"], 2);
+
+    let sliced = sliced.expect("slice was written");
+    let dashboard = utrace::dashboard(&sliced).expect("slice opens");
+    // This fixture writes its frame markers to the important stream, which a
+    // slice keeps whole.
+    let full = utrace::dashboard(&fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    assert_eq!(dashboard.frames, full.frames);
+    assert_eq!(dashboard.cpu.batches.intervals, 1);
+
+    let rejected = binary()
+        .args([
+            "utrace", "slice", "x.utrace", "--output", "y", "--window", "5:5",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(64));
+}
