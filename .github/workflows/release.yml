@@ -100,6 +100,10 @@ jobs:
     name: Attach to release
     needs: build
     if: github.event_name != 'pull_request'
+    # One upload job per tag at a time, so two runs never race on its assets.
+    concurrency:
+      group: release-assets-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
