@@ -4990,6 +4990,8 @@ struct BundleCliOptions {
     format: OutputFormat,
     digest: utrace_parser::utrace_digest::DigestOptions,
     lz4_packets: bool,
+    /// Also build the whole-capture index beside the bundle.
+    index: bool,
 }
 
 // As for `DigestCliOptions`: the only float option is validated, never NaN.
@@ -5018,6 +5020,9 @@ Options:
   --max-regimes <n>       Digest regime cap (default 6, at most 16).
   --packet-compression none|lz4
                           Slice packet encoding (default none; compresses best with gzip).
+  --index                 Also build index.utidx, the whole-capture index, and name it
+                          in bundle.json, so the web view can open any frame by range
+                          requests. Needs a capture file, not stdin.
 ";
 
 fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String> {
@@ -5029,8 +5034,13 @@ fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String
     }
     let mut output = None;
     let mut lz4_packets = false;
+    let mut index = false;
     let (input, format, digest) =
         parse_digest_arguments("bundle", arguments, |flag, value| match flag {
+            "--index" => {
+                index = true;
+                Ok(true)
+            }
             "--output" | "-o" => {
                 output = Some(PathBuf::from(value()?));
                 Ok(true)
@@ -5047,6 +5057,7 @@ fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String
         format,
         digest,
         lz4_packets,
+        index,
     }))
 }
 
@@ -5068,6 +5079,23 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
     use utrace_parser::utrace_slice::{PacketCompression, SliceError};
 
     let input_name = options.input.display_name();
+    let index_source = match (&options.input, options.index) {
+        (Input::File(path), true) => Some(path.clone()),
+        (Input::Stdin, true) => {
+            write_utrace_error(
+                options.format,
+                UtraceErrorOutput {
+                    kind: "usage",
+                    ..UtraceErrorOutput::io(
+                        input_name,
+                        "--index needs a capture file, not stdin".to_owned(),
+                    )
+                },
+            );
+            return EXIT_USAGE;
+        }
+        _ => None,
+    };
     let bytes = match read_input(&options.input) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -5118,7 +5146,20 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
         }
     };
     drop(bytes);
+    let mut bundle = bundle;
     let output_directory = options.output.to_string_lossy().into_owned();
+    if let Some(source) = &index_source {
+        match write_bundle_index(source, &options.output) {
+            Ok(index) => bundle.manifest.files.index = Some(index),
+            Err(message) => {
+                write_utrace_error(
+                    options.format,
+                    UtraceErrorOutput::io(output_directory, message),
+                );
+                return EXIT_IO;
+            }
+        }
+    }
     let written = match write_bundle(&options.output, &bundle) {
         Ok(written) => written,
         Err(error) => {
@@ -5151,6 +5192,31 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
         },
     };
     write_stdout(&rendered)
+}
+
+/// Build the index into the bundle directory before the manifest names it.
+/// A stale manifest is removed first, so it never describes a half-built index.
+#[cfg(feature = "utrace")]
+fn write_bundle_index(
+    source: &std::path::Path,
+    directory: &std::path::Path,
+) -> Result<utrace_parser::utrace_bundle::IndexFile, String> {
+    use utrace_parser::utrace_bundle::{INDEX_FILE, IndexFile, MANIFEST_FILE};
+    use utrace_parser::utrace_index::{BuildOptions, FORMAT_VERSION, build_index};
+
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    match std::fs::remove_file(directory.join(MANIFEST_FILE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => {}
+    }
+    let path = directory.join(INDEX_FILE);
+    let report = build_index(source, &path, BuildOptions::default())
+        .map_err(|error| format!("building {}: {error}", path.display()))?;
+    Ok(IndexFile {
+        path: INDEX_FILE,
+        bytes: report.index_bytes,
+        format_version: FORMAT_VERSION,
+    })
 }
 
 #[cfg(not(feature = "utrace"))]
@@ -5213,6 +5279,13 @@ fn render_utrace_bundle_text_output(output: &UtraceBundleOutput<'_>) -> String {
         files.slice.bytes as f64 * 100.0 / manifest.source.bytes.max(1) as f64,
         manifest.source.bytes
     );
+    if let Some(index) = &files.index {
+        let _ = writeln!(
+            rendered,
+            "index: {} {} bytes (format {}), read by range requests",
+            index.path, index.bytes, index.format_version
+        );
+    }
     for note in &manifest.slice.not_preserved {
         let _ = writeln!(rendered, "note: {note}");
     }
@@ -5427,6 +5500,7 @@ mod tests {
                 "lz4",
                 "--format",
                 "json",
+                "--index",
             ])
             .unwrap(),
             Command::Utrace(UtraceCommand::Bundle(BundleCommand::Run(
@@ -5441,6 +5515,7 @@ mod tests {
                         ..DigestOptions::default()
                     },
                     lz4_packets: true,
+                    index: true,
                 }
             )))
         );
@@ -5456,6 +5531,7 @@ mod tests {
                         ..DigestOptions::default()
                     },
                     lz4_packets: false,
+                    index: false,
                 }
             )))
         );

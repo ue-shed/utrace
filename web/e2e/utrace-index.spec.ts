@@ -160,3 +160,18 @@ test("a missing index names the URL", async ({ page }) => {
   await page.goto(`/utrace/run?index=${encodeURIComponent(`${RANGE_SERVER}/fixtures/index/missing.utidx`)}`);
   await expect(page.locator("[data-run-error]")).toContainText("No index at");
 });
+
+test("a bundle that names an index drills in through the index, not the slice", async ({ page, request }) => {
+  const errors = watchErrors(page);
+  await resetLog(request);
+  await page.goto(`/utrace/run?bundle=${encodeURIComponent(`${RANGE_SERVER}/fixtures/index/bundle/bundle.json`)}`);
+  await expect(page.locator("[data-run-overview-ready]")).toBeVisible();
+  await expect(page.locator("[data-index-status='ready']")).toContainText("overview read");
+  await expect(page.locator(".run-summary")).toContainText("120 Game frames");
+  await clickChart(page, 0.15);
+  await expectFrameInWorkspace(page);
+  const { requests } = (await (await request.get(`${RANGE_SERVER}/__log`)).json()) as { requests: Logged[] };
+  expect(requests.some((entry) => entry.path.endsWith("/slice.utrace"))).toBe(false);
+  expect(requests.filter((entry) => entry.path === INDEX_PATH).every((entry) => entry.status === 206)).toBe(true);
+  expect(errors).toEqual([]);
+});

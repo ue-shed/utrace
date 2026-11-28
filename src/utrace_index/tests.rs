@@ -1399,3 +1399,50 @@ fn web_index_fixture_matches_the_builder() {
     assert_eq!(fresh.frames().unwrap().len(), 120);
     assert!(fresh.manifest().page_count >= 4);
 }
+
+/// A run bundle of the same synthetic capture whose manifest names the index
+/// above, for the web test of a bundle that drills in through its index.
+/// Regenerated with the index (`UTRACE_UPDATE_WEB_BUNDLE=1`).
+#[test]
+fn web_bundle_fixture_names_the_index() {
+    use crate::utrace_bundle::{BundleOptions, IndexFile, build_bundle, write_bundle};
+
+    let source = synthetic_run_trace();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/e2e/fixtures/index");
+    let index_bytes = std::fs::metadata(fixtures.join("synthetic-run.utidx"))
+        .map(|metadata| metadata.len())
+        .unwrap_or_else(|error| {
+            panic!("synthetic-run.utidx: {error}; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1")
+        });
+    let mut bundle = build_bundle(
+        &source,
+        &BundleOptions {
+            digest: Default::default(),
+            packet_compression: Default::default(),
+            source_name: "synthetic-run.utrace".to_owned(),
+        },
+    )
+    .unwrap();
+    bundle.manifest.files.index = Some(IndexFile {
+        path: "../synthetic-run.utidx",
+        bytes: index_bytes,
+        format_version: FORMAT_VERSION,
+    });
+    let directory = fixtures.join("bundle");
+    if std::env::var_os("UTRACE_UPDATE_WEB_BUNDLE").is_some() {
+        write_bundle(&directory, &bundle).unwrap();
+    }
+    let read = |name: &str| {
+        std::fs::read(directory.join(name)).unwrap_or_else(|error| {
+            panic!("bundle/{name}: {error}; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1")
+        })
+    };
+    let stale = "the synthetic bundle is stale; regenerate with UTRACE_UPDATE_WEB_BUNDLE=1";
+    let mut committed: serde_json::Value = serde_json::from_slice(&read("bundle.json")).unwrap();
+    let mut expected = serde_json::to_value(&bundle.manifest).unwrap();
+    committed["tool"]["version"] = serde_json::Value::Null;
+    expected["tool"]["version"] = serde_json::Value::Null;
+    assert_eq!(committed, expected, "{stale}");
+    assert_eq!(read("digest.json"), bundle.digest_json, "{stale}");
+    assert_eq!(read("slice.utrace"), bundle.slice, "{stale}");
+}

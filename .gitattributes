@@ -3,3 +3,4 @@ web/e2e/fixtures/tiny-bundle/* -text
 
 # Committed index fixture for the web e2e tests.
 web/e2e/fixtures/index/*.utidx binary
+web/e2e/fixtures/index/bundle/* -text
