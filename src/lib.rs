@@ -6,6 +6,8 @@
 #[cfg(feature = "utrace")]
 pub mod utrace;
 #[cfg(feature = "utrace")]
+pub mod utrace_bundle;
+#[cfg(feature = "utrace")]
 pub(crate) mod utrace_callstacks;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_csv;

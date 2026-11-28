@@ -9,6 +9,10 @@ browser Worker backed by Rust/WASM.
 - `/utrace` — progressive dashboard, in-browser timeline index, and charts
 - `/utrace/compare` — baseline/candidate frame distributions, CPU attribution,
   independent local range aggregation, and timeline evidence
+- `/utrace/run` — a benchmark run bundle (`uasset utrace bundle`): the
+  whole-run digest overview, then its slice windows in the timing workspace.
+  `?bundle=<url of bundle.json>` opens one by URL; see
+  [the run bundle guide](../docs/utrace-run-bundle.md)
 
 The single-capture route uses a persistent frame navigator and CPU timing view
 above resizable detail panels. **Timers** shows capture-wide or exact selected-range

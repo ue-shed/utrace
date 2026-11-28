@@ -7,8 +7,12 @@ import {
   onMount,
 } from "solid-js";
 import type { FrameSelection } from "../../lib/frame-selection";
+import { createSegmentedScale } from "../../lib/segmented-scale";
 import type { FrameTimingSummary } from "../../lib/types";
 import type { FramePoint, FrameSeries } from "../Charts";
+
+/** A kept time window drawn as its own segment of the axis (slices only). */
+export type NavigatorSegment = { start: number; end: number; label: string };
 
 /** The pointer and the bars share the same time scale, including downsampled data. */
 export function FrameNavigatorPlot(props: {
@@ -20,6 +24,9 @@ export function FrameNavigatorPlot(props: {
   onChange?: (selection: FrameSelection | null) => void;
   onCommit?: (selection: FrameSelection | null) => void;
   onClear?: () => void;
+  /** Draw only these windows, side by side, with explicit gaps between them. */
+  segments?: NavigatorSegment[];
+  clearLabel?: string;
 }) {
   let svg!: SVGSVGElement;
   const [fitPeaks, setFitPeaks] = createSignal(false);
@@ -34,8 +41,16 @@ export function FrameNavigatorPlot(props: {
   const end = () =>
     dragBounds()?.[1] ?? frames().at(-1)?.end_cycle ?? begin() + 1;
   const plotWidth = () => Math.max(1, width() - 66);
-  const x = (cycle: number) =>
-    48 + ((cycle - begin()) / Math.max(1, end() - begin())) * plotWidth();
+  const segmented = createMemo(() =>
+    props.segments?.length
+      ? createSegmentedScale(props.segments, 48, plotWidth(), 22)
+      : undefined,
+  );
+  const x = (cycle: number) => {
+    const scale = segmented();
+    if (scale) return scale.toX(cycle);
+    return 48 + ((cycle - begin()) / Math.max(1, end() - begin())) * plotWidth();
+  };
   const peak = createMemo(() =>
     Math.max(
       1,
@@ -49,10 +64,12 @@ export function FrameNavigatorPlot(props: {
   const y = (value: number) => 112 - Math.min(value / maximum(), 1) * 94;
   const frameAt = (clientX: number) => {
     const rect = svg.getBoundingClientRect();
-    const cycle =
-      begin() +
-      Math.max(0, Math.min(1, (clientX - rect.left - 48) / plotWidth())) *
-        (end() - begin());
+    const scale = segmented();
+    const cycle = scale
+      ? scale.toCycle(clientX - rect.left)
+      : begin() +
+        Math.max(0, Math.min(1, (clientX - rect.left - 48) / plotWidth())) *
+          (end() - begin());
     const rows = frames();
     let low = 0,
       high = rows.length;
@@ -132,7 +149,7 @@ export function FrameNavigatorPlot(props: {
           disabled={!props.selection}
           onClick={props.onClear}
         >
-          Full capture
+          {props.clearLabel ?? "Full capture"}
         </button>
       </div>
       <svg
@@ -257,7 +274,57 @@ export function FrameNavigatorPlot(props: {
             Peaks clipped at {maximum()} ms · hover for exact duration
           </text>
         </Show>
-        <For each={[0, 0.2, 0.4, 0.6, 0.8, 1]}>
+        <Show when={segmented()}>
+          {(scale) => (
+            <>
+              <For each={scale().gaps}>
+                {(gap) => (
+                  <g data-navigator-gap>
+                    <rect
+                      x={gap.x0 + 2}
+                      y="12"
+                      width={Math.max(1, gap.x1 - gap.x0 - 4)}
+                      height="101"
+                      fill="url(#navigator-gap-hatch)"
+                    />
+                    <title>
+                      Not kept: {props.cycleFrequency
+                        ? `${((gap.endCycle - gap.startCycle) / props.cycleFrequency).toFixed(2)} s`
+                        : `${(gap.endCycle - gap.startCycle).toLocaleString()} cycles`}{" "}
+                      between windows was not sliced
+                    </title>
+                  </g>
+                )}
+              </For>
+              <For each={scale().segments}>
+                {(segment, index) => (
+                  <text
+                    data-navigator-segment
+                    x={segment.x0 + 2}
+                    y="133"
+                    fill="#a8b6c2"
+                    font-size="10"
+                  >
+                    {props.segments?.[index()]?.label ?? ""}
+                  </text>
+                )}
+              </For>
+            </>
+          )}
+        </Show>
+        <defs>
+          <pattern
+            id="navigator-gap-hatch"
+            width="6"
+            height="6"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(45)"
+          >
+            <rect width="6" height="6" fill="#151a20" />
+            <line x1="0" y1="0" x2="0" y2="6" stroke="#3b4652" stroke-width="2" />
+          </pattern>
+        </defs>
+        <For each={segmented() ? [] : [0, 0.2, 0.4, 0.6, 0.8, 1]}>
           {(fraction) => (
             <text
               x={48 + fraction * plotWidth()}
