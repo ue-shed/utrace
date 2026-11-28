@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "Read-only parser for Unreal Engine UTrace captures"
 license = "MIT"
-repository = "https://github.com/ue-shed/ue-shed-utrace"
+repository = "https://github.com/ue-shed/utrace"
 
 [lib]
 name = "utrace_parser"
