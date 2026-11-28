@@ -43,7 +43,7 @@ pub use findings::{
 };
 pub use model::*;
 pub use scopes::ScopeClass;
-pub use text::render_text;
+pub use text::{render_findings_text, render_text};
 
 use crate::utrace::{DashboardOptions, TraceError, read_event_registry, stream_cpu_scope_events};
 use crate::utrace_progress::ProgressiveFrameTiming;

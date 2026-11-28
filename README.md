@@ -38,6 +38,12 @@ bundle at `/utrace/run?bundle=<url of bundle.json>` or from local files. See
 thresholds and falsifiers behind them), and `utrace diff` compares two digests
 of the same benchmark; see [`docs/utrace-digest.md`](docs/utrace-digest.md).
 
+`utrace index <query> <trace>` answers questions about one capture (frames,
+timers, call trees, every instance of a scope, callers, logs, GPU) from an
+on-disk index it builds on first use; see
+[`docs/utrace-index.md`](docs/utrace-index.md). To investigate a capture from
+scratch, start with [`docs/utrace-agent-guide.md`](docs/utrace-agent-guide.md).
+
 `utrace slice` writes a much smaller `.utrace` that keeps full detail only for
 the given half-open cycle windows. CPU scopes, GPU breadcrumbs and work,
 regions, frames and scope-timed events are kept whole when their interval

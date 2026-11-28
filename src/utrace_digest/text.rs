@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use serde::Deserialize;
+
 use super::findings::{Finding, LookAt, Severity};
 use super::model::{
     RangeBound, ThreadRole, TimerTable, TraceDigest, WindowReason, WorkerUtilisation,
@@ -148,19 +150,63 @@ pub fn render_text(digest: &TraceDigest) -> String {
 }
 
 fn findings_text(out: &mut String, findings: &[Finding]) {
-    let _ = writeln!(out, "\nfindings ({}):", findings.len());
-    if findings.is_empty() {
+    findings_header(out, findings.len());
+    for finding in findings {
+        finding_lines(out, finding.severity, &finding.statement, &finding.look);
+    }
+}
+
+fn findings_header(out: &mut String, count: usize) {
+    let _ = writeln!(out, "\nfindings ({count}):");
+    if count == 0 {
         let _ = writeln!(out, "  none above the documented thresholds");
     }
-    for finding in findings {
-        let severity = match finding.severity {
-            Severity::High => "high",
-            Severity::Medium => "medium",
-            Severity::Low => "low",
-        };
-        let _ = writeln!(out, "  [{severity}] {}", finding.statement);
-        let _ = writeln!(out, "      look: {}", look_text(&finding.look));
+}
+
+fn finding_lines(out: &mut String, severity: Severity, statement: &str, look: &LookAt) {
+    let severity = match severity {
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+    };
+    let _ = writeln!(out, "  [{severity}] {statement}");
+    let _ = writeln!(out, "      look: {}", look_text(look));
+}
+
+/// The fields of a stored finding that its text lines need.
+#[derive(Deserialize)]
+struct StoredFinding {
+    severity: Severity,
+    statement: String,
+    look: LookAt,
+}
+
+#[derive(Deserialize)]
+struct StoredFindings {
+    findings: Vec<StoredFinding>,
+}
+
+#[derive(Deserialize)]
+struct StoredDigest {
+    findings: StoredFindings,
+}
+
+/// Renders the findings of a stored digest JSON document exactly as the text
+/// digest prints them, so a digest kept on disk (or embedded in an index) can
+/// answer "what is wrong" without decoding the capture again.
+pub fn render_findings_text(digest_json: &[u8]) -> Result<String, serde_json::Error> {
+    let digest = serde_json::from_slice::<StoredDigest>(digest_json)?;
+    let mut out = String::new();
+    findings_header(&mut out, digest.findings.findings.len());
+    for finding in &digest.findings.findings {
+        finding_lines(
+            &mut out,
+            finding.severity,
+            &finding.statement,
+            &finding.look,
+        );
     }
+    Ok(out)
 }
 
 fn look_text(look: &LookAt) -> String {

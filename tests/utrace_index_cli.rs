@@ -168,6 +168,15 @@ fn builds_queries_and_detects_stale_or_damaged_indexes() {
         assert_eq!(code, 0, "{command}: {stderr}");
         let _: Value = serde_json::from_str(&stdout).unwrap();
     }
+    // Findings come from the embedded digest, as text and as JSON.
+    let (code, stdout, stderr) = uasset(&["utrace", "index", "findings", trace_arg]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with("findings ("), "{stdout}");
+    let (code, stdout, stderr) =
+        uasset(&["utrace", "index", "findings", trace_arg, "--format", "json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let findings: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(findings["findings"].is_array(), "{stdout}");
     let overview = json(&["utrace", "index", "overview", trace_arg, "--format", "json"]);
     assert_eq!(overview["result"]["interval_count"], 3);
 
@@ -245,6 +254,9 @@ fn rejects_incomplete_index_commands() {
         assert_eq!(code, 64, "{arguments:?}");
         assert!(stderr.contains(message), "{arguments:?}: {stderr}");
     }
+    let (code, stdout, _) = uasset(&["utrace", "index", "findings", "--help"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("findings <target>"));
     let (code, stdout, _) = uasset(&["utrace", "index", "--help"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("just works"));

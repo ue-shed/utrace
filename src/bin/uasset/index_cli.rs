@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use utrace_parser::utrace::{CpuTimerStatsQuery, TimerGrouping};
+use utrace_parser::utrace_digest::render_findings_text;
 use utrace_parser::utrace_index::{
     AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery,
     CountingSource, CycleRange, DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord,
@@ -43,6 +44,7 @@ Commands:
   logs <target> [RANGE]
   gpu <target> [--gpu-start <ts> --gpu-end <ts>] [--queue <id>]
   gpu-frame <target> --gpu-frame <n>
+  findings <target>                  What the digest found wrong, most severe first.
   digest | dashboard | inventory <target>    Embedded JSON, printed as stored.
   verify <trace> [--scope <name>]... [--max-frames <n>]
 
@@ -94,13 +96,14 @@ pub(super) enum Subcommand {
     Gpu,
     GpuFrame,
     Digest,
+    Findings,
     Dashboard,
     Inventory,
     Verify,
 }
 
 impl Subcommand {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Build,
         Self::Info,
         Self::Frames,
@@ -115,6 +118,7 @@ impl Subcommand {
         Self::Gpu,
         Self::GpuFrame,
         Self::Digest,
+        Self::Findings,
         Self::Dashboard,
         Self::Inventory,
         Self::Verify,
@@ -142,6 +146,7 @@ impl Subcommand {
             Self::Gpu => "gpu",
             Self::GpuFrame => "gpu-frame",
             Self::Digest => "digest",
+            Self::Findings => "findings",
             Self::Dashboard => "dashboard",
             Self::Inventory => "inventory",
             Self::Verify => "verify",
@@ -929,6 +934,35 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
                     );
                 }
             })
+        }
+        Subcommand::Findings => {
+            let json = index.json_section(SectionKind::Digest)?.ok_or_else(|| {
+                Failure::Index(IndexError::NotFound(
+                    "the index has no digest section (it was built with --no-digest)".into(),
+                ))
+            })?;
+            let malformed = |error: serde_json::Error| {
+                Failure::Index(IndexError::Malformed {
+                    what: "embedded digest".into(),
+                    detail: error.to_string(),
+                })
+            };
+            match options.format {
+                OutputFormat::Text => render_findings_text(json.as_bytes())
+                    .map(|text| text.trim_start().to_owned())
+                    .map_err(malformed),
+                OutputFormat::Json => {
+                    let mut digest =
+                        serde_json::from_str::<serde_json::Value>(&json).map_err(malformed)?;
+                    let findings = digest
+                        .get_mut("findings")
+                        .map(serde_json::Value::take)
+                        .unwrap_or_default();
+                    let mut out = serde_json::to_string(&findings).map_err(malformed)?;
+                    out.push('\n');
+                    Ok(out)
+                }
+            }
         }
         Subcommand::Digest | Subcommand::Dashboard | Subcommand::Inventory => {
             let kind = match options.subcommand {
