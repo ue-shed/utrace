@@ -1111,7 +1111,9 @@ pub(crate) fn write_index<W: Write>(
             gpu_names.put_text(name);
         }
         let mut by_queue = FxHashMap::<u32, Vec<u32>>::default();
-        let mut frames = FxHashMap::<u32, (u64, u64, u64)>::default();
+        // `(begin, end, page_end, count)` where `page_end` covers backward-timestamp
+        // breadcrumbs (`start > end`) so page filtering never drops them.
+        let mut frames = FxHashMap::<u32, (u64, u64, u64, u64)>::default();
         for (sequence, interval) in captured.iter().enumerate() {
             let sequence = u32::try_from(sequence)
                 .map_err(|_| IndexError::ResourceLimit("too many GPU intervals".into()))?;
@@ -1120,10 +1122,13 @@ pub(crate) fn write_index<W: Write>(
                 .or_default()
                 .push(sequence);
             if let Some(frame) = interval.frame {
-                let entry = frames.entry(frame).or_insert((u64::MAX, 0, 0));
+                let entry = frames.entry(frame).or_insert((u64::MAX, 0, 0, 0));
                 entry.0 = entry.0.min(interval.start_timestamp);
                 entry.1 = entry.1.max(interval.end_timestamp);
-                entry.2 += 1;
+                entry.2 = entry
+                    .2
+                    .max(interval.end_timestamp.max(interval.start_timestamp));
+                entry.3 += 1;
             }
         }
         let mut queues = by_queue.into_iter().collect::<Vec<_>>();
@@ -1158,11 +1163,12 @@ pub(crate) fn write_index<W: Write>(
         let mut frames = frames.into_iter().collect::<Vec<_>>();
         frames.sort_unstable_by_key(|(frame, _)| *frame);
         gpu_frame_count = frames.len() as u64;
-        for (frame, (begin, end, count)) in frames {
+        for (frame, (begin, end, page_end, count)) in frames {
             gpu_frames.put_u32(frame);
             gpu_frames.put_u32(0);
             gpu_frames.put_u64(begin);
             gpu_frames.put_u64(end);
+            gpu_frames.put_u64(page_end);
             gpu_frames.put_u64(count);
         }
     }

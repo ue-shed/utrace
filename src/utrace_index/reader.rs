@@ -33,6 +33,17 @@ use crate::utrace_monotonic_timeline::persist::{
 use crate::utrace_timeline::CpuTimelineIndexInfo;
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
 
+/// Maximum uncompressed bytes decoded in one batch before fetching or inflating.
+#[cfg(target_arch = "wasm32")]
+const MAX_BATCH_RAW_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BATCH_RAW_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum estimated decoded heap bytes retained by one batch load.
+#[cfg(target_arch = "wasm32")]
+const MAX_BATCH_DECODED_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BATCH_DECODED_BYTES: usize = 512 * 1024 * 1024;
+
 /// How the source trace was compared with the identity an index recorded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,6 +269,17 @@ impl<S: RangeSource> TraceIndex<S> {
         blobs: &[BlobRef],
         what: &'static str,
     ) -> Result<Vec<Vec<u8>>, IndexError> {
+        let mut total_raw = 0_u64;
+        for blob in blobs {
+            total_raw = total_raw
+                .checked_add(u64::from(blob.raw_len))
+                .filter(|&sum| sum <= MAX_BATCH_RAW_BYTES)
+                .ok_or_else(|| {
+                    IndexError::ResourceLimit(format!(
+                        "{what} batch exceeds {MAX_BATCH_RAW_BYTES} decoded bytes"
+                    ))
+                })?;
+        }
         let ranges = blobs.iter().map(BlobRef::range).collect::<Vec<_>>();
         let stored = self.fetch(&ranges)?;
         let started = Stopwatch::start();
@@ -284,6 +306,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut batch = FxHashMap::default();
         let mut misses = Vec::new();
         let mut ranges = Vec::new();
+        let mut total_raw = 0_u64;
         {
             let mut cache = cache.borrow_mut();
             for &key in keys {
@@ -291,6 +314,14 @@ impl<S: RangeSource> TraceIndex<S> {
                     let hit = cache.get(key);
                     if hit.is_none() {
                         let blob = locate(key)?;
+                        total_raw = total_raw
+                            .checked_add(u64::from(blob.raw_len))
+                            .filter(|&sum| sum <= MAX_BATCH_RAW_BYTES)
+                            .ok_or_else(|| {
+                                IndexError::ResourceLimit(format!(
+                                    "{what} batch exceeds {MAX_BATCH_RAW_BYTES} decoded bytes"
+                                ))
+                            })?;
                         misses.push((key, blob));
                         ranges.push(blob.range());
                     }
@@ -302,9 +333,18 @@ impl<S: RangeSource> TraceIndex<S> {
             let stored = self.fetch(&ranges)?;
             let started = Stopwatch::start();
             let mut cache = cache.borrow_mut();
+            let mut decoded_bytes = 0_usize;
             for ((key, blob), bytes) in misses.into_iter().zip(stored) {
                 let raw = inflate_blob(&blob, bytes, self.manifest.blob_codec, what)?;
                 let (value, heap_bytes) = decode(key, raw)?;
+                decoded_bytes = decoded_bytes
+                    .checked_add(heap_bytes.saturating_add(size_of::<V>()))
+                    .filter(|&sum| sum <= MAX_BATCH_DECODED_BYTES)
+                    .ok_or_else(|| {
+                        IndexError::ResourceLimit(format!(
+                            "{what} batch exceeds {MAX_BATCH_DECODED_BYTES} decoded memory bytes"
+                        ))
+                    })?;
                 let value = Arc::new(value);
                 cache.insert(key, Arc::clone(&value), heap_bytes);
                 batch.insert(key, Some(value));
@@ -480,6 +520,25 @@ impl<S: RangeSource> TraceIndex<S> {
                 self.file_len,
                 self.manifest.blob_codec,
             )?);
+        }
+        for thread in &self.manifest.threads {
+            let pages = entries.get(self.thread_pages(thread)).ok_or_else(|| {
+                IndexError::malformed("PageDirectory", "thread pages are outside the directory")
+            })?;
+            let page_begins = pages
+                .iter()
+                .try_fold(0_u64, |sum, page| {
+                    sum.checked_add(u64::from(page.begin_count))
+                })
+                .ok_or_else(|| {
+                    IndexError::malformed("PageDirectory", "thread begin count overflows")
+                })?;
+            if page_begins != thread.begin_count {
+                return Err(IndexError::malformed(
+                    "PageDirectory",
+                    "thread begin count disagrees with its pages",
+                ));
+            }
         }
         Ok(entries)
     }

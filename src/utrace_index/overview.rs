@@ -254,7 +254,11 @@ impl<S: RangeSource> TraceIndex<S> {
             for ordinal in window.clone() {
                 if approximate || inside(ordinal) {
                     let page = &directory[ordinal];
-                    total = total.saturating_add(u64::from(page.entry_count - page.begin_count));
+                    total = total
+                        .checked_add(u64::from(page.entry_count - page.begin_count))
+                        .ok_or_else(|| {
+                            IndexError::malformed("Overview", "interval count overflows u64")
+                        })?;
                 } else {
                     walks.push((ordinal, ordinal == last));
                 }
@@ -268,7 +272,9 @@ impl<S: RangeSource> TraceIndex<S> {
                 } else {
                     thread.begin_count - thread.completed_scope_count
                 };
-                total = total.saturating_add(open);
+                total = total.checked_add(open).ok_or_else(|| {
+                    IndexError::malformed("Overview", "interval count overflows u64")
+                })?;
             }
         }
         if walks.is_empty() {
@@ -297,7 +303,9 @@ impl<S: RangeSource> TraceIndex<S> {
                 range.end_cycle,
                 &mut counter,
             )?;
-            total += counter.count;
+            total = total
+                .checked_add(counter.count)
+                .ok_or_else(|| IndexError::malformed("Overview", "interval count overflows u64"))?;
         }
         Ok(total)
     }

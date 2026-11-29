@@ -36,7 +36,7 @@ const MAX_TREE_NODES: usize = 1_000_000;
 /// Callers or callees listed when a query asks for more than this.
 const MAX_EDGE_ROWS: usize = 1_000;
 /// Maximum number of continuation pages fetched before checking the stack again.
-const MAX_CONTINUATION_PAGES: usize = 16;
+const MAX_CONTINUATION_PAGES: usize = 128;
 
 /// One spec in the scope directory.
 #[derive(Clone, Copy, Debug)]

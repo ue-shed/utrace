@@ -559,18 +559,24 @@ export class ByteRangeSource {
       this.#io.rounds += 1;
       // Reserve the whole round before starting I/O.
       if (budget) budget.remaining -= wanted;
-      const reads = await Promise.allSettled(groups.map(async ({ offset, len }) => {
-        const bytes = await this.backend.read(offset, len, signal);
-        this.#io.bytes += bytes.length;
-        if (bytes.length !== len) throw new RangeSourceError("short-read", `expected ${len} bytes at ${offset}, got ${bytes.length}`);
-        return bytes;
-      }));
-      this.#io.ms += performance.now() - started;
+      const roundController = new AbortController();
+      const forwardAbort = () => roundController.abort(signal?.reason);
+      signal?.addEventListener("abort", forwardAbort, { once: true });
+      try {
+        fetched = await Promise.all(groups.map(async ({ offset, len }) => {
+          const bytes = await this.backend.read(offset, len, roundController.signal);
+          this.#io.bytes += bytes.length;
+          if (bytes.length !== len) throw new RangeSourceError("short-read", `expected ${len} bytes at ${offset}, got ${bytes.length}`);
+          return bytes;
+        }));
+      } catch (error) {
+        roundController.abort(error);
+        throw signal?.aborted ? (signal.reason ?? error) : error;
+      } finally {
+        signal?.removeEventListener("abort", forwardAbort);
+        this.#io.ms += performance.now() - started;
+      }
       signal?.throwIfAborted();
-      fetched = reads.map((read) => {
-        if (read.status === "rejected") throw read.reason;
-        return read.value;
-      });
     }
     const result = parts.map((parts, index) => {
       const range = ranges[index];

@@ -145,7 +145,10 @@ impl SupplyState {
 
     fn supply(&mut self, offset: u64, bytes: Vec<u8>) {
         let len = bytes.len() as u64;
-        if len == 0 || offset.checked_add(len).is_none_or(|end| end > self.len) {
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if len == 0 || end > self.len {
             return;
         }
         self.stats.requests += 1;
@@ -154,28 +157,51 @@ impl SupplyState {
             self.stats.round_trips += 1;
         }
 
-        let (start, mut merged) = match self.buffers.range_mut(..=offset).next_back() {
-            Some((&start, previous)) if start + previous.len() as u64 >= offset => {
-                let overlap = (start + previous.len() as u64 - offset) as usize;
-                let Some(suffix) = bytes.get(overlap..).filter(|suffix| !suffix.is_empty()) else {
-                    return;
-                };
-                previous.extend_from_slice(suffix);
-                (start, self.buffers.remove(&start).expect("interval exists"))
-            }
-            _ => (offset, bytes),
-        };
-        while let Some((&next, _)) = self.buffers.range(start..).next() {
-            let end = start + merged.len() as u64;
-            if next > end {
-                break;
-            }
-            let following = self.buffers.remove(&next).expect("interval exists");
-            if let Some(suffix) = following.get((end - next) as usize..) {
-                merged.extend_from_slice(suffix);
+        // Incoming bytes take precedence over any cached bytes in [offset, end),
+        // while preserving cached bytes strictly before `offset` or after `end`.
+        let mut merged_start = offset;
+        let mut prefix = Vec::new();
+        let mut suffix = Vec::new();
+        let mut remove = Vec::new();
+
+        if let Some((&start, previous)) = self.buffers.range(..=offset).next_back() {
+            let prev_end = start + previous.len() as u64;
+            if prev_end >= offset {
+                merged_start = start;
+                let keep_prefix = (offset - start) as usize;
+                prefix.extend_from_slice(&previous[..keep_prefix]);
+                if prev_end > end {
+                    let suffix_from = (end - start) as usize;
+                    suffix.extend_from_slice(&previous[suffix_from..]);
+                }
+                remove.push(start);
             }
         }
-        self.buffers.insert(start, merged);
+        for (&next, following) in self.buffers.range(offset..=end) {
+            if remove.last() == Some(&next) {
+                continue;
+            }
+            let next_end = next + following.len() as u64;
+            if next_end > end {
+                let suffix_from = (end - next) as usize;
+                suffix.extend_from_slice(&following[suffix_from..]);
+            }
+            remove.push(next);
+        }
+        for key in remove {
+            self.buffers.remove(&key);
+        }
+
+        let merged = if prefix.is_empty() && suffix.is_empty() {
+            bytes
+        } else {
+            let mut merged = Vec::with_capacity(prefix.len() + bytes.len() + suffix.len());
+            merged.extend_from_slice(&prefix);
+            merged.extend_from_slice(&bytes);
+            merged.extend_from_slice(&suffix);
+            merged
+        };
+        self.buffers.insert(merged_start, merged);
     }
 }
 

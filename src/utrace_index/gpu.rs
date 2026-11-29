@@ -93,8 +93,8 @@ struct GpuPage {
 pub(crate) struct GpuDirectory {
     pages: Vec<GpuPage>,
     names: Vec<String>,
-    /// `(frame, begin timestamp, end timestamp, interval count)` by frame.
-    frames: Vec<(u32, u64, u64, u64)>,
+    /// `(frame, begin timestamp, end timestamp, page selection end, interval count)` by frame.
+    frames: Vec<(u32, u64, u64, u64, u64)>,
 }
 
 /// One stored GPU interval with its record order.
@@ -162,7 +162,7 @@ impl<S: RangeSource> TraceIndex<S> {
             name_list.push(cursor.text("GpuName")?);
         }
         cursor.finish("GpuNames")?;
-        let frame_count = fixed_count(&frames, 32, "GpuFrames")?;
+        let frame_count = fixed_count(&frames, 40, "GpuFrames")?;
         let declared_frames = self
             .manifest()
             .section(SectionKind::GpuFrames)
@@ -178,12 +178,17 @@ impl<S: RangeSource> TraceIndex<S> {
         for _ in 0..frame_count {
             let frame = cursor.u32("GpuFrame.Number")?;
             let _reserved = cursor.u32("GpuFrame.Reserved")?;
-            frame_list.push((
-                frame,
-                cursor.u64("GpuFrame.Begin")?,
-                cursor.u64("GpuFrame.End")?,
-                cursor.u64("GpuFrame.Count")?,
-            ));
+            let begin = cursor.u64("GpuFrame.Begin")?;
+            let end = cursor.u64("GpuFrame.End")?;
+            let page_end = cursor.u64("GpuFrame.PageEnd")?;
+            let count = cursor.u64("GpuFrame.Count")?;
+            if page_end < begin || page_end < end {
+                return Err(IndexError::malformed(
+                    "GpuFrames",
+                    "frame page bound precedes begin or end timestamp",
+                ));
+            }
+            frame_list.push((frame, begin, end, page_end, count));
         }
         if frame_list.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(IndexError::malformed("GpuFrames", "frames are not sorted"));
@@ -275,11 +280,11 @@ impl<S: RangeSource> TraceIndex<S> {
                 ..GpuTimelineDashboard::default()
             });
         };
-        let (_, begin, end, count) = directory.frames[index];
+        let (_, begin, end, page_end, count) = directory.frames[index];
         let pages = directory
             .pages
             .iter()
-            .filter(|page| page.first_start <= end && page.max_end >= begin)
+            .filter(|page| page.first_start <= page_end && page.max_end >= begin)
             .copied()
             .collect::<Vec<_>>();
         let mut records = self

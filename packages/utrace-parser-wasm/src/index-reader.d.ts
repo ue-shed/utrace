@@ -89,6 +89,8 @@ export type GpuIntervalQuery = (
 ) & { queue?: number; limit?: number };
 export type GpuFrameQuery = { frame_number: number; limit?: number };
 
+export type IndexCodec = "raw" | "lz4" | "deflate";
+
 export type IndexManifest = {
   format_version: number;
   page_version: number;
@@ -106,7 +108,8 @@ export type IndexManifest = {
   entry_count: number;
   page_merge: number;
   scope_row_cap: number;
-  sections: { kind: string; codec: "raw" | "lz4"; offset: number; stored_len: number; raw_len: number; item_count: number }[];
+  blob_codec: IndexCodec;
+  sections: { kind: string; codec: IndexCodec; offset: number; stored_len: number; raw_len: number; item_count: number }[];
   threads: {
     thread_id: number;
     name: string;

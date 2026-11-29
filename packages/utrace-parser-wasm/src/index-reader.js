@@ -24,7 +24,7 @@ function readBudget(maxBytes) {
 }
 
 const openClient = Symbol();
-const MAX_ROUNDS = 64;
+const MAX_ROUNDS = 256;
 const DEFAULT_QUERY_BYTES = 24 * 1024 * 1024;
 
 /** Open and validate the index. The opening budget includes the HTTP suffix read. */

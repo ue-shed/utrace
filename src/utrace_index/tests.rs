@@ -1814,3 +1814,100 @@ fn web_bundle_fixture_names_the_index() {
     assert_eq!(read("digest.json"), bundle.digest_json, "{stale}");
     assert_eq!(read("slice.utrace"), bundle.slice, "{stale}");
 }
+
+#[test]
+fn session_supply_replaces_stale_bytes_while_preserving_neighbors() {
+    let timeline = long_scope_timeline();
+    let bytes = write(&timeline, Codec::Deflate);
+    let mut session = IndexSession::new(bytes.len() as u64);
+    let Step::Need(ranges) = session.open().unwrap() else {
+        panic!("opening an empty session must request the trailer");
+    };
+    let trailer = ranges[0];
+    // Supply a trailer with corrupted magic first, then replace it with the
+    // real trailer without calling release_buffers().
+    let mut bad = bytes[trailer.offset as usize..(trailer.offset + trailer.len) as usize].to_vec();
+    bad[24] ^= 0xff;
+    session.supply(trailer.offset, bad);
+    assert!(session.open().is_err());
+
+    // Supply a wider slice covering the trailer (preceded by valid bytes), then
+    // overwrite just the trailer slice with the real bytes to prove incoming
+    // bytes take precedence over stale buffered bytes.
+    let prefix_start = trailer.offset.saturating_sub(16);
+    let mut wide = bytes[prefix_start as usize..(trailer.offset + trailer.len) as usize].to_vec();
+    wide[16 + 24] ^= 0xff;
+    session.supply(prefix_start, wide);
+    assert!(session.open().is_err());
+    session.supply(
+        trailer.offset,
+        bytes[trailer.offset as usize..(trailer.offset + trailer.len) as usize].to_vec(),
+    );
+    let Step::Need(manifest_ranges) = session.open().unwrap() else {
+        panic!("valid trailer must now request the manifest");
+    };
+    for range in manifest_ranges {
+        session.supply(
+            range.offset,
+            bytes[range.offset as usize..(range.offset + range.len) as usize].to_vec(),
+        );
+    }
+    assert!(matches!(session.open().unwrap(), Step::Done(())));
+}
+
+#[test]
+fn gpu_frame_keeps_backward_timestamp_breadcrumbs() {
+    let mut builder = GpuTimelineIndexBuilder::new(100_000).capturing_all(true);
+    // Fill two GPU pages (> 2,048 rows) on queue 0 so the backward breadcrumb
+    // lands on a later page whose `first_start` exceeds the frame's raw max `end`.
+    for i in 0..2_100_u64 {
+        let start = 1_000 + i * 10;
+        let end = start + 5;
+        let frame = (i < 5).then_some(1);
+        if builder.note(frame, start, end) == SinkAppetite::WantsRecord {
+            builder.record(
+                GpuTimelineIntervalView {
+                    queue_id: 0,
+                    kind: GpuTimelineIntervalKind::Work,
+                    spec_id: Some(1),
+                    name: "Work",
+                    start_timestamp: start,
+                    end_timestamp: end,
+                    duration: end - start,
+                },
+                frame,
+            );
+        }
+    }
+    // Backward breadcrumb in frame 1: start (30_000) > end (1_020).
+    let back_start = 30_000;
+    let back_end = 1_020;
+    if builder.note(Some(1), back_start, back_end) == SinkAppetite::WantsRecord {
+        builder.record(
+            GpuTimelineIntervalView {
+                queue_id: 0,
+                kind: GpuTimelineIntervalKind::Breadcrumb,
+                spec_id: Some(2),
+                name: "BackwardCrumb",
+                start_timestamp: back_start,
+                end_timestamp: back_end,
+                duration: 0,
+            },
+            Some(1),
+        );
+    }
+    let gpu = builder.finish();
+    let timeline = long_scope_timeline();
+    let bytes = write_with(&timeline, BuildOptions::default(), Some(&gpu));
+    let index = open(&bytes);
+    let expected = gpu.query(1, Some(100));
+    let actual = index.gpu_frame(1, 100).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.interval_count, 6);
+    assert!(
+        actual
+            .intervals
+            .iter()
+            .any(|row| row.name == "BackwardCrumb" && row.start_timestamp == back_start)
+    );
+}

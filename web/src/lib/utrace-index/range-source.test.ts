@@ -8,6 +8,7 @@ import {
   fileBackend,
   parseContentRange,
   urlBackend,
+  type RangeBackend,
 } from "./range-source";
 
 const bytes = (length: number) => Uint8Array.from({ length }, (_, index) => index % 251);
@@ -322,5 +323,32 @@ describe("coalescing around the cache", () => {
       .toEqual([body.slice(0, 26), new Uint8Array()]);
     expect(source.io).toMatchObject({ requests: 4, bytes: 26, cachedBytes: 5 });
     expect(source.cachedBytes).toBeLessThanOrEqual(15);
+  });
+
+  it("rejects immediately and aborts sibling reads when one range fails", async () => {
+    let siblingAborted = false;
+    const backend: RangeBackend = {
+      label: "stall-and-fail",
+      coalesceGap: 0,
+      async open() {
+        return { size: 100 };
+      },
+      read(offset, _len, signal) {
+        if (offset === 0) {
+          return Promise.reject(new RangeSourceError("http", "boom"));
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            siblingAborted = true;
+            reject(signal.reason ?? new Error("aborted"));
+          }, { once: true });
+        });
+      },
+    };
+    const source = new ByteRangeSource(backend);
+    await source.open();
+    await expect(source.read([{ offset: 0, len: 10 }, { offset: 50, len: 10 }]))
+      .rejects.toMatchObject({ kind: "http", message: "boom" });
+    expect(siblingAborted).toBe(true);
   });
 });
