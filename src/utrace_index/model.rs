@@ -192,6 +192,11 @@ pub struct ScopeMatch {
     /// Total duration of the elided instances, in exact cycles.
     #[serde(skip_serializing_if = "is_zero")]
     pub elided_duration_cycles: u64,
+    /// The elided totals of a query limited to a range or thread come from
+    /// per-page summaries; true when pages only partly inside the range
+    /// were prorated, making them estimates. Whole-capture totals are exact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elided_approximate: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

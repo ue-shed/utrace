@@ -83,7 +83,9 @@ Options:
   --no-digest, --page-merge <n>, --row-cap <n>   Build options (default row cap: 0).
   --min-scope-us <x>                   On build or verify, lossy: drop CPU scopes that
                                        ended and lasted less than x us (decimals allowed).
-                                       Scope tables keep each timer's elided count and time.
+                                       Scope tables keep each timer's elided count and time;
+                                       per-page summaries let range timers add them back
+                                       (marked approximate).
   --time-resolution-us <x>             On build or verify, lossy: store CPU timestamps
                                        rounded down to multiples of x us.
   --format text|json                   Output format (default: text).
@@ -769,13 +771,18 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
             render(&result, &|out| {
                 let _ = writeln!(
                     out,
-                    "{} intervals, {} timers in cycles {}..{}{}",
+                    "{} intervals, {} timers in cycles {}..{}{}{}",
                     result.interval_count,
                     result.distinct_timer_count,
                     result.begin_cycle,
                     result.end_cycle,
                     if result.truncated {
                         " (rows truncated)"
+                    } else {
+                        ""
+                    },
+                    if result.approximate {
+                        " (approximate: includes summaries of elided short scopes)"
                     } else {
                         ""
                     }
@@ -1323,6 +1330,11 @@ fn text_info(out: &mut String, manifest: &Manifest) {
     );
     if manifest.cycle_quantum.is_some() || manifest.scope_elision.is_some() {
         let _ = writeln!(out, "lossy detail: {}", detail_text(manifest));
+    } else {
+        let _ = writeln!(
+            out,
+            "detail: exact (no scopes elided, full timestamp resolution)"
+        );
     }
     if !manifest.kept_windows.is_empty() {
         let _ = writeln!(out, "kept_windows (cycles):");
@@ -1394,7 +1406,12 @@ fn elided_text(scope: &ScopeMatch, frequency: Option<u64>) -> String {
         return String::new();
     }
     format!(
-        "; {} more under the minimum elided ({} ms)",
+        "; {}{} more under the minimum elided ({} ms)",
+        if scope.elided_approximate {
+            "about "
+        } else {
+            ""
+        },
         scope.elided_instance_count,
         ms_text(
             frequency.map(|frequency| {

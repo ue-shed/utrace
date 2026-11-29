@@ -18,7 +18,9 @@
 //! independently of that reduction: the stored interval streams against the
 //! exact timeline filtered and quantized directly, the elided totals of every
 //! scope against the exact timeline, and scope queries against the second
-//! decode with the same filter.
+//! decode with the same filter. Their elision summaries are checked against
+//! the exact timeline: whole-range timer statistics with summaries, summed
+//! dropped counts, and the measured error on sub-ranges.
 
 use std::path::Path;
 use std::time::Instant;
@@ -41,12 +43,12 @@ use crate::utrace::{
 };
 use crate::utrace_monotonic_timeline::persist::{
     ElidedScopes, NextPage, Reduction, RunEnd, ScopeVisitor, WalkFrame,
-    for_each_interval_in_memory, walk_pages,
+    for_each_interval_in_memory, walk_pages, walk_thread,
 };
 use crate::utrace_monotonic_timeline::{
     CpuMonotonicTimelineIndex, CpuMonotonicTimelineSink, CpuTimelineCatalogSink, CpuTimerRef,
 };
-use crate::utrace_timer_stats::{CpuTimerStatsQuery, TimerGrouping};
+use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, TimerGrouping};
 
 #[derive(Clone, Debug, Default)]
 pub struct VerifyOptions {
@@ -151,6 +153,7 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
         special_ranges(&decoded, longest)
     };
     range_queries(memory, &index, &ranges, options, &mut checks)?;
+    elision_summary_checks(&decoded, memory, &index, &ranges, options, &mut checks)?;
     overviews(memory, &index, &ranges, &mut checks)?;
     scope_queries(
         path,
@@ -377,6 +380,345 @@ fn elided_totals(
     Ok(())
 }
 
+/// Per-timer `(count, inclusive, self)` of a timer statistics result grouped
+/// by timer, without unresolved metadata.
+fn timer_totals(result: &CpuTimerStatsResult) -> FxHashMap<u32, (u64, u64, u64)> {
+    let mut totals = FxHashMap::<u32, (u64, u64, u64)>::default();
+    for row in &result.timers {
+        if row.spec_id == u32::MAX {
+            continue;
+        }
+        let entry = totals.entry(row.spec_id).or_default();
+        entry.0 += row.overlap_count;
+        entry.1 += row.clipped_inclusive_cycles;
+        entry.2 += row.clipped_self_cycles;
+    }
+    totals
+}
+
+/// Kept scopes per `(thread, spec)` of the reduced timeline, and kept scopes
+/// whose kept parent has that spec: the bound on timestamp quantization
+/// error is one quantum per kept instance for inclusive time, plus one per
+/// kept direct child for self time.
+#[derive(Default)]
+struct KeptCounts {
+    instances: FxHashMap<(u16, u32), u64>,
+    children: FxHashMap<(u16, u32), u64>,
+}
+
+fn kept_counts(reduced: &CpuMonotonicTimelineIndex, end_cycle: u64) -> KeptCounts {
+    struct Count<'a> {
+        thread_id: u16,
+        specs: &'a FxHashMap<u32, u32>,
+        out: KeptCounts,
+    }
+    impl Count<'_> {
+        fn spec(&self, timer: CpuTimerRef) -> u32 {
+            match timer {
+                CpuTimerRef::Spec(id) => id,
+                CpuTimerRef::Metadata(id) => self.specs.get(&id).copied().unwrap_or(u32::MAX),
+            }
+        }
+    }
+    impl ScopeVisitor for Count<'_> {
+        fn close(&mut self, ancestors: &[WalkFrame], frame: &WalkFrame, _: u64, _: bool) {
+            let spec = self.spec(frame.timer);
+            *self
+                .out
+                .instances
+                .entry((self.thread_id, spec))
+                .or_default() += 1;
+            if let Some(parent) = ancestors.last() {
+                let parent = self.spec(parent.timer);
+                *self
+                    .out
+                    .children
+                    .entry((self.thread_id, parent))
+                    .or_default() += 1;
+            }
+        }
+    }
+    let export = reduced.export();
+    let specs = export
+        .metadata()
+        .map(|(id, spec, _)| (id, spec))
+        .collect::<FxHashMap<_, _>>();
+    let mut count = Count {
+        thread_id: 0,
+        specs: &specs,
+        out: KeptCounts::default(),
+    };
+    for thread in export.threads() {
+        count.thread_id = thread.thread_id;
+        walk_thread(thread.pages, end_cycle, &mut count);
+    }
+    count.out
+}
+
+/// Lossy builds with elision summaries:
+/// - every whole thread, and the whole capture as their sum (full-capture
+///   builds only): timer statistics with summaries = the exact timeline's,
+///   per timer, count exactly and inclusive and self time within the
+///   quantization bound (zero without `--time-resolution-us`);
+/// - every summary's dropped count summed = the exact timeline's elided
+///   scopes on threads that kept at least one page (the rest have no page
+///   to carry a summary), compared with the manifest's elided count;
+/// - sub-ranges: the error of corrected statistics against exact, measured
+///   and reported, not checked (prorating has no useful bound).
+fn elision_summary_checks(
+    decoded: &Decoded,
+    reduced: &CpuMonotonicTimelineIndex,
+    index: &MemoryIndex<'_>,
+    ranges: &Ranges,
+    options: &VerifyOptions,
+    checks: &mut Checks,
+) -> Result<(), IndexError> {
+    let manifest = index.manifest();
+    let Some(elision) = manifest.scope_elision else {
+        return Ok(());
+    };
+    if !index.has_elision_summaries() {
+        checks.record(
+            "elision summaries present on a lossy index",
+            1,
+            1,
+            String::new(),
+        );
+        return Ok(());
+    }
+    let quantum = manifest.page_quantum().get();
+    let exact = &decoded.timeline;
+    let whole = index.full_range();
+    let game = game_thread(index);
+    let stats = |thread_id: Option<u16>, range: CycleRange| CpuTimerStatsQuery {
+        group_by: TimerGrouping::Timer,
+        start_cycle: Some(range.start_cycle),
+        end_cycle: Some(range.end_cycle),
+        thread_id,
+        search: None,
+        limit: Some(10_000),
+    };
+
+    // (a) Whole ranges, per thread so no result reaches the row cap; the
+    // whole capture is their sum. Threads that kept no page have no summary
+    // for their elided scopes and are left out.
+    if manifest.kept_windows.is_empty() {
+        let kept = kept_counts(reduced, whole.end_cycle);
+        let bound = |counts: &FxHashMap<(u16, u32), u64>, thread_id: u16, spec: u32| {
+            counts
+                .get(&(thread_id, spec))
+                .copied()
+                .unwrap_or(0)
+                .saturating_mul(quantum - 1)
+        };
+        let mut compared = 0_u64;
+        let mut mismatches = 0_u64;
+        let mut first = String::new();
+        let mut worst_self = 0_u64;
+        let mut pageless = 0_u64;
+        let mut capped = Vec::new();
+        // Per spec over the whole capture: exact, corrected, and the bounds.
+        let mut whole_capture = FxHashMap::<u32, [(u64, u64, u64); 2]>::default();
+        let mut whole_bounds = FxHashMap::<u32, (u64, u64)>::default();
+        let mut compare = |label: &str,
+                           spec: u32,
+                           expected: (u64, u64, u64),
+                           actual: (u64, u64, u64),
+                           (inclusive_bound, self_bound): (u64, u64)| {
+            compared += 1;
+            let self_error = expected.2.abs_diff(actual.2);
+            worst_self = worst_self.max(self_error);
+            if expected.0 != actual.0
+                || expected.1.abs_diff(actual.1) > inclusive_bound
+                || self_error > self_bound
+            {
+                mismatches += 1;
+                if first.is_empty() {
+                    first = format!(
+                        "; first: {label} spec {spec} exact {expected:?} corrected {actual:?}"
+                    );
+                }
+            }
+        };
+        for thread in &manifest.threads {
+            let query = stats(Some(thread.thread_id), whole);
+            if thread.page_count == 0 {
+                pageless += exact.aggregate_timers(&query)?.interval_count;
+                continue;
+            }
+            let query = CpuTimerStatsQuery {
+                limit: Some(usize::MAX),
+                ..query
+            };
+            let exact_result = exact.aggregate_timers_uncapped(&query)?;
+            let corrected_result = index.timer_stats_uncapped(&query)?;
+            if exact_result.truncated || corrected_result.truncated {
+                capped.push(thread.thread_id);
+                continue;
+            }
+            let expected = timer_totals(&exact_result);
+            let actual = timer_totals(&corrected_result);
+            let specs = expected
+                .keys()
+                .chain(actual.keys())
+                .copied()
+                .collect::<FxHashSet<_>>();
+            for spec in specs {
+                let expected = expected.get(&spec).copied().unwrap_or_default();
+                let actual = actual.get(&spec).copied().unwrap_or_default();
+                let inclusive_bound = bound(&kept.instances, thread.thread_id, spec);
+                let self_bound = inclusive_bound + bound(&kept.children, thread.thread_id, spec);
+                compare(
+                    &format!("thread {}", thread.thread_id),
+                    spec,
+                    expected,
+                    actual,
+                    (inclusive_bound, self_bound),
+                );
+                let sums = whole_capture.entry(spec).or_default();
+                for (sum, row) in sums.iter_mut().zip([expected, actual]) {
+                    sum.0 += row.0;
+                    sum.1 += row.1;
+                    sum.2 += row.2;
+                }
+                let bounds = whole_bounds.entry(spec).or_default();
+                bounds.0 += inclusive_bound;
+                bounds.1 += self_bound;
+            }
+        }
+        for (spec, [expected, actual]) in whole_capture {
+            compare("whole capture", spec, expected, actual, whole_bounds[&spec]);
+        }
+        if !capped.is_empty() {
+            mismatches += capped.len() as u64;
+            first.push_str(&format!("; threads at the row cap: {capped:?}"));
+        }
+        checks.record(
+            "elision summaries: whole-thread and whole-capture timer stats = exact timeline",
+            compared,
+            mismatches,
+            format!(
+                "count exact; inclusive within (quantum - 1) per kept instance, self also per kept child (quantum {quantum}); largest self difference {worst_self} cycles; {pageless} scopes on threads without pages left out{first}"
+            ),
+        );
+    }
+
+    // (b) Summed dropped counts.
+    let ordinals = (0..manifest.page_count as usize).collect::<Vec<_>>();
+    let mut summarized = 0_u64;
+    for chunk in ordinals.chunks(4_096) {
+        for page in index.elision_summaries(chunk)? {
+            summarized += page
+                .summary()
+                .dropped
+                .iter()
+                .map(|(_, totals)| totals.count)
+                .sum::<u64>();
+        }
+    }
+    let with_pages = manifest
+        .threads
+        .iter()
+        .filter(|thread| thread.page_count > 0)
+        .map(|thread| thread.thread_id)
+        .collect::<FxHashSet<_>>();
+    let min_cycles = elision.min_cycles.get();
+    let windows = &manifest.kept_windows;
+    let mut expected = 0_u64;
+    let mut pageless = 0_u64;
+    for_each_interval_in_memory(exact, |thread_id, _, begin, end, terminated| {
+        if terminated
+            && end.saturating_sub(begin) < min_cycles
+            && (windows.is_empty() || CycleRange::any_overlap(windows, begin, end))
+        {
+            if with_pages.contains(&thread_id) {
+                expected += 1;
+            } else {
+                pageless += 1;
+            }
+        }
+    });
+    checks.record(
+        "elision summaries: dropped counts summed = exact elided scopes",
+        1,
+        u64::from(summarized != expected || summarized + pageless != elision.elided_scope_count),
+        format!(
+            "{summarized} in summaries; exact {expected} on threads with pages + {pageless} on threads without; manifest elided {}",
+            elision.elided_scope_count
+        ),
+    );
+
+    // (c) Sub-ranges, measured.
+    let frame_count = options
+        .max_frames
+        .unwrap_or(usize::MAX)
+        .min(ranges.frames.len());
+    let mut sub_ranges = ranges
+        .frames
+        .iter()
+        .take(frame_count)
+        .step_by(10)
+        .copied()
+        .collect::<Vec<_>>();
+    sub_ranges.extend(ranges.named.iter().map(|(_, range)| *range));
+    sub_ranges.extend(ranges.ten_seconds);
+    let mut errors = [[0_u64; 2]; 3];
+    let mut stored_errors = [[0_u64; 2]; 3];
+    let mut compared = 0_u64;
+    let mut worst = (0.0_f64, String::new());
+    for range in sub_ranges
+        .into_iter()
+        .filter(|range| range.start_cycle < range.end_cycle)
+    {
+        for thread_id in [None, game] {
+            let query = stats(thread_id, range);
+            let expected = timer_totals(&exact.aggregate_timers(&query)?);
+            let actual = timer_totals(&index.timer_stats(&query)?);
+            let stored = timer_totals(&index.stored_timer_stats(&query)?);
+            compared += 1;
+            let mut range_self = [0_u64; 2];
+            for (spec, exact_row) in &expected {
+                let actual_row = actual.get(spec).copied().unwrap_or_default();
+                let stored_row = stored.get(spec).copied().unwrap_or_default();
+                let exact_values = [exact_row.0, exact_row.1, exact_row.2];
+                let actual_values = [actual_row.0, actual_row.1, actual_row.2];
+                let stored_values = [stored_row.0, stored_row.1, stored_row.2];
+                for column in 0..3 {
+                    errors[column][0] += exact_values[column].abs_diff(actual_values[column]);
+                    errors[column][1] += exact_values[column];
+                    stored_errors[column][0] +=
+                        exact_values[column].abs_diff(stored_values[column]);
+                    stored_errors[column][1] += exact_values[column];
+                }
+                range_self[0] += exact_row.2.abs_diff(actual_row.2);
+                range_self[1] += exact_row.2;
+            }
+            let share = range_self[0] as f64 / range_self[1].max(1) as f64;
+            if share > worst.0 {
+                worst = (share, format!("{range:?} thread {thread_id:?}"));
+            }
+        }
+    }
+    let percent = |[error, total]: [u64; 2]| 100.0 * error as f64 / total.max(1) as f64;
+    checks.record(
+        "elision summaries: sub-range timer stats vs exact (measured, not checked)",
+        compared,
+        0,
+        format!(
+            "sum |error| / exact total, corrected (stored only): count {:.2}% ({:.2}%), inclusive {:.2}% ({:.2}%), self {:.2}% ({:.2}%); worst range self error {:.2}% at {}",
+            percent(errors[0]),
+            percent(stored_errors[0]),
+            percent(errors[1]),
+            percent(stored_errors[1]),
+            percent(errors[2]),
+            percent(stored_errors[2]),
+            100.0 * worst.0,
+            worst.1
+        ),
+    );
+    Ok(())
+}
+
 struct Ranges {
     whole: CycleRange,
     frames: Vec<CycleRange>,
@@ -533,7 +875,10 @@ fn range_queries(
                     search: None,
                     limit: Some(10_000),
                 };
-                match (memory.aggregate_timers(&query), index.timer_stats(&query)) {
+                match (
+                    memory.aggregate_timers(&query),
+                    index.stored_timer_stats(&query),
+                ) {
                     (Ok(expected), Ok(actual)) => {
                         if expected != actual {
                             stats_mismatches.push(format!("{label} {range:?}"));

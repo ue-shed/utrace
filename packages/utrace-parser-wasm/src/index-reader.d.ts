@@ -190,7 +190,16 @@ export type TimerStatsRow = {
   clipped_self_cycles: number;
   clipped_self_seconds?: number;
 };
-export type IndexTimerStats = TimelineResult & { distinct_timer_count: number; timers: TimerStatsRow[] };
+export type IndexTimerStats = TimelineResult & {
+  distinct_timer_count: number;
+  /**
+   * Lossy builds (`--min-scope-us`): present (true) when summaries of the
+   * scopes too short to store were added to the counts and times, prorated
+   * for pages only partly inside the range. The values are then estimates.
+   */
+  approximate?: true;
+  timers: TimerStatsRow[];
+};
 export type ScopeMatch = {
   spec_ids: number[];
   names: string[];
@@ -200,6 +209,11 @@ export type ScopeMatch = {
   elided_instance_count?: number;
   /** Their total duration in exact cycles. */
   elided_duration_cycles?: number;
+  /**
+   * With a range or thread, the elided totals come from per-page summaries;
+   * present (true) when pages only partly inside the range were prorated.
+   */
+  elided_approximate?: true;
 };
 export type ScopeInstance = {
   thread_id: number;

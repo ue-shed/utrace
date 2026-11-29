@@ -1,5 +1,6 @@
 //! Index tests that need no local captures.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,7 +24,7 @@ use crate::utrace_monotonic_timeline::persist::{
 };
 use crate::utrace_monotonic_timeline::{CpuMonotonicTimelineIndex, CpuTimerRef};
 use crate::utrace_timeline::SinkAppetite;
-use crate::utrace_timer_stats::{CpuTimerStatsQuery, TimerGrouping};
+use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, TimerGrouping};
 
 const COMPARISON_WORK: &str = include_str!("../../tests/fixtures/tiny/comparison-work.utrace.hex");
 const NORMAL_PROLOGUE_WORK: &str =
@@ -2696,23 +2697,49 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
         ..CpuTimelineQuery::default()
     };
     assert_eq!(memory.query_half_open(&query, false).unwrap(), all);
-    // Elided time is the parent's self time.
-    let timers = index
-        .timer_stats(&CpuTimerStatsQuery {
-            group_by: TimerGrouping::Timer,
-            ..CpuTimerStatsQuery::default()
-        })
-        .unwrap();
-    let outer = timers
-        .timers
-        .iter()
-        .find(|row| row.name == "Outer")
-        .unwrap();
+    // In the stored pages, elided time is the parent's self time.
+    let query = CpuTimerStatsQuery {
+        group_by: TimerGrouping::Timer,
+        ..CpuTimerStatsQuery::default()
+    };
+    let stored = index.stored_timer_stats(&query).unwrap();
+    let row = |result: &CpuTimerStatsResult, name: &str| {
+        result
+            .timers
+            .iter()
+            .find(|row| row.name == name)
+            .map(|row| {
+                (
+                    row.overlap_count,
+                    row.clipped_inclusive_cycles,
+                    row.clipped_self_cycles,
+                )
+            })
+    };
+    assert_eq!(row(&stored, "Outer"), Some((1, 100, 60)));
+    assert_eq!(row(&stored, "Tiny"), None);
+    assert!(!stored.approximate);
+    // With the summaries, elided scopes count again and leave their
+    // parents' self time; kept times stay quantized.
+    let timers = index.timer_stats(&query).unwrap();
+    assert!(timers.approximate);
+    assert_eq!(row(&timers, "Outer"), Some((1, 100, 55)));
+    assert_eq!(row(&timers, "Long"), Some((1, 40, 39)));
+    assert_eq!(row(&timers, "Short"), Some((1, 2, 1)));
+    assert_eq!(row(&timers, "Leaf"), Some((3, 3, 3)));
+    assert_eq!(row(&timers, "Tiny"), Some((2, 3, 3)));
+    assert_eq!(row(&timers, "Open"), Some((1, 5, 4)));
+    assert_eq!(timers.interval_count, stored.interval_count + 7);
     assert_eq!(
-        (outer.clipped_inclusive_cycles, outer.clipped_self_cycles),
-        (100, 60)
+        serde_json::to_value(&timers).unwrap()["approximate"],
+        serde_json::json!(true)
     );
-    assert!(timers.timers.iter().all(|row| row.name != "Tiny"));
+    assert!(
+        serde_json::to_value(&stored)
+            .unwrap()
+            .get("approximate")
+            .is_none()
+    );
 
     // Scope tables: stored instances plus elided totals, per spec.
     for (name, stored, elided, elided_cycles) in [
@@ -2961,6 +2988,337 @@ fn lossy_builds_combine_with_windows_and_no_scopes() {
     );
 }
 
+/// Thread 2 at 1 kHz: `Root [0, 30_000)` holding, every 10 cycles, a
+/// kept `Work [i, i + 6)` holding a dropped `Tick [i + 1, i + 2)`, and a
+/// dropped `Gap [i + 7, i + 9)` holding a dropped `Tick [i + 7, i + 8)`
+/// (about 12,000 entries kept, over one page). Thread 3: one dropped
+/// root `Tick [5, 6)` beside a kept `Work [10, 40)`.
+fn summary_timeline() -> CpuMonotonicTimelineIndex {
+    use CpuTimerRef::Spec;
+    let mut events = vec![(2_u16, 0_u64, Some(Spec(1)))];
+    for index in 0..3_000_u64 {
+        let base = 10 * index;
+        events.extend([
+            (2, base, Some(Spec(2))),
+            (2, base + 1, Some(Spec(3))),
+            (2, base + 2, None),
+            (2, base + 6, None),
+            (2, base + 7, Some(Spec(4))),
+            (2, base + 7, Some(Spec(3))),
+            (2, base + 8, None),
+            (2, base + 9, None),
+        ]);
+    }
+    events.push((2, 30_000, None));
+    events.extend([
+        (3, 5, Some(Spec(3))),
+        (3, 6, None),
+        (3, 10, Some(Spec(2))),
+        (3, 40, None),
+    ]);
+    index_from_events(
+        &[(1, "Root"), (2, "Work"), (3, "Tick"), (4, "Gap")],
+        &events,
+        b"summaries",
+    )
+}
+
+fn min_scope(min_scope_ns: u64) -> DetailReduction {
+    DetailReduction {
+        min_scope_ns: std::num::NonZeroU64::new(min_scope_ns),
+        time_resolution_ns: None,
+    }
+}
+
+fn stats_by_name(result: &CpuTimerStatsResult) -> BTreeMap<String, (u64, u64, u64, u64)> {
+    result
+        .timers
+        .iter()
+        .map(|row| {
+            (
+                row.name.clone(),
+                (
+                    row.overlap_count,
+                    row.begin_count,
+                    row.clipped_inclusive_cycles,
+                    row.clipped_self_cycles,
+                ),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn whole_range_timers_with_summaries_equal_exact_timers() {
+    let timeline = summary_timeline();
+    // 3 ms at 1 kHz drops every Tick and Gap, keeps Root and Work.
+    for (page_merge, codec) in [(1, Codec::Deflate), (2, Codec::Raw), (3, Codec::Lz4)] {
+        let bytes = write_with(
+            &timeline,
+            BuildOptions {
+                detail: min_scope(3_000_000),
+                page_merge,
+                codec,
+                ..BuildOptions::default()
+            },
+            None,
+        );
+        let index = open(&bytes);
+        assert_eq!(
+            index.manifest().scope_elision.unwrap().elided_scope_count,
+            9_001
+        );
+        assert!(index.manifest().page_count > 1);
+        for (group_by, thread_id) in [
+            (TimerGrouping::Timer, None),
+            (TimerGrouping::Identity, None),
+            (TimerGrouping::Timer, Some(2)),
+            (TimerGrouping::Identity, Some(3)),
+        ] {
+            let query = CpuTimerStatsQuery {
+                group_by,
+                start_cycle: Some(0),
+                end_cycle: Some(30_001),
+                thread_id,
+                limit: Some(100),
+                ..CpuTimerStatsQuery::default()
+            };
+            let exact = timeline.aggregate_timers(&query).unwrap();
+            let corrected = index.timer_stats(&query).unwrap();
+            assert!(corrected.approximate);
+            assert_eq!(stats_by_name(&corrected), stats_by_name(&exact));
+            assert_eq!(corrected.interval_count, exact.interval_count);
+            assert_eq!(corrected.distinct_timer_count, exact.distinct_timer_count);
+            // Without summaries, the drop shows as Work's self time.
+            let stored = index.stored_timer_stats(&query).unwrap();
+            assert!(!stored.approximate);
+            assert_ne!(stats_by_name(&stored), stats_by_name(&exact));
+        }
+        // A search keeps summary-only timers by name and still corrects
+        // the self time of kept timers it matches.
+        let query = CpuTimerStatsQuery {
+            group_by: TimerGrouping::Timer,
+            start_cycle: Some(0),
+            end_cycle: Some(30_001),
+            search: Some("i".into()),
+            limit: Some(100),
+            ..CpuTimerStatsQuery::default()
+        };
+        let exact = stats_by_name(&timeline.aggregate_timers(&query).unwrap());
+        let corrected = stats_by_name(&index.timer_stats(&query).unwrap());
+        assert_eq!(corrected, exact);
+        assert_eq!(
+            corrected.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["Tick"]
+        );
+
+        // A sub-range is an estimate: Work's 300 calls in [10_000, 13_000),
+        // with Tick prorated from the pages around it.
+        let query = CpuTimerStatsQuery {
+            group_by: TimerGrouping::Timer,
+            start_cycle: Some(10_000),
+            end_cycle: Some(13_000),
+            thread_id: Some(2),
+            limit: Some(100),
+            ..CpuTimerStatsQuery::default()
+        };
+        let exact = stats_by_name(&timeline.aggregate_timers(&query).unwrap());
+        let corrected = stats_by_name(&index.timer_stats(&query).unwrap());
+        assert_eq!(corrected["Work"].0, exact["Work"].0);
+        for name in ["Tick", "Gap"] {
+            let (expected, actual) = (exact[name].0 as f64, corrected[name].0 as f64);
+            assert!(
+                (actual - expected).abs() <= expected * 0.02,
+                "{name} {actual} {expected}"
+            );
+        }
+        let (expected, actual) = (exact["Work"].3 as f64, corrected["Work"].3 as f64);
+        assert!(
+            (actual - expected).abs() <= expected * 0.02,
+            "{actual} {expected}"
+        );
+    }
+}
+
+#[test]
+fn ranged_scope_queries_use_summary_elided_totals() {
+    let timeline = summary_timeline();
+    let bytes = write_with(
+        &timeline,
+        BuildOptions {
+            detail: min_scope(3_000_000),
+            ..BuildOptions::default()
+        },
+        None,
+    );
+    let index = open(&bytes);
+    let scope = |range: Option<CycleRange>, thread_id: Option<u16>| {
+        let instances = index
+            .instances(&InstanceQuery {
+                scope: ScopeSelector::Name("Tick".into()),
+                range,
+                thread_id,
+                limit: 5,
+                max_ancestors: 0,
+            })
+            .unwrap()
+            .scope;
+        let butterfly = index
+            .butterfly(&ButterflyQuery {
+                scope: ScopeSelector::Name("Tick".into()),
+                range,
+                thread_id,
+                limit: 5,
+            })
+            .unwrap()
+            .scope;
+        assert_eq!(instances, butterfly);
+        (
+            instances.elided_instance_count,
+            instances.elided_duration_cycles,
+            instances.elided_approximate,
+        )
+    };
+    // Whole capture: the scope records' exact totals.
+    assert_eq!(scope(None, None), (6_001, 6_001, false));
+    // Whole thread, or a range covering every page: summaries, unprorated.
+    assert_eq!(scope(None, Some(3)), (1, 1, false));
+    assert_eq!(scope(None, Some(2)), (6_000, 6_000, false));
+    assert_eq!(
+        scope(Some(CycleRange::new(0, 40_000)), None),
+        (6_001, 6_001, false)
+    );
+    // A sub-range gets about its share, marked approximate.
+    let (count, cycles, approximate) = scope(Some(CycleRange::new(10_000, 13_000)), Some(2));
+    assert!(approximate);
+    assert!(count.abs_diff(600) <= 12 && cycles == count, "{count}");
+    let json = serde_json::to_value(
+        index
+            .instances(&InstanceQuery {
+                scope: ScopeSelector::Name("Tick".into()),
+                range: Some(CycleRange::new(10_000, 13_000)),
+                thread_id: None,
+                limit: 5,
+                max_ancestors: 0,
+            })
+            .unwrap()
+            .scope,
+    )
+    .unwrap();
+    assert_eq!(json["elided_approximate"], serde_json::json!(true));
+}
+
+#[test]
+fn summaries_follow_windows_no_scopes_and_skip_exact_builds() {
+    let timeline = summary_timeline();
+    let exact = open_owned(write_with(&timeline, BuildOptions::default(), None));
+    for kind in [SectionKind::ElisionDirectory, SectionKind::ElisionSummaries] {
+        assert!(exact.manifest().section(kind).is_none());
+    }
+    // Quantization alone drops nothing and stores no summaries.
+    let quantized = open_owned(write_with(
+        &timeline,
+        BuildOptions {
+            detail: DetailReduction {
+                min_scope_ns: None,
+                time_resolution_ns: std::num::NonZeroU64::new(2_000_000),
+            },
+            ..BuildOptions::default()
+        },
+        None,
+    ));
+    assert!(
+        quantized
+            .manifest()
+            .section(SectionKind::ElisionDirectory)
+            .is_none()
+    );
+    let query = CpuTimerStatsQuery {
+        group_by: TimerGrouping::Timer,
+        start_cycle: Some(0),
+        end_cycle: Some(30_001),
+        limit: Some(100),
+        ..CpuTimerStatsQuery::default()
+    };
+    assert!(!quantized.timer_stats(&query).unwrap().approximate);
+
+    // Without scope tables, timers still get the summaries.
+    let no_scopes = open_owned(write_with(
+        &timeline,
+        BuildOptions {
+            detail: min_scope(3_000_000),
+            embed_scopes: false,
+            ..BuildOptions::default()
+        },
+        None,
+    ));
+    assert!(
+        no_scopes
+            .manifest()
+            .section(SectionKind::ScopeDirectory)
+            .is_none()
+    );
+    assert_eq!(
+        stats_by_name(&no_scopes.timer_stats(&query).unwrap()),
+        stats_by_name(&timeline.aggregate_timers(&query).unwrap())
+    );
+
+    // With windows, summaries hold the dropped scopes overlapping them.
+    let windowed = open_owned(write_with(
+        &timeline,
+        BuildOptions {
+            detail: min_scope(3_000_000),
+            windows: WindowSelection::Explicit(vec![
+                CycleRange::new(1_000, 2_000),
+                CycleRange::new(20_000, 25_000),
+            ]),
+            page_merge: 2,
+            ..BuildOptions::default()
+        },
+        None,
+    ));
+    let manifest = windowed.manifest();
+    let ordinals = (0..manifest.page_count as usize).collect::<Vec<_>>();
+    let summarized = windowed
+        .elision_summaries(&ordinals)
+        .unwrap()
+        .into_iter()
+        .map(|page| {
+            page.summary()
+                .dropped
+                .iter()
+                .map(|(_, totals)| totals.count)
+                .sum::<u64>()
+        })
+        .sum::<u64>();
+    assert_eq!(
+        summarized,
+        manifest.scope_elision.unwrap().elided_scope_count
+    );
+    assert_eq!(summarized, 3 * 600);
+    let query = CpuTimerStatsQuery {
+        group_by: TimerGrouping::Timer,
+        start_cycle: Some(20_000),
+        end_cycle: Some(25_000),
+        thread_id: Some(2),
+        limit: Some(100),
+        ..CpuTimerStatsQuery::default()
+    };
+    let exact = stats_by_name(&timeline.aggregate_timers(&query).unwrap());
+    let corrected = stats_by_name(&windowed.timer_stats(&query).unwrap());
+    for name in ["Work", "Tick", "Gap"] {
+        let (expected, actual) = (exact[name].0 as f64, corrected[name].0 as f64);
+        assert!(
+            (actual - expected).abs() <= expected * 0.02,
+            "{name} {actual} {expected}"
+        );
+    }
+}
+
+fn open_owned(bytes: Vec<u8>) -> TraceIndex<MemorySource<Vec<u8>>> {
+    TraceIndex::open(MemorySource(bytes)).unwrap()
+}
+
 #[test]
 fn exact_and_rounding_to_exact_options_write_identical_bytes() {
     let timeline = long_scope_timeline();
@@ -3078,6 +3436,18 @@ fn verify_trace_handles_lossy_builds() {
                     .any(|check| check.name.contains("elided scope counts") && check.compared > 1),
                 "{report:#?}"
             );
+            let summary_checks = report
+                .checks
+                .iter()
+                .filter(|check| check.name.starts_with("elision summaries"))
+                .map(|check| check.name.as_str())
+                .collect::<Vec<_>>();
+            let expected = if build.windows == WindowSelection::All {
+                3
+            } else {
+                2
+            };
+            assert_eq!(summary_checks.len(), expected, "{report:#?}");
         }
         if build.embed_scopes && build.windows == WindowSelection::All {
             assert!(

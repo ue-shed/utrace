@@ -20,6 +20,7 @@ use serde::Serialize;
 
 mod build;
 mod cache;
+mod elision;
 mod format;
 mod gpu;
 mod locate;

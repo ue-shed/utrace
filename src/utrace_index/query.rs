@@ -30,6 +30,7 @@ use super::source::RangeSource;
 use crate::utrace_monotonic_timeline::persist::{
     ElidedScopes, LoadedCatalog, NextPage, Resolver, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
 };
+use crate::utrace_timer_stats::round_estimate;
 
 /// Hard cap on call tree nodes kept while aggregating one range.
 const MAX_TREE_NODES: usize = 1_000_000;
@@ -538,10 +539,41 @@ impl<S: RangeSource> TraceIndex<S> {
                     .fold(0, u64::saturating_add),
                 specs_with_instance_rows: blobs.iter().filter(|blob| blob.rows.is_some()).count()
                     as u64,
+                elided_approximate: false,
                 spec_ids,
             },
             blobs,
         })
+    }
+
+    /// [`Self::resolve_scope`] for a query limited to a range or thread. On
+    /// a lossy index with elision summaries, the elided totals become those
+    /// of the summaries of the pages the range touches on the selected
+    /// threads, prorated for pages partly inside the range, instead of the
+    /// whole-capture totals in the scope records.
+    pub(crate) fn resolve_ranged_scope(
+        &self,
+        selector: &ScopeSelector,
+        range: Option<CycleRange>,
+        thread_id: Option<u16>,
+    ) -> Result<ResolvedScope, IndexError> {
+        let mut scope = self.resolve_scope(selector)?;
+        if range.is_none() && thread_id.is_none() {
+            return Ok(scope);
+        }
+        let range = range.unwrap_or_else(|| self.full_range());
+        if let Some(elision) =
+            self.range_elision(thread_id, range, Some(&scope.matched.spec_ids))?
+        {
+            let dropped = elision.corrections.dropped.values();
+            let (count, cycles) = dropped.fold((0.0, 0.0), |(count, cycles), estimate| {
+                (count + estimate.count, cycles + estimate.inclusive_cycles)
+            });
+            scope.matched.elided_instance_count = round_estimate(count);
+            scope.matched.elided_duration_cycles = round_estimate(cycles);
+            scope.matched.elided_approximate = elision.prorated;
+        }
+        Ok(scope)
     }
 
     fn postings_directory(&self) -> Result<&[PostingsEntry], IndexError> {
@@ -680,7 +712,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 "range start must precede its end".into(),
             ));
         }
-        let scope = self.resolve_scope(&query.scope)?;
+        let scope = self.resolve_ranged_scope(&query.scope, query.range, query.thread_id)?;
         let catalog = self.catalog()?;
         let blobs = scope.blobs;
         let unfiltered = query.range.is_none() && query.thread_id.is_none();
@@ -939,7 +971,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 "range start must precede its end".into(),
             ));
         }
-        let scope = self.resolve_scope(&query.scope)?;
+        let scope = self.resolve_ranged_scope(&query.scope, query.range, query.thread_id)?;
         let blobs = scope.blobs;
         let mut count = 0_u64;
         let mut inclusive = 0_u64;

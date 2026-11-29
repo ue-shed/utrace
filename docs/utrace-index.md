@@ -124,24 +124,28 @@ They combine with each other and with windows (`--window`, `--auto-windows`)
 and `--no-scopes`. `uasset utrace index verify` accepts both flags and checks
 a lossy index against the in-memory timeline after the same reduction, and,
 independently of that code, the stored intervals against the exact timeline
-filtered and rounded directly and every scope's elided totals against the
-exact timeline.
+filtered and rounded directly, every scope's elided totals against the
+exact timeline, and the elision summaries (below) against the exact
+timeline.
 
 What stays exact: frames, bookmarks, logs, GPU intervals, the embedded
 digest, dashboard and inventory (all computed before the reduction), and the
 manifest's source counts (`begin_count`, `completed_scope_count`).
 
-What changes: CPU range queries (`intervals`, `overview`, `timers`, `tree`)
-and the timeline's deep zoom no longer see elided scopes, so their time shows
-as their parent's self time, and every CPU cycle they return is rounded
-down. Scope tables (`instances`, `callers`) list stored instances only, but
-keep, per timer, the count and total exact duration of its elided instances
-(`elided_instance_count`, `elided_duration_cycles` on the result's `scope`,
-omitted when zero; text output adds "N more under the minimum elided"). A
+What changes: interval queries (`intervals`, `overview`), the call tree
+(`tree`) and the timeline's deep zoom no longer see elided scopes, so their
+time shows as their parent's self time, and every CPU cycle they return is
+rounded down. Range `timers` add the elided scopes back from the elision
+summaries as estimates (below). Scope tables (`instances`, `callers`) list
+stored instances only, but keep, per timer, the count and total exact
+duration of its elided instances (`elided_instance_count`,
+`elided_duration_cycles` on the result's `scope`, omitted when zero; text
+output adds "N more under the minimum elided"): the whole capture's from the
+scope records, or with a range or thread the range's from the summaries. A
 timer whose every instance was elided keeps its name and its record, so it
 is still found by name with `instance_count` 0. With kept windows, only
 elided scopes overlapping a window are counted. The manifest (`index info`)
-tells a viewer what was reduced:
+tells a viewer what was reduced (an exact index prints `detail: exact`):
 
 - `cycle_quantum`: stored cycles are multiples of this (at least 2); absent
   when exact. The manifest's `begin_cycle` is rounded down like every stored
@@ -151,21 +155,95 @@ tells a viewer what was reduced:
   `scope_elision.elided_scope_count` how many.
 
 Measured on the Hex 30 s benchmark (10 MHz clock, 23,976,131 CPU scopes,
-DEFLATE):
+DEFLATE). Builds with `--min-scope-us` include the elision summaries
+(below), which add 0.75 MB to the full-capture builds:
 
-| Build | Index | Pages | Scopes stored |
-| --- | --- | --- | --- |
-| exact | 49.57 MB | 41.57 MB | 23,976,131 |
-| `--min-scope-us 5` | 25.83 MB | 19.45 MB | 8,329,732 |
-| `--time-resolution-us 1` | 36.18 MB | 28.39 MB | 23,976,131 |
-| both | 19.93 MB | 13.63 MB | 8,329,732 |
-| both, `--auto-windows --slim-dashboard` | 3.79 MB | 1.98 MB | 1,124,158 |
+| Build | Index | Pages | Summaries | Scopes stored |
+| --- | --- | --- | --- | --- |
+| exact | 49.57 MB | 41.57 MB | - | 23,976,131 |
+| `--min-scope-us 5` | 26.58 MB | 19.45 MB | 0.75 MB | 8,329,732 |
+| `--time-resolution-us 1` | 36.18 MB | 28.39 MB | - | 23,976,131 |
+| both | 20.69 MB | 13.63 MB | 0.75 MB | 8,329,732 |
+| both, `--auto-windows --slim-dashboard` | 3.94 MB | 1.98 MB | 0.15 MB | 1,124,158 |
+
+#### Elision summaries
+
+A build with `--min-scope-us` stores, for every stored CPU page, a summary of
+the scopes it dropped there, keyed by spec id:
+
+- dropped: per spec, the count, total inclusive time and total self time
+  (inclusive minus its direct children, which are dropped too) of dropped
+  scopes attributed to the page;
+- hidden: per spec of the nearest kept enclosing scope, the time of its
+  directly dropped children, which the stored pages show as that scope's
+  self time. Dropped scopes with no kept enclosing scope add nothing here.
+
+Times are exact cycles (before `--time-resolution-us`). A dropped scope is
+attributed by its (quantized) begin cycle to the last stored page of its
+thread beginning at or before it, or, when it falls in a gap after that
+page's end (a window or idle-gap cut), to the next page. The attribution
+runs after paging, so summaries align one-to-one with the stored pages for
+any `--page-merge`, gap split or window. With kept windows only dropped
+scopes overlapping a window are summarized, as for the elided totals. A
+thread whose every scope was dropped keeps no page, so its dropped scopes
+appear only in the whole-capture scope totals (3 of 15.6 million on the
+Hex benchmark); `verify` reports how many.
+
+How queries use them:
+
+- `timers` over a range: for the pages of the selected threads whose cycle
+  span overlaps the range, each dropped row adds its count (to
+  `overlap_count` and `begin_count`), inclusive and self time to its timer,
+  and each hidden row comes off its timer's self time. A page only partly
+  inside the range contributes the fraction of its cycle span inside it.
+  A timer known only from summaries is listed with its name, and `--search`
+  matches it by name. With `--group-by identity`, dropped scopes of metadata
+  timers are added to the plain spec row (summaries are keyed by spec), and
+  hidden time comes off every row of the spec in proportion to its self
+  time. The result then has `approximate: true` (omitted otherwise); text
+  output says "approximate". Over the whole capture or a whole thread
+  nothing is prorated, so counts and inclusive times equal the exact
+  timeline's except for timestamp rounding of the kept scopes.
+- `instances` and `callers` with a range or thread: `elided_instance_count`
+  and `elided_duration_cycles` come from the same pages' summaries,
+  prorated likewise, with `elided_approximate: true` when any page was
+  prorated (text output says "about N more").
+- `intervals`, `overview` and `tree` do not read them; the call tree still
+  shows dropped time as its parent's self time.
+
+Prorating assumes dropped scopes are spread evenly over a page's cycle
+span, so a range much shorter than its threads' pages is the weakest case:
+lossy pages keep 8,192 entries of what is left and can span much longer than
+exact ones (0.18 s on average on Hex's GameThread, 0.79 s on its RHIThread).
+On Hex with 5 us / 1 us, the steady-combat range (38 s) on GameThread has
+seven sampled timers' counts within 0.5% and self times within 5%,
+and `verify`'s sub-ranges (frames and seconds-long ranges) have summed
+errors of 0.7% of counts and 0.06% of self time; a 0.37 s slice of an
+RHIThread timer recovers 55% of its elided calls.
+
+Storage: a region (`ElisionSummaries`) of blocks of consecutive page
+ordinals, closed at about 64 KiB raw and compressed with the blob codec,
+and a directory section (`ElisionDirectory`: first page ordinal u32, page
+count u32 and blob reference per block, blocks covering every page in
+order). A block's raw bytes are its pages' summaries in order, each
+column-wise: dropped row count and hidden row count (varints), then the
+dropped rows' spec deltas (strictly increasing, the first from 0), counts
+minus one, inclusive cycles and children cycles (inclusive minus self), then
+the hidden rows' spec deltas and cycles, all varints. A separate region,
+rather than a tail on each page body, keeps interval and overview queries,
+which load pages and never need summaries, from fetching or inflating them,
+and lets the codec compress across many pages' similar columns at once (on
+Hex, 1.09 MB raw becomes 0.75 MB in 17 blocks). The small directory is read
+with the spec catalog and page directory, so range timer statistics take one
+extra round (the summary blocks) over an exact index. Exact builds, and
+builds with only `--time-resolution-us`, have neither section.
 
 ## Layout
 
 ```text
 header    16 B   "UTRCIDX\0", format version u32 (3), flags u32
-regions   ...    CPU pages; metadata blocks; scope blocks; overview chunks; GPU pages
+regions   ...    CPU pages; elision summaries (lossy only); metadata blocks; scope
+                 blocks; overview chunks; GPU pages
 sections  ...    catalogs, directories and tables, each read whole
 manifest  ...    checksum u64, then source identity, timeline facts, section
                  table, thread table, overview levels, kept windows, and for

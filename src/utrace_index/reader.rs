@@ -28,10 +28,11 @@ use super::source::{FileSource, RangeSource};
 use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult, LogVerbosity};
 use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
-    DiskPage, LoadedCatalog, LoadedQuery, PartialThread, QueryMetadata, Resolver, decode_page_body,
+    DiskPage, ElisionSummary, LoadedCatalog, LoadedQuery, PartialThread, QueryMetadata, Resolver,
+    decode_page_body,
 };
 use crate::utrace_timeline::CpuTimelineIndexInfo;
-use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
+use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, MAX_TIMER_STATS_ROWS};
 
 /// Maximum uncompressed bytes decoded in one batch before fetching or inflating.
 #[cfg(target_arch = "wasm32")]
@@ -159,6 +160,7 @@ pub struct TraceIndex<S> {
     pub(crate) postings: OnceCell<Vec<super::query::PostingsEntry>>,
     pub(crate) level_directory: OnceCell<Vec<super::overview::LevelChunk>>,
     pub(crate) gpu_directory: OnceCell<super::gpu::GpuDirectory>,
+    pub(crate) elision_directory: OnceCell<Vec<super::elision::ElisionBlock>>,
     frames: OnceCell<Vec<FrameRecord>>,
     bookmarks: OnceCell<LoadedBookmarks>,
     logs: OnceCell<LoadedLogs>,
@@ -168,6 +170,8 @@ pub struct TraceIndex<S> {
     pub(super) scope_blobs: RefCell<DecodeCache<u32, super::query::ScopeBlob>>,
     pub(super) level_chunks:
         RefCell<DecodeCache<super::overview::LevelChunk, super::overview::LevelChunkContents>>,
+    pub(super) elision_blocks:
+        RefCell<DecodeCache<super::elision::ElisionBlock, Vec<ElisionSummary>>>,
 }
 
 impl<S: RangeSource> TraceIndex<S> {
@@ -205,6 +209,7 @@ impl<S: RangeSource> TraceIndex<S> {
             postings: OnceCell::new(),
             level_directory: OnceCell::new(),
             gpu_directory: OnceCell::new(),
+            elision_directory: OnceCell::new(),
             frames: OnceCell::new(),
             bookmarks: OnceCell::new(),
             logs: OnceCell::new(),
@@ -212,6 +217,7 @@ impl<S: RangeSource> TraceIndex<S> {
             scope_blocks: RefCell::new(DecodeCache::new(8 * 1024 * 1024)),
             scope_blobs: RefCell::new(DecodeCache::new(8 * 1024 * 1024)),
             level_chunks: RefCell::new(DecodeCache::new(16 * 1024 * 1024)),
+            elision_blocks: RefCell::new(DecodeCache::new(8 * 1024 * 1024)),
         })
     }
 
@@ -469,8 +475,13 @@ impl<S: RangeSource> TraceIndex<S> {
     /// Load the spec catalog and the page directory together, once.
     pub(crate) fn load_core(&self) -> Result<(&LoadedCatalog, &[DirectoryEntry]), IndexError> {
         if self.catalog.get().is_none() || self.directory.get().is_none() {
-            let fetched =
-                self.read_sections(&[SectionKind::SpecCatalog, SectionKind::PageDirectory])?;
+            // Lossy indexes' small summary directory rides along, saving a
+            // round for range timer statistics.
+            let fetched = self.read_sections(&[
+                SectionKind::SpecCatalog,
+                SectionKind::PageDirectory,
+                SectionKind::ElisionDirectory,
+            ])?;
             let started = Stopwatch::start();
             let mut fetched = fetched.into_iter();
             let specs = Self::require(SectionKind::SpecCatalog, fetched.next().flatten())?;
@@ -480,6 +491,9 @@ impl<S: RangeSource> TraceIndex<S> {
             }
             if self.directory.get().is_none() {
                 let _ = self.directory.set(self.decode_directory(&directory)?);
+            }
+            if let Some(elision) = fetched.next().flatten() {
+                self.set_elision_directory(&elision)?;
             }
             self.charge(started, |profile| &mut profile.section_decode_ms);
         }
@@ -769,9 +783,39 @@ impl<S: RangeSource> TraceIndex<S> {
 
     /// Timer statistics for a half-open range, as
     /// `CpuMonotonicTimelineIndex::aggregate_timers` returns them.
+    ///
+    /// On a lossy index with elision summaries, the summaries of the pages
+    /// the range touches on the selected threads are added (prorated for
+    /// pages partly inside it) and the result is marked approximate.
     pub fn timer_stats(
         &self,
         query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, IndexError> {
+        self.timer_stats_with(query, true, MAX_TIMER_STATS_ROWS)
+    }
+
+    /// Timer statistics of the stored scopes only, as the in-memory
+    /// timeline after the build's reduction answers them.
+    pub(crate) fn stored_timer_stats(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, IndexError> {
+        self.timer_stats_with(query, false, MAX_TIMER_STATS_ROWS)
+    }
+
+    /// [`Self::timer_stats`] without the response row cap, for verification.
+    pub(crate) fn timer_stats_uncapped(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, IndexError> {
+        self.timer_stats_with(query, true, usize::MAX)
+    }
+
+    fn timer_stats_with(
+        &self,
+        query: &CpuTimerStatsQuery,
+        summaries: bool,
+        max_rows: usize,
     ) -> Result<CpuTimerStatsResult, IndexError> {
         let full = self.full_range();
         let start = query.start_cycle.unwrap_or(full.start_cycle);
@@ -781,6 +825,18 @@ impl<S: RangeSource> TraceIndex<S> {
             (Vec::new(), Resolver::default())
         } else {
             self.range_threads(query.thread_id, start, end)?
+        };
+        let elision = if summaries && start < end {
+            self.range_elision(
+                query.thread_id,
+                CycleRange {
+                    start_cycle: start,
+                    end_cycle: end,
+                },
+                None,
+            )?
+        } else {
+            None
         };
         let query = CpuTimerStatsQuery {
             start_cycle: Some(start),
@@ -800,7 +856,12 @@ impl<S: RangeSource> TraceIndex<S> {
             info: &self.info,
             incomplete: self.incomplete(),
         }
-        .timers(threads, &query)?;
+        .timers(
+            threads,
+            &query,
+            elision.as_ref().map(|elision| &elision.corrections),
+            max_rows,
+        )?;
         if !searching {
             let names =
                 self.rendered_names(result.timers.iter().filter_map(|row| row.metadata_id))?;

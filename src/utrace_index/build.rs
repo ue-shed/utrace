@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use super::IndexError;
+use super::elision;
 use super::format::{
     BlobRef, Codec, DirectoryEntry, FORMAT_VERSION, LevelEntry, MAX_BLOB_RAW_BYTES,
     MAX_CYCLE_QUANTUM, MAX_KEPT_WINDOWS, MAX_MANIFEST_BYTES, MAX_SECTION_RAW_BYTES, Manifest,
@@ -32,9 +33,9 @@ use crate::utrace_digest::{
     timestamped_annotations,
 };
 use crate::utrace_monotonic_timeline::persist::{
-    ElidedScopes, PAGE_FORMAT_VERSION, Reduction, Resolver, ScopeVisitor, WalkFrame,
-    encode_page_body, for_each_page_timer, page_facts, prepare_pages, reduce_pages, timer_tag,
-    walk_thread,
+    ElidedScopes, ElisionSummary, PAGE_FORMAT_VERSION, Reduction, Resolver, ScopeVisitor,
+    UNRESOLVED_SPEC, WalkFrame, elision_summaries, encode_page_body, for_each_page_timer,
+    page_facts, prepare_pages, reduce_pages, timer_tag, walk_thread,
 };
 use crate::utrace_monotonic_timeline::{CpuTimerRef, Page};
 pub(crate) use crate::utrace_monotonic_timeline::{
@@ -916,6 +917,26 @@ pub(crate) fn write_index<W: Write>(
             by_spec
         });
     let thread_indices = (0..threads.len()).collect::<Vec<_>>();
+    // Lossy builds with a minimum duration summarize what each final page
+    // lost, after paging so the summaries align with the stored pages.
+    let summaries: Option<Vec<Vec<ElisionSummary>>> = reduction
+        .filter(|reduction| reduction.min_cycles.is_some())
+        .zip(reduced.as_ref())
+        .map(|(reduction, reduced)| {
+            parallel::map(&thread_indices, workers, |&index| {
+                elision_summaries(
+                    threads[index].pages,
+                    reduced[index]
+                        .dropped
+                        .as_deref()
+                        .expect("a minimum duration marks dropped entries"),
+                    &thread_pages[index],
+                    reduction,
+                    &kept_windows,
+                    |timer| resolver.resolve(timer),
+                )
+            })
+        });
 
     // Collect begin counts and each page's distinct specs in one timer-column pass.
     let page_usage = parallel::map(&thread_pages, workers, |pages| {
@@ -1003,6 +1024,16 @@ pub(crate) fn write_index<W: Write>(
                 used_specs.insert(*spec);
             }
         }
+    }
+    // Timers known only from elision summaries keep their names too.
+    for summary in summaries.iter().flatten().flatten() {
+        used_specs.extend(
+            summary
+                .dropped
+                .iter()
+                .map(|(spec, _)| *spec)
+                .filter(|spec| *spec != UNRESOLVED_SPEC),
+        );
     }
 
     // Overview level thresholds from the duration histogram.
@@ -1121,6 +1152,45 @@ pub(crate) fn write_index<W: Write>(
         raw_bytes: page_raw,
         items: directory.len() as u64,
     }];
+
+    // Elision summaries: blocks of consecutive pages, read only by range
+    // timer statistics and ranged scope totals.
+    let mut elision_directory = None;
+    if let Some(summaries) = &summaries {
+        let summaries = summaries.concat();
+        if summaries.len() != directory.len() {
+            return Err(IndexError::ResourceLimit(
+                "elision summaries disagree with the stored pages".into(),
+            ));
+        }
+        let summaries_start = out.position;
+        let mut raw_total = 0_u64;
+        let blocks = elision::encode_blocks(&summaries);
+        let mut bytes = Vec::with_capacity(blocks.len() * elision::ELISION_DIRECTORY_ENTRY_LEN);
+        for chunk in blocks.chunks(PAGE_BATCH) {
+            let compressed =
+                parallel::map(chunk, workers, |(_, _, raw)| compress(raw.clone(), codec));
+            for ((first, count, raw), stored) in chunk.iter().zip(compressed) {
+                let blob = out.blob(&stored?, raw.len())?;
+                raw_total += raw.len() as u64;
+                bytes.put_u32(*first);
+                bytes.put_u32(*count);
+                blob.encode(&mut bytes);
+            }
+        }
+        sections.push(out.region(
+            SectionKind::ElisionSummaries,
+            summaries_start,
+            blocks.len() as u64,
+        ));
+        sizes.push(SectionSize {
+            name: "ElisionSummaries".into(),
+            stored_bytes: out.position - summaries_start,
+            raw_bytes: raw_total,
+            items: blocks.len() as u64,
+        });
+        elision_directory = Some((bytes, blocks.len() as u64));
+    }
 
     // Metadata blocks: rendered names, loaded only for shown rows.
     let blocks_start = out.position;
@@ -1487,6 +1557,9 @@ pub(crate) fn write_index<W: Write>(
             scope_directory,
             scope_block_count,
         ));
+    }
+    if let Some((bytes, blocks)) = elision_directory {
+        whole.push((SectionKind::ElisionDirectory, bytes, blocks));
     }
 
     // Postings for frequent specs only.

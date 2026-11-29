@@ -307,6 +307,25 @@ fn lossy_build_flags_elide_short_scopes_and_verify() {
         stdout.contains("lossy detail: scopes under 150000 us elided (3 scopes)"),
         "{stdout}"
     );
+    assert!(!stdout.contains("detail: exact"), "{stdout}");
+    assert!(stdout.contains("ElisionSummaries"), "{stdout}");
+    // Every scope of the only thread was elided, so no stored page is left
+    // to carry an elision summary: range timer statistics cannot add them
+    // back (the whole-capture scope totals below still count them).
+    let timers = json(&[
+        "utrace",
+        "index",
+        "timers",
+        path(&index),
+        "--start-ms",
+        "0",
+        "--end-ms",
+        "100000",
+        "--format",
+        "json",
+    ]);
+    assert!(timers["result"].get("approximate").is_none());
+    assert_eq!(timers["result"]["distinct_timer_count"], 0);
     let instances = json(&[
         "utrace",
         "index",
@@ -351,6 +370,10 @@ fn lossy_build_flags_elide_short_scopes_and_verify() {
     let info = json(&["utrace", "index", "info", path(&exact), "--format", "json"]);
     assert!(info["result"].get("cycle_quantum").is_none());
     assert!(info["result"].get("scope_elision").is_none());
+    let (code, stdout, stderr) = uasset(&["utrace", "index", "info", path(&exact)]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("detail: exact"), "{stdout}");
+    assert!(!stdout.contains("ElisionSummaries"), "{stdout}");
     let (code, stdout, stderr) = uasset(&[
         "utrace",
         "index",
@@ -366,6 +389,7 @@ fn lossy_build_flags_elide_short_scopes_and_verify() {
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("PASSED"), "{stdout}");
     assert!(stdout.contains("elided scope counts"), "{stdout}");
+    assert!(stdout.contains("dropped counts summed"), "{stdout}");
     let _ = std::fs::remove_dir_all(&directory);
 }
 

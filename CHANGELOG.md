@@ -12,6 +12,16 @@
   Frames, the digest, dashboard, bookmarks, logs and GPU intervals stay
   exact; the manifest records `cycle_quantum` and `scope_elision`. Exact
   builds are unchanged byte for byte. `index verify` accepts both flags.
+- Lossy indexes built with `--min-scope-us` store a compact summary of the
+  dropped scopes per CPU page (new `ElisionDirectory` section and
+  `ElisionSummaries` region, about 0.75 MB on the Hex 30 s benchmark).
+  Range `timers` add them back: each timer's count, inclusive and self time,
+  with the dropped children's time taken off their kept parents' self time,
+  prorated for pages partly inside the range. Such results carry
+  `approximate: true`. Ranged `instances` and `callers` report the range's
+  elided totals instead of the whole capture's (`elided_approximate` when
+  prorated). `index verify` checks the summaries against the exact timeline.
+- `index info` prints `detail: exact` for exact indexes.
 
 ## 0.4.0 - 2026-11-29
 

@@ -22,7 +22,7 @@ use super::{
 use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult};
 use crate::utrace_index::CycleRange;
 use crate::utrace_timeline::{CpuTimelineIndexInfo, TimelineIndexError};
-use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
+use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, TimerCorrections};
 
 /// Version of the page body layout, stored in every page.
 pub(crate) const PAGE_FORMAT_VERSION: u8 = 3;
@@ -252,6 +252,9 @@ pub(crate) struct ReducedThread {
     /// Dropped scopes per timer. With kept windows, only dropped scopes that
     /// overlap a window (on original cycles) are counted.
     pub(crate) elided: FxHashMap<CpuTimerRef, ElidedScopes>,
+    /// One bit per source entry (per source page), set for both entries of
+    /// every dropped scope; `None` without a minimum duration.
+    pub(crate) dropped: Option<Vec<Vec<u64>>>,
 }
 
 /// Rebuild one thread's pages without the scopes `reduction` drops and with
@@ -357,7 +360,164 @@ pub(crate) fn reduce_pages(
         begin_count,
         completed_scope_count,
         elided,
+        dropped,
     }
+}
+
+/// Dropped scopes of one timer attributed to one stored page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DroppedTotals {
+    pub(crate) count: u64,
+    /// Summed exact durations.
+    pub(crate) inclusive_cycles: u64,
+    /// Summed exact durations minus their direct children's (all dropped too).
+    pub(crate) self_cycles: u64,
+}
+
+impl DroppedTotals {
+    fn add(&mut self, inclusive: u64, self_cycles: u64) {
+        self.count = self.count.saturating_add(1);
+        self.inclusive_cycles = self.inclusive_cycles.saturating_add(inclusive);
+        self.self_cycles = self.self_cycles.saturating_add(self_cycles);
+    }
+}
+
+/// What a lossy build dropped around one stored page, keyed by spec id and
+/// sorted by it. `dropped` lists dropped scopes whose begin is attributed to
+/// the page. `hidden` lists, per spec of the nearest kept enclosing scope,
+/// the exact time of its directly dropped children that the stored pages
+/// show as that scope's self time. Dropped scopes with no kept enclosing
+/// scope add to no `hidden` entry.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ElisionSummary {
+    pub(crate) dropped: Vec<(u32, DroppedTotals)>,
+    pub(crate) hidden: Vec<(u32, u64)>,
+}
+
+impl ElisionSummary {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dropped.is_empty() && self.hidden.is_empty()
+    }
+}
+
+/// Summaries of the scopes `reduce_pages` dropped from one thread, one per
+/// page in `stored` (the thread's final pages after `prepare_pages`).
+///
+/// Walks the source stream again with the drop flags. Each counted dropped
+/// scope (every one, or with kept windows those overlapping a window, as for
+/// the elided totals) is attributed by its quantized begin cycle to the last
+/// stored page beginning at or before it, or to the next page when it falls
+/// in a gap after that page's end; scopes before the first page go to the
+/// first. Attribution uses only the final page spans, so it is the same for
+/// any page merge factor, gap split and window cut. A thread with no stored
+/// page keeps no summary.
+pub(crate) fn elision_summaries<P: Borrow<Page>>(
+    pages: &[Page],
+    dropped: &[Vec<u64>],
+    stored: &[P],
+    reduction: Reduction,
+    windows: &[CycleRange],
+    resolve: impl Fn(CpuTimerRef) -> u32,
+) -> Vec<ElisionSummary> {
+    #[derive(Clone, Copy)]
+    struct Frame {
+        timer: CpuTimerRef,
+        begin: u64,
+        dropped: bool,
+        /// Time of direct children, tracked for dropped frames only.
+        children: u64,
+    }
+    let spans = stored
+        .iter()
+        .map(|page| (page.borrow().begin_cycle, page.borrow().end_cycle))
+        .collect::<Vec<_>>();
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let mut dropped_totals = FxHashMap::<(u32, u32), DroppedTotals>::default();
+    let mut hidden = FxHashMap::<(u32, u32), u64>::default();
+    let mut stack = pages
+        .first()
+        .map(|page| {
+            page.initial_stack
+                .iter()
+                .map(|open| Frame {
+                    timer: open.timer,
+                    begin: open.start_cycle,
+                    dropped: false,
+                    children: 0,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut cursor = 0_usize;
+    let mut attribute = |cycle: u64| -> u32 {
+        let cycle = reduction.quantize(cycle);
+        while spans.get(cursor + 1).is_some_and(|next| next.0 <= cycle) {
+            cursor += 1;
+        }
+        let page = if cycle > spans[cursor].1 && cursor + 1 < spans.len() {
+            cursor + 1
+        } else {
+            cursor
+        };
+        page as u32
+    };
+    for (index, page) in pages.iter().enumerate() {
+        let bits = &dropped[index];
+        page.for_each_entry(|entry, cycle, timer| {
+            if let Some(timer) = timer {
+                stack.push(Frame {
+                    timer,
+                    begin: cycle,
+                    dropped: bits[entry / 64] & (1 << (entry % 64)) != 0,
+                    children: 0,
+                });
+                return true;
+            }
+            let Some(frame) = stack.pop() else {
+                return true;
+            };
+            if !frame.dropped {
+                return true;
+            }
+            let duration = cycle.saturating_sub(frame.begin);
+            let counted =
+                windows.is_empty() || CycleRange::any_overlap(windows, frame.begin, cycle);
+            let page = counted.then(|| attribute(frame.begin));
+            if let Some(page) = page {
+                dropped_totals
+                    .entry((page, resolve(frame.timer)))
+                    .or_default()
+                    .add(duration, duration.saturating_sub(frame.children));
+            }
+            match stack.last_mut() {
+                Some(parent) if parent.dropped => {
+                    parent.children = parent.children.saturating_add(duration);
+                }
+                Some(parent) => {
+                    if let Some(page) = page {
+                        let entry = hidden.entry((page, resolve(parent.timer))).or_default();
+                        *entry = entry.saturating_add(duration);
+                    }
+                }
+                None => {}
+            }
+            true
+        });
+    }
+    let mut summaries = vec![ElisionSummary::default(); spans.len()];
+    for ((page, spec), totals) in dropped_totals {
+        summaries[page as usize].dropped.push((spec, totals));
+    }
+    for ((page, spec), cycles) in hidden {
+        summaries[page as usize].hidden.push((spec, cycles));
+    }
+    for summary in &mut summaries {
+        summary.dropped.sort_unstable_by_key(|(spec, _)| *spec);
+        summary.hidden.sort_unstable_by_key(|(spec, _)| *spec);
+    }
+    summaries
 }
 
 impl CpuMonotonicTimelineIndex {
@@ -1142,16 +1302,19 @@ impl LoadedQuery<'_> {
             .query_with(query, overview, true)
     }
 
-    /// The in-memory timer aggregation over loaded pages.
+    /// The in-memory timer aggregation over loaded pages, plus corrections
+    /// for scopes a lossy index dropped.
     pub(crate) fn timers(
         &self,
         threads: Vec<PartialThread>,
         query: &CpuTimerStatsQuery,
+        corrections: Option<&TimerCorrections>,
+        max_rows: usize,
     ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
         let threads = partial_threads(threads);
         self.metadata
             .view(self.catalog, self.info, &threads, self.incomplete)
-            .aggregate_timers(query)
+            .aggregate_timers_with(query, corrections, max_rows)
     }
 
     /// The in-memory query output for candidates found without pages.
@@ -1619,6 +1782,173 @@ mod tests {
                 (Spec(5), 200, 204, false),
             ]
         );
+    }
+
+    fn totals(count: u64, inclusive_cycles: u64, self_cycles: u64) -> DroppedTotals {
+        DroppedTotals {
+            count,
+            inclusive_cycles,
+            self_cycles,
+        }
+    }
+
+    fn summaries_for(
+        pages: &[Page],
+        reduction: Reduction,
+        windows: &[CycleRange],
+        factor: usize,
+    ) -> (Vec<Cow<'static, Page>>, Vec<ElisionSummary>) {
+        let reduced = reduce_pages(pages, reduction, windows);
+        let stored = prepare_pages(&reduced.pages, factor, windows, None)
+            .into_iter()
+            .map(|page| Cow::Owned(page.into_owned()))
+            .collect::<Vec<_>>();
+        let summaries = elision_summaries(
+            pages,
+            reduced.dropped.as_deref().unwrap(),
+            &stored,
+            reduction,
+            windows,
+            spec_of,
+        );
+        assert_eq!(summaries.len(), stored.len());
+        (stored, summaries)
+    }
+
+    /// `Outer [1, 101)` > `Short [10, 13)` > `Leaf [10, 11)` (nested dropped
+    /// pair), `Long [21, 63)` > `Leaf [30, 31)` (dropped child of a kept
+    /// scope), then a dropped root `Tiny [150, 152)` and `Open [202, ...)`
+    /// never ending, holding `Leaf [203, 204)`.
+    #[test]
+    fn summaries_cover_nested_dropped_roots_and_unterminated_parents() {
+        use CpuTimerRef::Spec;
+        let events = [
+            (2, 1, Some(Spec(1))),
+            (2, 10, Some(Spec(2))),
+            (2, 10, Some(Spec(3))),
+            (2, 11, None),
+            (2, 13, None),
+            (2, 21, Some(Spec(4))),
+            (2, 30, Some(Spec(3))),
+            (2, 31, None),
+            (2, 63, None),
+            (2, 101, None),
+            (2, 150, Some(Spec(6))),
+            (2, 152, None),
+            (2, 202, Some(Spec(5))),
+            (2, 203, Some(Spec(3))),
+            (2, 204, None),
+        ];
+        let index = test_support::index_from_events(
+            &[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "f"), (6, "g")],
+            &events,
+            b"x",
+        );
+        let pages = &index.threads[&2].pages;
+        for quantum in [1, 4] {
+            let reduction = Reduction {
+                min_cycles: Some(q(5)),
+                quantum: q(quantum),
+            };
+            let (stored, summaries) = summaries_for(pages, reduction, &[], 1);
+            assert_eq!(stored.len(), 1);
+            assert_eq!(
+                summaries[0],
+                ElisionSummary {
+                    // Short's self excludes its dropped child; Leaf adds up
+                    // all three dropped instances; the root Tiny counts.
+                    dropped: vec![
+                        (2, totals(1, 3, 2)),
+                        (3, totals(3, 3, 3)),
+                        (6, totals(1, 2, 2)),
+                    ],
+                    // Outer hides Short (not its nested Leaf), Long its
+                    // Leaf, the unterminated Open its Leaf; no root entry.
+                    hidden: vec![(1, 3), (4, 1), (5, 1)],
+                }
+            );
+        }
+        // Exact builds and quantization alone have no summaries to make.
+        let reduced = reduce_pages(
+            pages,
+            Reduction {
+                min_cycles: None,
+                quantum: q(4),
+            },
+            &[],
+        );
+        assert!(reduced.dropped.is_none());
+    }
+
+    /// Many short scopes under one kept parent per 20 cycles; every dropped
+    /// scope is attributed to the stored page holding (or about to hold) its
+    /// neighbours, for any merge factor and with window cuts.
+    #[test]
+    fn summaries_align_with_merged_windowed_and_large_pages() {
+        use CpuTimerRef::Spec;
+        let mut events = vec![(2_u16, 3_u64, Some(Spec(1)))];
+        for index in 0..30_000_u64 {
+            let base = 10 + index * 20;
+            events.push((2, base, Some(Spec(2))));
+            events.push((2, base + 1, None));
+            events.push((2, base + 5, Some(Spec(3))));
+            events.push((2, base + 17, None));
+        }
+        events.push((2, 10 + 30_000 * 20, None));
+        let index = test_support::index_from_events(&[(1, "a"), (2, "b"), (3, "c")], &events, b"x");
+        let pages = &index.threads[&2].pages;
+        let reduction = Reduction {
+            min_cycles: Some(q(5)),
+            quantum: q(4),
+        };
+        let windows = [
+            CycleRange::new(100_000, 200_000),
+            CycleRange::new(300_000, 350_000),
+        ];
+        for (factor, windows) in [
+            (1, &[][..]),
+            (2, &[][..]),
+            (3, &windows[..]),
+            (1, &windows[..]),
+        ] {
+            let (stored, summaries) = summaries_for(pages, reduction, windows, factor);
+            assert!(stored.len() > 2, "{factor} {windows:?}");
+            // Pages hold more than 8,192 entries when merged.
+            if factor > 1 && windows.is_empty() {
+                assert!(stored[0].entry_count() > test_support::page_entries());
+            }
+            let mut total = 0;
+            for (page, summary) in stored.iter().zip(&summaries) {
+                // Each kept `c` scope [base + 5, base + 17) follows one
+                // dropped `b` [base, base + 1): a page of n kept scopes
+                // carries about n dropped ones, hidden in Outer `a`.
+                let kept = page.entry_count() as u64 / 2;
+                let dropped = summary
+                    .dropped
+                    .iter()
+                    .find(|(spec, _)| *spec == 2)
+                    .map_or(0, |(_, totals)| totals.count);
+                assert!(dropped.abs_diff(kept) <= 1, "{factor} {dropped} {kept}");
+                let hidden = if dropped > 0 {
+                    vec![(1, dropped)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(summary.hidden, hidden);
+                total += dropped;
+            }
+            let expected = match windows.len() {
+                0 => 30_000,
+                // Scopes overlapping the windows: 100,000 and 50,000 cycles
+                // at one per 20 cycles.
+                _ => 5_000 + 2_500,
+            };
+            assert_eq!(total, expected, "{factor} {windows:?}");
+            assert_eq!(
+                reduce_pages(pages, reduction, windows).elided[&Spec(2)].count,
+                expected
+            );
+        }
     }
 
     #[test]

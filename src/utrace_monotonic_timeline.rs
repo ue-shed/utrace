@@ -14,7 +14,7 @@ use crate::utrace::{CpuTimelineInterval, CpuTimelineQuery, CpuTimelineQueryResul
 use crate::utrace_timeline::{CpuTimelineIndexInfo, SourceIdentity, TimelineIndexError};
 use crate::utrace_timer_stats::{
     CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow, MAX_AGGREGATED_TIMER_IDENTITIES,
-    MAX_TIMER_STATS_ROWS, TimerStatsAccumulator,
+    MAX_TIMER_STATS_ROWS, TimerCorrections, TimerStatsAccumulator, round_estimate,
 };
 
 pub(crate) mod persist;
@@ -111,6 +111,14 @@ impl CpuMonotonicTimelineIndex {
         query: &CpuTimerStatsQuery,
     ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
         self.view().aggregate_timers(query)
+    }
+    /// [`Self::aggregate_timers`] without the response row cap, for
+    /// verification.
+    pub(crate) fn aggregate_timers_uncapped(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        self.view().aggregate_timers_with(query, None, usize::MAX)
     }
 }
 
@@ -275,6 +283,18 @@ impl<P: Borrow<Page>> TimelineView<'_, P> {
         &self,
         query: &CpuTimerStatsQuery,
     ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        self.aggregate_timers_with(query, None, MAX_TIMER_STATS_ROWS)
+    }
+
+    /// [`Self::aggregate_timers`], plus `corrections` for scopes a lossy
+    /// index dropped, returning at most `max_rows` rows (verification lifts
+    /// the public cap). The result is marked approximate when any applied.
+    pub(crate) fn aggregate_timers_with(
+        &self,
+        query: &CpuTimerStatsQuery,
+        corrections: Option<&TimerCorrections>,
+        max_rows: usize,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
         let start_cycle = query.start_cycle.or(self.info.begin_cycle).unwrap_or(0);
         let end_cycle = query
             .end_cycle
@@ -285,7 +305,7 @@ impl<P: Borrow<Page>> TimelineView<'_, P> {
                 "timer stats start_cycle must precede end_cycle".to_owned(),
             ));
         }
-        let limit = query.limit.unwrap_or(5_000).clamp(1, MAX_TIMER_STATS_ROWS);
+        let limit = query.limit.unwrap_or(5_000).clamp(1, max_rows);
         let needle = query.search.as_ref().map(|value| value.to_lowercase());
         let mut aggregates = FxHashMap::<CpuTimerRef, TimerStatsAccumulator>::default();
         let mut interval_count = 0_u64;
@@ -345,6 +365,15 @@ impl<P: Borrow<Page>> TimelineView<'_, P> {
                     .saturating_add(clipped.saturating_sub(children));
             });
         }
+        let approximate = corrections.is_some_and(|corrections| !corrections.is_empty());
+        if let Some(corrections) = corrections.filter(|_| !exceeded_identity_limit) {
+            exceeded_identity_limit = self.apply_corrections(
+                &mut aggregates,
+                &mut interval_count,
+                corrections,
+                needle.as_deref(),
+            );
+        }
         if exceeded_identity_limit {
             return Err(TimelineIndexError::ResourceLimit(format!(
                 "timer stats range exceeds {MAX_AGGREGATED_TIMER_IDENTITIES} distinct timer identities; narrow the range or add a filter"
@@ -402,8 +431,98 @@ impl<P: Borrow<Page>> TimelineView<'_, P> {
             interval_count,
             distinct_timer_count,
             truncated,
+            approximate,
             timers,
         })
+    }
+
+    /// Add dropped scopes to their timers (keyed `Spec`, named by the spec
+    /// catalog, filtered by the search on that name) and take their hidden
+    /// time off the self time of every row of the enclosing spec, in
+    /// proportion to each row's self time. Returns true when the identity
+    /// limit was exceeded.
+    fn apply_corrections(
+        &self,
+        aggregates: &mut FxHashMap<CpuTimerRef, TimerStatsAccumulator>,
+        interval_count: &mut u64,
+        corrections: &TimerCorrections,
+        needle: Option<&str>,
+    ) -> bool {
+        if !corrections.hidden.is_empty() {
+            let mut rows = FxHashMap::<u32, Vec<CpuTimerRef>>::default();
+            for timer_ref in aggregates.keys() {
+                rows.entry(self.resolve_timer(*timer_ref).spec_id)
+                    .or_default()
+                    .push(*timer_ref);
+            }
+            for (spec, hidden) in &corrections.hidden {
+                let Some(timers) = rows.get_mut(spec) else {
+                    continue;
+                };
+                let mut remaining = round_estimate(*hidden);
+                timers.sort_unstable_by_key(|timer| {
+                    (
+                        std::cmp::Reverse(aggregates[timer].clipped_self_cycles),
+                        *timer,
+                    )
+                });
+                let total = timers
+                    .iter()
+                    .map(|timer| aggregates[timer].clipped_self_cycles)
+                    .fold(0_u64, u64::saturating_add);
+                for (position, timer) in timers.iter().enumerate() {
+                    let accumulator = aggregates.get_mut(timer).expect("row exists");
+                    let share = if position + 1 == timers.len() || total == 0 {
+                        remaining
+                    } else {
+                        round_estimate(
+                            remaining as f64 * accumulator.clipped_self_cycles as f64
+                                / total as f64,
+                        )
+                    };
+                    let taken = share.min(accumulator.clipped_self_cycles).min(remaining);
+                    accumulator.clipped_self_cycles -= taken;
+                    remaining -= taken;
+                }
+            }
+        }
+        for (spec, dropped) in &corrections.dropped {
+            let count = round_estimate(dropped.count);
+            let inclusive = round_estimate(dropped.inclusive_cycles);
+            let timer_ref = CpuTimerRef::Spec(*spec);
+            // A prorated share under half a call adds no row of its own.
+            if (count == 0 && !aggregates.contains_key(&timer_ref))
+                || (count == 0 && inclusive == 0)
+            {
+                continue;
+            }
+            let timer = ResolvedTimer {
+                spec_id: *spec,
+                name: self.spec(*spec).map(|spec| spec.name),
+                metadata_id: None,
+                rendered_name: None,
+            };
+            if needle.is_some_and(|needle| !self.timer_name(timer).to_lowercase().contains(needle))
+            {
+                continue;
+            }
+            if !aggregates.contains_key(&timer_ref)
+                && aggregates.len() >= MAX_AGGREGATED_TIMER_IDENTITIES
+            {
+                return true;
+            }
+            *interval_count = interval_count.saturating_add(count);
+            let accumulator = aggregates.entry(timer_ref).or_default();
+            accumulator.overlap_count = accumulator.overlap_count.saturating_add(count);
+            accumulator.begin_count = accumulator.begin_count.saturating_add(count);
+            accumulator.clipped_inclusive_cycles = accumulator
+                .clipped_inclusive_cycles
+                .saturating_add(inclusive);
+            accumulator.clipped_self_cycles = accumulator
+                .clipped_self_cycles
+                .saturating_add(round_estimate(dropped.self_cycles).min(inclusive));
+        }
+        false
     }
 
     fn resolve_timer(&self, timer: CpuTimerRef) -> ResolvedTimer {

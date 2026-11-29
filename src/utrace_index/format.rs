@@ -110,10 +110,16 @@ pub enum SectionKind {
     Dashboard,
     /// The trace inventory, JSON.
     Inventory,
+    /// Lossy builds with a minimum scope duration: first page ordinal, page
+    /// count and blob reference per block of elision summaries.
+    ElisionDirectory,
+    /// Region: per stored CPU page, the dropped scopes and the time they
+    /// left in kept scopes' self time, in blocks of consecutive pages.
+    ElisionSummaries,
 }
 
 impl SectionKind {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::Pages,
         Self::SpecCatalog,
         Self::MetadataBlockIndex,
@@ -136,6 +142,8 @@ impl SectionKind {
         Self::Digest,
         Self::Dashboard,
         Self::Inventory,
+        Self::ElisionDirectory,
+        Self::ElisionSummaries,
     ];
 
     pub(crate) const fn wire(self) -> u16 {
@@ -162,6 +170,8 @@ impl SectionKind {
             Self::Digest => 20,
             Self::Dashboard => 21,
             Self::Inventory => 22,
+            Self::ElisionDirectory => 23,
+            Self::ElisionSummaries => 24,
         }
     }
 
@@ -179,6 +189,7 @@ impl SectionKind {
                 | Self::ScopeBlobs
                 | Self::LevelChunks
                 | Self::GpuPages
+                | Self::ElisionSummaries
         )
     }
 }
