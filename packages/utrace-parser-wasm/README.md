@@ -114,6 +114,11 @@ For a local file selected in the browser, pass `fileBackend(file)` to read its
 slices. In Node, pass `bufferBackend(bytes)` with a `Uint8Array` or `Buffer`.
 The Node entry for this subpath initializes the bundled WASM from disk.
 
+Pass `approximate_count: true` to `client.overview()` to allow an upper-bound
+interval count when an overview level can answer the query. The selected
+intervals are exact, and this option skips reads of the timeline boundary
+pages for the count.
+
 The HTTP backend starts with a suffix range and requests additional ranges as
 queries need them. Serve `.utidx` files with HTTP Range support and identity
 encoding. For cross-origin reads, the server must allow the viewer's origin

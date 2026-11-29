@@ -8,6 +8,7 @@
 //! memory over only the pages they loaded, without the metadata catalog.
 
 use std::borrow::Borrow;
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use uasset_parser::{ArchiveLimits, Reader};
@@ -306,9 +307,29 @@ pub(crate) fn encode_page_body(
 
 /// A page read back from disk with the metadata it resolves.
 pub(crate) struct DiskPage {
-    pub(crate) page: Page,
+    pub(crate) page: Arc<Page>,
     /// `(metadata id, spec id)` for every metadata timer on the page.
     pub(crate) metadata: Vec<(u32, u32)>,
+}
+
+impl DiskPage {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let page = &self.page;
+        let columns = match &page.columns {
+            PageColumns::Open { cycles, timer_ids } => {
+                cycles.capacity() * size_of::<u64>() + timer_ids.capacity() * size_of::<u32>()
+            }
+            PageColumns::Encoded {
+                cycles, timer_ids, ..
+            } => cycles.capacity() + timer_ids.capacity(),
+        };
+        columns
+            + size_of::<Page>()
+            + 2 * size_of::<usize>()
+            + (page.begin_bits.capacity() + page.metadata_bits.capacity()) * size_of::<u64>()
+            + page.initial_stack.capacity() * size_of::<OpenScope>()
+            + self.metadata.capacity() * size_of::<(u32, u32)>()
+    }
 }
 
 const PAGE_HEADER_BYTES: usize = 26;
@@ -464,7 +485,7 @@ pub(crate) fn decode_page_body(
         return Err(PageDecodeError("page body has trailing bytes".into()));
     }
     Ok(DiskPage {
-        page: Page {
+        page: Arc::new(Page {
             begin_cycle,
             end_cycle,
             initial_stack,
@@ -476,7 +497,7 @@ pub(crate) fn decode_page_body(
                 cycles: cycles.to_vec(),
                 timer_ids,
             },
-        },
+        }),
         metadata,
     })
 }
@@ -654,13 +675,13 @@ impl QueryMetadata {
         Self { records, strings }
     }
 
-    fn view<'a>(
+    fn view<'a, P>(
         &'a self,
         catalog: &'a LoadedCatalog,
         info: &'a CpuTimelineIndexInfo,
-        threads: &'a FxHashMap<u16, ThreadTimeline>,
+        threads: &'a FxHashMap<u16, ThreadTimeline<P>>,
         incomplete: bool,
-    ) -> TimelineView<'a> {
+    ) -> TimelineView<'a, P> {
         TimelineView {
             info,
             strings: &self.strings,
@@ -675,7 +696,7 @@ impl QueryMetadata {
 /// A contiguous run of one thread's pages loaded from disk.
 pub(crate) struct PartialThread {
     pub(crate) thread_id: u16,
-    pub(crate) pages: Vec<Page>,
+    pub(crate) pages: Vec<Arc<Page>>,
 }
 
 /// Shared inputs of a loaded-page query.
@@ -722,7 +743,7 @@ impl LoadedQuery<'_> {
         (start_cycle, end_cycle): (u64, u64),
         limit: usize,
     ) -> CpuTimelineQueryResult {
-        let threads = FxHashMap::default();
+        let threads = FxHashMap::<u16, ThreadTimeline>::default();
         self.metadata
             .view(self.catalog, self.info, &threads, self.incomplete)
             .query_candidates(
@@ -736,7 +757,7 @@ impl LoadedQuery<'_> {
     }
 }
 
-fn partial_threads(threads: Vec<PartialThread>) -> FxHashMap<u16, ThreadTimeline> {
+fn partial_threads(threads: Vec<PartialThread>) -> FxHashMap<u16, ThreadTimeline<Arc<Page>>> {
     threads
         .into_iter()
         .map(|thread| {

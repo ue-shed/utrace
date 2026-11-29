@@ -19,6 +19,7 @@ use std::io;
 use serde::Serialize;
 
 mod build;
+mod cache;
 mod format;
 mod gpu;
 mod locate;

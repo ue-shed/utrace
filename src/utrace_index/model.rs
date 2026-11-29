@@ -94,6 +94,9 @@ pub struct IntervalQuery {
     /// Case-insensitive timer or rendered-name substring.
     pub search: Option<String>,
     pub limit: usize,
+    /// Allow an upper-bound count when an overview level answers the query.
+    /// The selected intervals are still exact.
+    pub approximate_count: bool,
 }
 
 /// How an overview was answered.

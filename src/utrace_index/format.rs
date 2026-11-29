@@ -300,7 +300,7 @@ pub(crate) struct DirectoryEntry {
 
 /// Location of one independently stored blob: raw when `stored == raw`,
 /// otherwise compressed with the manifest blob codec.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct BlobRef {
     pub(crate) offset: u64,
     pub(crate) stored_len: u32,
@@ -361,12 +361,11 @@ impl BlobRef {
 pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut state = 0x243f_6a88_85a3_08d3_u64 ^ bytes.len() as u64;
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        let word = u64::from_le_bytes(word.try_into().expect("eight-byte chunk"));
+    let (words, rest) = bytes.as_chunks::<8>();
+    for &word in words {
+        let word = u64::from_le_bytes(word);
         state = (state ^ word).wrapping_mul(MULTIPLIER).rotate_left(29);
     }
-    let rest = words.remainder();
     if !rest.is_empty() {
         let mut last = [0_u8; 8];
         last[..rest.len()].copy_from_slice(rest);
@@ -745,13 +744,21 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
             return Err(IndexError::malformed("Thread.Id", "threads are not sorted"));
         }
         next_page += u64::from(thread_page_count);
+        let begin_count = cursor.u64("Thread.BeginCount")?;
+        let completed_scope_count = cursor.u64("Thread.CompletedScopeCount")?;
+        if completed_scope_count > begin_count {
+            return Err(IndexError::malformed(
+                "Thread.CompletedScopeCount",
+                "more scopes ended than began",
+            ));
+        }
         threads.push(ThreadEntry {
             thread_id,
             name,
             first_page,
             page_count: thread_page_count,
-            begin_count: cursor.u64("Thread.BeginCount")?,
-            completed_scope_count: cursor.u64("Thread.CompletedScopeCount")?,
+            begin_count,
+            completed_scope_count,
             begin_cycle: cursor.u64("Thread.BeginCycle")?,
             end_cycle: cursor.u64("Thread.EndCycle")?,
         });

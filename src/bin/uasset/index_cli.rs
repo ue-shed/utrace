@@ -639,6 +639,7 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
                 thread_id: thread_id(index, options)?,
                 search: options.search.clone(),
                 limit: options.limit.unwrap_or(DEFAULT_ROW_LIMIT),
+                approximate_count: false,
             };
             let (timeline, source) = if options.subcommand == Subcommand::Overview {
                 let overview = index.overview(&query)?;

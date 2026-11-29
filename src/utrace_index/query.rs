@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -26,7 +27,6 @@ use super::model::{
 };
 use super::reader::{TraceIndex, fixed_count};
 use super::source::RangeSource;
-use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
     LoadedCatalog, NextPage, Resolver, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
 };
@@ -35,6 +35,8 @@ use crate::utrace_monotonic_timeline::persist::{
 const MAX_TREE_NODES: usize = 1_000_000;
 /// Callers or callees listed when a query asks for more than this.
 const MAX_EDGE_ROWS: usize = 1_000;
+/// Maximum number of continuation pages fetched before checking the stack again.
+const MAX_CONTINUATION_PAGES: usize = 16;
 
 /// One spec in the scope directory.
 #[derive(Clone, Copy, Debug)]
@@ -45,12 +47,60 @@ pub(crate) struct ScopeEntry {
 }
 
 /// One block of the scope directory.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ScopeBlock {
     first_spec: u32,
     last_spec: u32,
     rows: u32,
     blob: BlobRef,
+}
+
+/// Bounded payload locations within an inflated scope block.
+pub(super) struct ScopeBlockContents {
+    bytes: Vec<u8>,
+    entries: Vec<(u32, std::ops::Range<usize>)>,
+}
+
+impl ScopeBlockContents {
+    fn decode(block: ScopeBlock, bytes: Vec<u8>) -> Result<(Self, usize), IndexError> {
+        let mut cursor = Cursor::new(&bytes);
+        let capacity = cursor.capacity::<(u32, std::ops::Range<usize>)>(
+            u64::from(block.rows),
+            2,
+            "ScopeBlock",
+        )?;
+        let mut entries = Vec::with_capacity(capacity);
+        let mut spec = block.first_spec;
+        for row in 0..block.rows {
+            let delta = cursor.varint_u32("Scope.SpecDelta")?;
+            if (row == 0) != (delta == 0) {
+                return Err(IndexError::malformed(
+                    "ScopeBlock",
+                    "spec ids are not strictly sorted",
+                ));
+            }
+            spec = spec
+                .checked_add(delta)
+                .filter(|spec| *spec <= block.last_spec)
+                .ok_or_else(|| {
+                    IndexError::malformed("ScopeBlock", "spec id is outside the block")
+                })?;
+            let len = cursor.varint_u32("Scope.Length")? as usize;
+            let start = bytes.len() - cursor.reader.remaining() as usize;
+            cursor.reader.read_bytes(len, "Scope.Payload")?;
+            entries.push((spec, start..start + len));
+        }
+        if spec != block.last_spec {
+            return Err(IndexError::malformed(
+                "ScopeBlock",
+                "last spec disagrees with the index",
+            ));
+        }
+        cursor.finish("ScopeBlock")?;
+        let heap_bytes =
+            bytes.capacity() + entries.capacity() * size_of::<(u32, std::ops::Range<usize>)>();
+        Ok((Self { bytes, entries }, heap_bytes))
+    }
 }
 
 /// Where one frequent spec's page list lives inside the postings data.
@@ -75,10 +125,19 @@ pub(crate) struct ScopeBlob {
     pub(crate) rows: Option<Vec<InstanceFacts>>,
 }
 
+impl ScopeBlob {
+    fn heap_bytes(&self) -> usize {
+        (self.top.capacity() + self.rows.as_ref().map_or(0, Vec::capacity))
+            * size_of::<InstanceFacts>()
+            + self.callers.capacity() * size_of::<(Option<u32>, u64, u64)>()
+            + self.callees.capacity() * size_of::<(u32, u64, u64)>()
+    }
+}
+
 /// Spec ids a selector names and how each is stored.
 pub(crate) struct ResolvedScope {
     pub(crate) matched: ScopeMatch,
-    blobs: Vec<ScopeBlob>,
+    blobs: Vec<Arc<ScopeBlob>>,
 }
 
 pub(super) fn decode_instances(
@@ -321,7 +380,7 @@ impl<S: RangeSource> TraceIndex<S> {
     }
 
     /// Read only the blocks that can contain the requested specs.
-    fn selected_scope_blobs(&self, spec_ids: &[u32]) -> Result<Vec<ScopeBlob>, IndexError> {
+    fn selected_scope_blobs(&self, spec_ids: &[u32]) -> Result<Vec<Arc<ScopeBlob>>, IndexError> {
         let blocks = self.scope_index()?;
         let mut wanted = spec_ids
             .iter()
@@ -330,18 +389,22 @@ impl<S: RangeSource> TraceIndex<S> {
                 blocks
                     .get(index)
                     .filter(|block| block.first_spec <= *id)
-                    .map(|block| (index, *block))
+                    .copied()
             })
             .collect::<Vec<_>>();
-        wanted.dedup_by_key(|(index, _)| *index);
-        let wanted = wanted
-            .into_iter()
-            .map(|(_, block)| block)
-            .collect::<Vec<_>>();
+        wanted.dedup();
         self.decode_scope_blocks(
             &wanted,
             |id| spec_ids.binary_search(&id).is_ok(),
-            decode_scope_blob,
+            |spec, bytes| {
+                let mut cache = self.scope_blobs.borrow_mut();
+                if let Some(blob) = cache.get(spec) {
+                    return Ok(blob);
+                }
+                let blob = Arc::new(decode_scope_blob(spec, bytes)?);
+                cache.insert(spec, Arc::clone(&blob), blob.heap_bytes());
+                Ok(blob)
+            },
         )
     }
 
@@ -363,43 +426,24 @@ impl<S: RangeSource> TraceIndex<S> {
         &self,
         blocks: &[ScopeBlock],
         select: impl Fn(u32) -> bool,
-        decode: impl Fn(u32, &[u8]) -> Result<T, IndexError>,
+        mut decode: impl FnMut(u32, &[u8]) -> Result<T, IndexError>,
     ) -> Result<Vec<T>, IndexError> {
-        let raw = self.fetch_blobs(
-            &blocks.iter().map(|block| block.blob).collect::<Vec<_>>(),
+        let blocks = self.load_cached(
+            &self.scope_blocks,
+            blocks,
+            |block| Ok(block.blob),
+            ScopeBlockContents::decode,
             "scope block",
+            |profile| &mut profile.section_decode_ms,
         )?;
         let mut entries = Vec::new();
-        for (block, bytes) in blocks.iter().zip(raw) {
-            let mut cursor = Cursor::new(&bytes);
-            let mut spec = block.first_spec;
-            for row in 0..block.rows {
-                let delta = cursor.varint_u32("Scope.SpecDelta")?;
-                if (row == 0) != (delta == 0) {
-                    return Err(IndexError::malformed(
-                        "ScopeBlock",
-                        "spec ids are not strictly sorted",
-                    ));
-                }
-                spec = spec
-                    .checked_add(delta)
-                    .filter(|spec| *spec <= block.last_spec)
-                    .ok_or_else(|| {
-                        IndexError::malformed("ScopeBlock", "spec id is outside the block")
-                    })?;
-                let len = cursor.varint_u32("Scope.Length")? as usize;
-                let payload = cursor.reader.read_bytes(len, "Scope.Payload")?;
+        for block in blocks {
+            for (spec, payload) in &block.entries {
+                let spec = *spec;
                 if select(spec) {
-                    entries.push(decode(spec, payload)?);
+                    entries.push(decode(spec, &block.bytes[payload.clone()])?);
                 }
             }
-            if spec != block.last_spec {
-                return Err(IndexError::malformed(
-                    "ScopeBlock",
-                    "last spec disagrees with the index",
-                ));
-            }
-            cursor.finish("ScopeBlock")?;
         }
         Ok(entries)
     }
@@ -714,13 +758,15 @@ impl<S: RangeSource> TraceIndex<S> {
             let thread_loaded = pages.by_ref().take(selected.len()).collect::<Vec<_>>();
             for run in runs(&selected, thread_loaded) {
                 let mut prefetched = run.pages.into_iter();
+                let mut continuation = Vec::new().into_iter();
                 let mut next = run.last_ordinal + 1;
+                let mut batch_size = 2;
                 walk_pages(
                     |stack: &[WalkFrame]| {
                         if let Some(page) = prefetched.next() {
                             return Ok(NextPage::Page(page));
                         }
-                        if next >= thread_pages.end {
+                        if continuation.len() == 0 && next >= thread_pages.end {
                             return Ok(NextPage::Stop(RunEnd::Flush));
                         }
                         let pending = stack.iter().any(|frame| {
@@ -730,11 +776,23 @@ impl<S: RangeSource> TraceIndex<S> {
                         if !pending {
                             return Ok(NextPage::Stop(RunEnd::Discard));
                         }
-                        let mut loaded = self.load_pages(&[next])?;
-                        resolver.borrow_mut().extend_from(&loaded.resolver);
-                        next += 1;
+                        if continuation.len() == 0 {
+                            let cap = (next + batch_size).min(thread_pages.end);
+                            // A saved empty stack proves no target can span
+                            // into that page from the current run.
+                            let end = directory[next + 1..cap]
+                                .iter()
+                                .position(|page| page.stack_depth == 0)
+                                .map_or(cap, |offset| next + 1 + offset);
+                            let ordinals = (next..end).collect::<Vec<_>>();
+                            let loaded = self.load_pages(&ordinals)?;
+                            resolver.borrow_mut().extend_from(&loaded.resolver);
+                            continuation = loaded.pages.into_iter();
+                            next = end;
+                            batch_size = (batch_size * 2).min(MAX_CONTINUATION_PAGES);
+                        }
                         Ok::<_, IndexError>(NextPage::Page(
-                            loaded.pages.pop().expect("one page requested"),
+                            continuation.next().expect("continuation page loaded"),
                         ))
                     },
                     0,
@@ -788,8 +846,8 @@ impl<S: RangeSource> TraceIndex<S> {
         let by_ordinal = ordinals
             .iter()
             .copied()
-            .zip(loaded.pages.iter())
-            .collect::<FxHashMap<usize, &Page>>();
+            .zip(loaded.pages.iter().map(Arc::as_ref))
+            .collect::<FxHashMap<_, _>>();
         for (index, span) in spans {
             let candidate = &shown[index];
             let mut finder = AncestorFinder {

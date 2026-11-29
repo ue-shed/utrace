@@ -35,8 +35,8 @@ const MAX_CALL_TREE_DEPTH: usize = 64;
 enum IndexRequestInput {
     Manifest,
     Frames,
-    /// Longest visible intervals of a range, with exact totals.
-    Overview(TimelineQueryInput),
+    /// Longest visible intervals of a range.
+    Overview(OverviewQueryInput),
     /// Earliest intervals of a range.
     Intervals(TimelineQueryInput),
     TimerStats(TimerStatsQueryInput),
@@ -50,6 +50,14 @@ enum IndexRequestInput {
     Digest,
     Dashboard,
     Inventory,
+}
+
+#[derive(Deserialize)]
+struct OverviewQueryInput {
+    #[serde(flatten)]
+    timeline: TimelineQueryInput,
+    #[serde(default)]
+    approximate_count: bool,
 }
 
 #[derive(Deserialize)]
@@ -145,19 +153,22 @@ impl ScopeInput {
 
 impl IndexRequestInput {
     fn into_request(self) -> Result<IndexRequest, JsValue> {
-        let interval = |input: TimelineQueryInput| {
+        let interval = |input: TimelineQueryInput, approximate_count| {
             Ok::<_, JsValue>(IntervalQuery {
                 range: cycle_range(input.start_cycle, input.end_cycle)?,
                 thread_id: input.thread,
                 search: input.search.filter(|text| !text.is_empty()),
                 limit: row_limit(input.limit),
+                approximate_count,
             })
         };
         Ok(match self {
             Self::Manifest => IndexRequest::Manifest,
             Self::Frames => IndexRequest::Frames,
-            Self::Overview(input) => IndexRequest::Overview(interval(input)?),
-            Self::Intervals(input) => IndexRequest::Intervals(interval(input)?),
+            Self::Overview(input) => {
+                IndexRequest::Overview(interval(input.timeline, input.approximate_count)?)
+            }
+            Self::Intervals(input) => IndexRequest::Intervals(interval(input, false)?),
             Self::TimerStats(input) => {
                 // Timer statistics always cover an explicit range: a whole
                 // capture would read every page.
@@ -345,13 +356,13 @@ impl UtraceIndexSession {
     }
 
     /// Drop supplied bytes, for example after an abandoned request. Decoded
-    /// catalogs stay cached.
+    /// data stays cached.
     pub fn release(&mut self) {
         self.inner.release_buffers();
         self.buffered = 0;
     }
 
-    /// Bytes served to the index so far: `{requests, round_trips, bytes}`.
+    /// Supplied I/O so far: `{requests, round_trips, bytes}`.
     pub fn stats(&self) -> Result<String, JsValue> {
         json(&self.inner.stats())
     }

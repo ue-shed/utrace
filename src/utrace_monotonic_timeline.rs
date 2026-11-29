@@ -3,7 +3,7 @@
 //! Each thread owns append-only, page-addressable columns. Cycles and begin
 //! bits are parallel columns; timer identities are stored only for begins.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BinaryHeap;
 use std::mem::size_of;
 
@@ -118,15 +118,15 @@ enum Catalog<'a, T> {
     Sorted(&'a [T]),
     Building(&'a FxHashMap<u32, T>),
 }
-struct TimelineView<'a> {
+struct TimelineView<'a, P = Page> {
     info: &'a CpuTimelineIndexInfo,
     strings: &'a [u8],
-    threads: &'a FxHashMap<u16, ThreadTimeline>,
+    threads: &'a FxHashMap<u16, ThreadTimeline<P>>,
     specs: Catalog<'a, SpecCatalogRecord>,
     metadata: Catalog<'a, MetadataCatalogRecord>,
     incomplete: bool,
 }
-impl TimelineView<'_> {
+impl<P: Borrow<Page>> TimelineView<'_, P> {
     pub fn query(
         &self,
         query: &CpuTimelineQuery,
@@ -567,7 +567,7 @@ impl Page {
     fn start_entry(&mut self, cycle: u64) -> usize {
         self.end_cycle = self.end_cycle.max(cycle);
         let entry_index = self.entry_count();
-        if entry_index % 64 == 0 {
+        if entry_index.is_multiple_of(64) {
             self.begin_bits.push(0);
         }
         entry_index
@@ -742,11 +742,21 @@ impl Page {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct ThreadTimeline {
-    pages: Vec<Page>,
+#[derive(Clone, Debug)]
+struct ThreadTimeline<P = Page> {
+    pages: Vec<P>,
     stack: Vec<OpenScope>,
     completed_scope_count: u64,
+}
+
+impl<P> Default for ThreadTimeline<P> {
+    fn default() -> Self {
+        Self {
+            pages: Vec::new(),
+            stack: Vec::new(),
+            completed_scope_count: 0,
+        }
+    }
 }
 
 impl ThreadTimeline {
@@ -778,7 +788,9 @@ impl ThreadTimeline {
         self.stack.pop();
         self.completed_scope_count = self.completed_scope_count.saturating_add(1);
     }
+}
 
+impl<P: Borrow<Page>> ThreadTimeline<P> {
     /// Emits `(timer, begin, end, children)` for every interval overlapping
     /// the range, where `children` is the time of its direct children clipped
     /// to the range. Children are always emitted before their parent.
@@ -793,18 +805,19 @@ impl ThreadTimeline {
         };
         let page_index = self
             .pages
-            .partition_point(|page| page.begin_cycle <= start_cycle)
+            .partition_point(|page| page.borrow().begin_cycle <= start_cycle)
             .saturating_sub(1);
         let clipped =
             |begin: u64, end: u64| end.min(end_cycle).saturating_sub(begin.max(start_cycle));
         let mut stack = self.pages[page_index]
+            .borrow()
             .initial_stack
             .iter()
             .map(|open| (open.timer, open.start_cycle, 0_u64))
             .collect::<Vec<_>>();
         'pages: for page in &self.pages[page_index..] {
             let mut continue_page = true;
-            page.for_each_entry(|_entry_index, cycle, timer| {
+            page.borrow().for_each_entry(|_entry_index, cycle, timer| {
                 if cycle > end_cycle {
                     continue_page = false;
                     return false;

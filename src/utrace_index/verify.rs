@@ -340,6 +340,7 @@ fn range_queries(
                 thread_id,
                 search: None,
                 limit: 10_000,
+                approximate_count: false,
             });
             match (expected, actual) {
                 (Ok(expected), Ok(actual)) => {
@@ -384,6 +385,7 @@ fn range_queries(
             thread_id: None,
             search: Some(needle.into()),
             limit: 500,
+            approximate_count: false,
         })?;
         search_mismatches += u64::from(expected != actual);
     }
@@ -488,6 +490,7 @@ fn overviews(
                 thread_id,
                 search: None,
                 limit,
+                approximate_count: false,
             });
             compared += 1;
             match (expected, actual) {
@@ -1150,6 +1153,7 @@ fn session_checks(
             thread_id: None,
             search: None,
             limit: 2_500,
+            approximate_count: false,
         }),
         IndexRequest::Bookmarks {
             range: None,
@@ -1172,6 +1176,7 @@ fn session_checks(
             thread_id: None,
             search: None,
             limit: 50,
+            approximate_count: false,
         }));
         if let Some(thread_id) = game_thread(index) {
             requests.push(IndexRequest::CallTree(CallTreeQuery {

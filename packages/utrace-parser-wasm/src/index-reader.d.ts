@@ -69,6 +69,10 @@ export type CycleRange = { start_cycle: number; end_cycle: number };
 type OptionalRange = CycleRange | { start_cycle?: never; end_cycle?: never };
 export type RangeQuery = OptionalRange & { limit?: number };
 export type IntervalQuery = RangeQuery & { thread?: number; search?: string };
+export type OverviewQuery = IntervalQuery & {
+  /** Allow an upper-bound count when an overview level answers the query. */
+  approximate_count?: boolean;
+};
 export type TimerStatsQuery = CycleRange & { thread?: number; search?: string; limit?: number; group_by?: "identity" | "timer" };
 export type ScopeSelector = { name: string } | { contains: string } | { spec_id: number };
 export type ScopeQuery = RangeQuery & { scope: ScopeSelector; thread?: number };
@@ -287,7 +291,7 @@ export class UtraceIndexClient {
   private constructor();
   manifest(options?: IndexQueryOptions): Promise<IndexManifest>;
   frames(options?: IndexQueryOptions): Promise<IndexFrame[]>;
-  overview(query?: IntervalQuery, options?: IndexQueryOptions): Promise<IndexOverview>;
+  overview(query?: OverviewQuery, options?: IndexQueryOptions): Promise<IndexOverview>;
   intervals(query?: IntervalQuery, options?: IndexQueryOptions): Promise<IndexIntervals>;
   timerStats(query: TimerStatsQuery, options?: IndexQueryOptions): Promise<IndexTimerStats>;
   instances(query: InstanceQuery, options?: IndexQueryOptions): Promise<IndexInstances>;

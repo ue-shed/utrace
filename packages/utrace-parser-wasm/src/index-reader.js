@@ -65,6 +65,7 @@ export class UtraceIndexClient {
 
   manifest(options) { return this.#request("manifest", undefined, options); }
   frames(options) { return this.#request("frames", undefined, options); }
+  /** Set approximate_count to allow an upper-bound total from overview levels. */
   overview(query, options) { return this.#request("overview", query, options); }
   intervals(query, options) { return this.#request("intervals", query, options); }
   timerStats(query, options) { return this.#request("timer_stats", query, options); }

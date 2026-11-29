@@ -114,6 +114,7 @@ pub struct ByteRange {
 
 /// Progress of a session call.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Step<T> {
     /// Fetch these ranges, supply them, and call again.
     Need(Vec<ByteRange>),
@@ -123,19 +124,58 @@ pub enum Step<T> {
 #[derive(Default)]
 struct SupplyState {
     len: u64,
-    /// Supplied bytes by start offset.
+    /// Disjoint, non-touching intervals of supplied bytes by start offset.
     buffers: BTreeMap<u64, Vec<u8>>,
     /// Ranges asked for but not supplied, from the failed read.
     missing: Vec<(u64, usize)>,
     stats: ReadStats,
+    supplied_this_round: bool,
 }
 
 impl SupplyState {
-    fn find(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+    fn find(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
         let (start, bytes) = self.buffers.range(..=offset).next_back()?;
         let from = usize::try_from(offset - start).ok()?;
         let to = from.checked_add(len)?;
-        bytes.get(from..to).map(<[u8]>::to_vec)
+        bytes.get(from..to)
+    }
+
+    fn supply(&mut self, offset: u64, bytes: Vec<u8>) {
+        let len = bytes.len() as u64;
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return;
+        }
+        self.stats.requests += 1;
+        self.stats.bytes += len;
+        if !std::mem::replace(&mut self.supplied_this_round, true) {
+            self.stats.round_trips += 1;
+        }
+
+        let (start, mut merged) = match self.buffers.range_mut(..=offset).next_back() {
+            Some((&start, previous)) if start + previous.len() as u64 >= offset => {
+                let overlap = (start + previous.len() as u64 - offset) as usize;
+                let Some(suffix) = bytes.get(overlap..).filter(|suffix| !suffix.is_empty()) else {
+                    return;
+                };
+                previous.extend_from_slice(suffix);
+                (start, self.buffers.remove(&start).expect("interval exists"))
+            }
+            _ => (offset, bytes),
+        };
+        while let Some((&next, _)) = self.buffers.range(start..).next() {
+            let end = start + merged.len() as u64;
+            if next > end {
+                break;
+            }
+            let following = self.buffers.remove(&next).expect("interval exists");
+            if let Some(suffix) = following.get((end - next) as usize..) {
+                merged.extend_from_slice(suffix);
+            }
+        }
+        self.buffers.insert(start, merged);
     }
 }
 
@@ -171,10 +211,7 @@ impl RangeSource for SupplySource {
                 "index bytes not supplied yet",
             ));
         }
-        state.stats.requests += ranges.len() as u64;
-        state.stats.round_trips += 1;
-        state.stats.bytes += ranges.iter().map(|(_, len)| *len as u64).sum::<u64>();
-        Ok(found.into_iter().map(Option::unwrap_or_default).collect())
+        Ok(found.into_iter().flatten().map(<[u8]>::to_vec).collect())
     }
 }
 
@@ -198,19 +235,28 @@ impl IndexSession {
     }
 
     /// Hand over bytes starting at `offset` (normally one requested range).
+    /// Empty ranges and ranges outside the index are ignored.
     pub fn supply(&mut self, offset: u64, bytes: Vec<u8>) {
-        self.state.borrow_mut().buffers.insert(offset, bytes);
+        self.state.borrow_mut().supply(offset, bytes);
     }
 
-    /// Bytes served to the index so far, counted like `CountingSource`.
+    /// Supplied ranges and bytes, with all supplies between attempts counted
+    /// as a single round trip.
     #[must_use]
     pub fn stats(&self) -> ReadStats {
         self.state.borrow().stats
     }
 
-    /// Drop supplied bytes. Decoded catalogs stay cached.
+    #[cfg(test)]
+    pub(super) fn read_profile(&self) -> Option<super::reader::ReadProfile> {
+        self.index.as_ref().map(TraceIndex::profile)
+    }
+
+    /// Drop supplied bytes. Decoded data stays cached.
     pub fn release_buffers(&mut self) {
-        self.state.borrow_mut().buffers.clear();
+        let mut state = self.state.borrow_mut();
+        state.buffers.clear();
+        state.supplied_this_round = false;
     }
 
     pub fn manifest(&self) -> Option<&Manifest> {
@@ -236,6 +282,7 @@ impl IndexSession {
 
     /// Read the trailer and manifest.
     pub fn open(&mut self) -> Result<Step<()>, IndexError> {
+        self.state.borrow_mut().supplied_this_round = false;
         if self.index.is_some() {
             return Ok(Step::Done(()));
         }

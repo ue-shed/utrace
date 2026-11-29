@@ -37,7 +37,9 @@ fn fixture_bytes(hex: &str) -> Vec<u8> {
         .map(|ch| ch.to_digit(16).expect("hex digit") as u8)
         .collect::<Vec<_>>();
     digits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (pair[0] << 4) | pair[1])
         .collect()
 }
@@ -181,6 +183,7 @@ fn assert_queries_match(
                 thread_id,
                 search: None,
                 limit: 10_000,
+                approximate_count: false,
             };
             match (
                 timeline.query_half_open(&query, false),
@@ -445,9 +448,10 @@ fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
             }
         }
     }
-    // Once the directories are loaded, whole-trace caller totals for one
-    // scope require exactly one block read.
+    // The whole-trace caller totals reuse the decoded scope block and payload
+    // from the previous requests.
     let before = rows.source().stats();
+    let profile = rows.profile();
     let result = rows
         .butterfly(&ButterflyQuery {
             scope: ScopeSelector::Name("child".into()),
@@ -458,7 +462,8 @@ fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
         .unwrap();
     assert!(result.instance_count > 0);
     let read = rows.source().stats().since(before);
-    assert_eq!(read.requests, 1, "{read:?}");
+    assert_eq!(read, ReadStats::default());
+    assert_eq!(rows.profile(), profile);
 }
 
 #[test]
@@ -480,6 +485,7 @@ fn rendered_names_load_only_for_shown_rows_and_searches() {
             thread_id: Some(2),
             search: None,
             limit: 100,
+            approximate_count: false,
         })
         .unwrap();
     assert_eq!(expected, actual);
@@ -509,6 +515,7 @@ fn rendered_names_load_only_for_shown_rows_and_searches() {
             thread_id: Some(2),
             search: Some("object 2999".into()),
             limit: 100,
+            approximate_count: false,
         })
         .unwrap();
     assert_eq!(expected, actual);
@@ -553,6 +560,7 @@ fn overview_levels_answer_wide_ranges_exactly_and_cheaply() {
                 thread_id: None,
                 search: None,
                 limit,
+                approximate_count: false,
             })
             .unwrap();
         let read = index.source().stats().since(before);
@@ -799,12 +807,14 @@ fn plan_supply_session_matches_the_direct_reader_in_small_steps() {
             thread_id: None,
             search: None,
             limit: 20,
+            approximate_count: false,
         }),
         IndexRequest::Overview(IntervalQuery {
             range: None,
             thread_id: None,
             search: None,
             limit: 25,
+            approximate_count: false,
         }),
         IndexRequest::TimerStats(CpuTimerStatsQuery {
             start_cycle: Some(30_000),
@@ -841,7 +851,7 @@ fn plan_supply_session_matches_the_direct_reader_in_small_steps() {
         },
     ];
     let mut session = IndexSession::new(bytes.len() as u64);
-    let mut total_rounds = 0;
+    let mut stats = ReadStats::default();
     for request in &requests {
         let expected = index.execute(request).unwrap();
         let mut rounds = 0;
@@ -851,6 +861,8 @@ fn plan_supply_session_matches_the_direct_reader_in_small_steps() {
                 Step::Need(needed) => {
                     rounds += 1;
                     assert!(rounds < 50, "session does not converge");
+                    assert_eq!(session.run(request).unwrap(), Step::Need(needed.clone()));
+                    assert_eq!(session.stats(), stats);
                     // Supply only the first requested range per round.
                     let range = needed[0];
                     let start = range.offset as usize;
@@ -858,15 +870,110 @@ fn plan_supply_session_matches_the_direct_reader_in_small_steps() {
                         range.offset,
                         bytes[start..start + range.len as usize].to_vec(),
                     );
+                    stats.requests += 1;
+                    stats.round_trips += 1;
+                    stats.bytes += range.len;
                 }
             }
         };
-        total_rounds += rounds;
         assert_eq!(expected, actual, "{request:?}");
+        assert_eq!(session.stats(), stats);
     }
-    assert!(total_rounds > requests.len());
+    assert!(stats.round_trips > requests.len() as u64);
     assert!(session.manifest().is_some());
-    assert!(session.stats().bytes > 0);
+}
+
+#[test]
+fn session_merges_overlapping_nested_and_touching_supplies() {
+    let timeline = index_from_events(
+        &[(1, "work")],
+        &[(2, 10, Some(CpuTimerRef::Spec(1))), (2, 20, None)],
+        b"overlap",
+    );
+    let bytes = write(&timeline, Codec::Deflate);
+    let query = IndexRequest::Intervals(IntervalQuery::default());
+    let expected = open(&bytes).execute(&query).unwrap();
+    let tail = bytes.len() - super::format::TRAILER_LEN;
+    let mut session = IndexSession::new(bytes.len() as u64);
+    let ranges = [
+        tail..bytes.len(),
+        tail..tail + 1,
+        tail + 2..tail + 4,
+        0..tail / 2,
+        tail / 2..tail - 2,
+        tail - 5..tail + 6,
+    ];
+    let supplied_bytes = ranges.iter().map(|range| range.len() as u64).sum();
+    for range in &ranges {
+        session.supply(range.start as u64, bytes[range.clone()].to_vec());
+    }
+    assert_eq!(session.run(&query).unwrap(), Step::Done(expected));
+    assert_eq!(
+        session.stats(),
+        ReadStats {
+            requests: ranges.len() as u64,
+            round_trips: 1,
+            bytes: supplied_bytes,
+        }
+    );
+}
+
+#[test]
+fn session_keeps_decoded_pages_when_the_following_metadata_read_needs_a_retry() {
+    let timeline = index_from_events_with_metadata(
+        &[(1, "work")],
+        &[(10, 1, Some("rendered name"))],
+        &[(2, 10, Some(CpuTimerRef::Metadata(10))), (2, 20, None)],
+        b"retry",
+    );
+    let bytes = write(&timeline, Codec::Deflate);
+    let request = IndexRequest::Intervals(IntervalQuery {
+        limit: 10,
+        ..IntervalQuery::default()
+    });
+    let mut session = IndexSession::new(bytes.len() as u64);
+    let index = open(&bytes);
+    let mut stats = ReadStats::default();
+    let mut decoded_before_retry = None;
+    let mut saw_batch = false;
+    for _ in 0..10 {
+        match session.run(&request).unwrap() {
+            Step::Need(ranges) => {
+                saw_batch |= ranges.len() > 1;
+                if let Some(profile) = session.read_profile()
+                    && profile.page_decode_ms > 0.0
+                {
+                    decoded_before_retry = Some(profile.page_decode_ms);
+                    assert_eq!(session.run(&request).unwrap(), Step::Need(ranges.clone()));
+                    assert_eq!(
+                        session.read_profile().unwrap().page_decode_ms,
+                        profile.page_decode_ms
+                    );
+                }
+                for range in ranges {
+                    let start = range.offset as usize;
+                    session.supply(
+                        range.offset,
+                        bytes[start..start + range.len as usize].to_vec(),
+                    );
+                    stats.requests += 1;
+                    stats.bytes += range.len;
+                }
+                stats.round_trips += 1;
+            }
+            Step::Done(result) => {
+                assert!(saw_batch);
+                assert_eq!(result, index.execute(&request).unwrap());
+                assert_eq!(session.stats(), stats);
+                assert_eq!(
+                    session.read_profile().unwrap().page_decode_ms,
+                    decoded_before_retry.expect("a metadata round follows page decoding")
+                );
+                return;
+            }
+        }
+    }
+    panic!("session did not finish");
 }
 
 #[test]
@@ -1262,6 +1369,7 @@ fn byte_range_accounting_matches_what_queries_need() {
         thread_id: Some(2),
         search: None,
         limit: 10,
+        approximate_count: false,
     };
     index.intervals(&query).unwrap();
     let first = index.source().stats().since(opened);
@@ -1286,8 +1394,203 @@ fn byte_range_accounting_matches_what_queries_need() {
     let before = index.source().stats();
     index.intervals(&query).unwrap();
     let second = index.source().stats().since(before);
-    assert_eq!(second.round_trips, 1);
-    assert_eq!(second.bytes, page_bytes);
+    assert_eq!(second, ReadStats::default());
+}
+
+#[test]
+fn decoded_page_cache_fetches_only_distinct_misses_in_requested_order() {
+    let bytes = write(&long_scope_timeline(), Codec::Deflate);
+    let index = open(&bytes);
+    let first = index.load_pages(&[0]).unwrap();
+    let before = index.source().stats();
+    let mixed = index.load_pages(&[1, 0, 1]).unwrap();
+    let read = index.source().stats().since(before);
+    assert_eq!(read.requests, 1);
+    assert_eq!(read.round_trips, 1);
+    assert_eq!(
+        read.bytes,
+        u64::from(index.directory().unwrap()[1].blob.stored_len)
+    );
+    assert!(std::sync::Arc::ptr_eq(&mixed.pages[1], &first.pages[0]));
+    assert!(std::sync::Arc::ptr_eq(&mixed.pages[0], &mixed.pages[2]));
+    let before = index.source().stats();
+    let profile = index.profile();
+    let cached = index.load_pages(&[1, 0]).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&mixed.pages[0], &cached.pages[0]));
+    assert_eq!(index.source().stats(), before);
+    assert_eq!(index.profile(), profile);
+}
+
+#[test]
+fn decoded_cache_evicts_the_least_recently_used_entry_by_weight() {
+    use std::sync::Arc;
+
+    let mut cache = super::cache::DecodeCache::new(6_000);
+    cache.insert(1, Arc::new(vec![0_u8; 2_000]), 2_000);
+    cache.insert(2, Arc::new(vec![0_u8; 2_000]), 2_000);
+    assert!(cache.get(1).is_some());
+    cache.insert(3, Arc::new(vec![0_u8; 2_000]), 2_000);
+    assert!(cache.get(2).is_none());
+    assert!(cache.get(1).is_some());
+    assert!(cache.get(3).is_some());
+    cache.insert(4, Arc::new(vec![0_u8; 7_000]), 7_000);
+    assert!(cache.get(4).is_none());
+    assert!(cache.get(1).is_some());
+    assert!(cache.get(3).is_some());
+}
+
+#[test]
+fn inactive_threads_read_no_pages_but_open_scopes_outlive_their_threads() {
+    let timeline = index_from_events(
+        &[(1, "work")],
+        &[
+            (2, 10, Some(CpuTimerRef::Spec(1))),
+            (2, 20, None),
+            (2, 20, Some(CpuTimerRef::Spec(1))),
+            (2, 20, None),
+            (3, 5, Some(CpuTimerRef::Spec(1))),
+            (4, 100, Some(CpuTimerRef::Spec(1))),
+            (4, 110, None),
+        ],
+        b"inactive",
+    );
+    let bytes = write(&timeline, Codec::Deflate);
+    let index = open(&bytes);
+    index.directory().unwrap();
+    let middle = CycleRange::new(30, 50);
+    for thread_id in [2, 4] {
+        let before = index.source().stats();
+        let result = index
+            .intervals(&IntervalQuery {
+                range: Some(middle),
+                thread_id: Some(thread_id),
+                ..IntervalQuery::default()
+            })
+            .unwrap();
+        assert!(result.intervals.is_empty());
+        assert_eq!(index.source().stats(), before);
+    }
+    let before = index.source().stats();
+    let result = index
+        .intervals(&IntervalQuery {
+            range: Some(middle),
+            ..IntervalQuery::default()
+        })
+        .unwrap();
+    assert_eq!(index.source().stats().since(before).requests, 1);
+    assert_eq!(result.interval_count, 1);
+    assert_eq!(result.intervals[0].thread_id, 3);
+    assert_eq!(result.intervals[0].end_cycle, middle.end_cycle);
+    assert_queries_match(
+        &timeline,
+        &index,
+        &[
+            middle,
+            CycleRange::new(19, 20),
+            CycleRange::new(19, 21),
+            CycleRange::new(20, 20),
+            CycleRange::new(20, 21),
+            CycleRange::new(90, 100),
+            CycleRange::new(100, 110),
+        ],
+    );
+}
+
+#[test]
+fn overview_upper_bound_uses_no_boundary_page_reads() {
+    let bytes = write(&long_scope_timeline(), Codec::Deflate);
+    let query = IntervalQuery {
+        range: Some(CycleRange::new(20_000, 60_000)),
+        limit: 1,
+        ..IntervalQuery::default()
+    };
+    let recording = Recording {
+        bytes: &bytes,
+        log: Mutex::default(),
+    };
+    let index = TraceIndex::open(&recording).unwrap();
+    let pages = index.manifest().section(SectionKind::Pages).unwrap();
+    let page_reads = || {
+        recording
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(offset, _)| (pages.offset..pages.offset + pages.stored_len).contains(offset))
+            .count()
+    };
+    let approx_query = IntervalQuery {
+        approximate_count: true,
+        ..query.clone()
+    };
+    let approximate = index.overview(&approx_query).unwrap();
+    assert!(matches!(approximate.source, OverviewSource::Level { .. }));
+    assert_eq!(page_reads(), 0);
+    let reads = recording.log.lock().unwrap().len();
+    let profile = index.profile();
+    assert_eq!(index.overview(&approx_query).unwrap(), approximate);
+    assert_eq!(recording.log.lock().unwrap().len(), reads);
+    assert_eq!(index.profile(), profile);
+    let exact = index.overview(&query).unwrap();
+    assert!(page_reads() > 0);
+    assert_eq!(exact.source, approximate.source);
+    assert_eq!(exact.timeline.intervals, approximate.timeline.intervals);
+    assert!(approximate.timeline.interval_count > exact.timeline.interval_count);
+    assert!(approximate.timeline.truncated);
+
+    let narrow = IntervalQuery {
+        range: Some(CycleRange::new(20_000, 20_004)),
+        limit: 100,
+        ..approx_query
+    };
+    let fallback = index.overview(&narrow).unwrap();
+    assert_eq!(fallback.source, OverviewSource::Pages);
+    assert_eq!(
+        fallback,
+        index
+            .overview(&IntervalQuery {
+                approximate_count: false,
+                ..narrow
+            })
+            .unwrap()
+    );
+}
+
+#[test]
+fn frequent_instance_continuations_fetch_multiple_pages_per_round() {
+    let mut events = vec![(2, 0, Some(CpuTimerRef::Spec(1)))];
+    let end = (page_entries() * 20) as u64;
+    for cycle in (1..end).step_by(2) {
+        events.push((2, cycle, Some(CpuTimerRef::Spec(2))));
+        events.push((2, cycle + 1, None));
+    }
+    events.push((2, end + 1, None));
+    let timeline = index_from_events(&[(1, "long"), (2, "filler")], &events, b"continuation");
+    let bytes = write(&timeline, Codec::Deflate);
+    let index = open(&bytes);
+    let query = InstanceQuery {
+        scope: ScopeSelector::SpecId(1),
+        range: Some(CycleRange::new(1, 2)),
+        thread_id: Some(2),
+        limit: 10,
+        max_ancestors: 4,
+    };
+    let before = index.source().stats();
+    let found = index.instances(&query).unwrap();
+    let read = index.source().stats().since(before);
+    assert_eq!(found.instance_count, 1);
+    assert_eq!(found.instances[0].begin_cycle, 0);
+    assert_eq!(found.instances[0].end_cycle, end + 1);
+    assert!(found.instances[0].terminated);
+    assert!(read.requests >= 20);
+    assert!(read.round_trips <= 10, "{read:?}");
+    let before = index.source().stats();
+    assert_eq!(index.instances(&query).unwrap(), found);
+    assert_eq!(
+        index.source().stats().since(before).requests,
+        1,
+        "only postings bytes remain uncached"
+    );
 }
 
 /// A capture shaped like a short benchmark run: a steady regime, a slow
@@ -1414,6 +1717,7 @@ fn web_index_fixture_matches_the_builder() {
         thread_id: None,
         search: None,
         limit: 100,
+        approximate_count: false,
     };
     assert_eq!(
         committed.overview(&overview).unwrap(),

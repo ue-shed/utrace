@@ -32,7 +32,7 @@ const client = await openUtraceIndex(bufferBackend(bytes), { cacheBytes: 0 });
 assert.ok(client instanceof UtraceIndexClient);
 try {
   const manifest = await client.manifest();
-  assert.equal(manifest.format_version, 2);
+  assert.equal(manifest.format_version, 3);
   assert.equal(manifest.completed_scope_count, 3);
   assert.match(manifest.source_fingerprint, /^fnv1a64:[a-f0-9]{16}$/);
   const thread = manifest.threads.find((entry) => entry.name === "GameThread");
@@ -52,6 +52,11 @@ try {
   }
   assert.equal((await client.timerStats(range)).interval_count, 3);
   assert.equal((await client.overview(range)).timeline.interval_count, 3);
+  const overview = await client.overview({ ...range, limit: 1 });
+  const approximate = await client.overview({ ...range, limit: 1, approximate_count: true });
+  assert.deepEqual(approximate.timeline.intervals, overview.timeline.intervals);
+  assert.ok(approximate.timeline.interval_count >= overview.timeline.interval_count);
+  assert.equal(approximate.timeline.truncated, true);
   assert.equal((await client.instances({ ...range, scope: { name: "Work" } })).instance_count, 3);
   assert.equal((await client.butterfly({ ...range, scope: { name: "Work" } })).instance_count, 3);
   assert.deepEqual((await client.bookmarks()).bookmarks, []);
