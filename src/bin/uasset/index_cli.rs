@@ -13,8 +13,8 @@ use utrace_parser::utrace_index::{
     CountingSource, CycleRange, DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord,
     FrameType, GpuQuery, IndexError, InstanceQuery, IntervalQuery, LocateOptions, Manifest,
     OverviewSource, ReadProfile, ReadStats, ScopeSelector, SectionKind, SourceCheck,
-    SourceCheckMode, TraceIndex, VerifyOptions, build_index, default_index_path, open_for_trace,
-    verify_trace,
+    SourceCheckMode, TraceIndex, VerifyOptions, WindowSelection, build_index, default_index_path,
+    open_for_trace, verify_trace,
 };
 
 use super::{
@@ -76,6 +76,9 @@ Options:
   --codec deflate|lz4|none            Compression (default: deflate).
   --no-compress                       Alias for --codec none.
   --no-dashboard | --slim-dashboard   Omit the dashboard or its CPU summary rows.
+  --window <start>:<end>               On build, keep detail in this cycle range (repeatable).
+  --auto-windows                       On build, keep detail in the digest's selected windows.
+  --no-scopes                          On build, omit scope instance and butterfly tables.
   --no-digest, --page-merge <n>, --row-cap <n>   Build options (default row cap: 0).
   --format text|json                   Output format (default: text).
 
@@ -254,6 +257,8 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
         gpu_frame: None,
     };
     let mut target = None;
+    let mut build_windows = Vec::new();
+    let mut auto_windows = false;
     let (mut start_cycle, mut end_cycle, mut start_ms, mut end_ms) = (None, None, None, None);
     let (mut gpu_start, mut gpu_end) = (None, None);
     let mut index = 1;
@@ -292,6 +297,8 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "--no-dashboard" => options.build.embed_dashboard = false,
             "--slim-dashboard" => options.build.slim_dashboard = true,
             "--no-digest" => options.build.embed_digest = false,
+            "--auto-windows" if subcommand == Subcommand::Build => auto_windows = true,
+            "--no-scopes" if subcommand == Subcommand::Build => options.build.embed_scopes = false,
             "--page-merge" => {
                 options.build.page_merge = number::<usize>(&take(&mut index)?, flag)?.clamp(1, 16);
             }
@@ -321,8 +328,16 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
                 let (start, end) = window.split_once(':').ok_or_else(|| {
                     format!("--window expects <start>:<end> cycles, got {window:?}")
                 })?;
-                start_cycle = Some(number(start, flag)?);
-                end_cycle = Some(number(end, flag)?);
+                let (start, end) = (number(start, flag)?, number(end, flag)?);
+                if subcommand == Subcommand::Build {
+                    if start >= end {
+                        return Err("--window start must precede its end".into());
+                    }
+                    build_windows.push(CycleRange::new(start, end));
+                } else {
+                    start_cycle = Some(start);
+                    end_cycle = Some(end);
+                }
             }
             "--start-ms" => start_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
             "--end-ms" => end_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
@@ -368,6 +383,17 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
     }
     options.target =
         target.ok_or_else(|| "utrace index requires a trace or index path".to_owned())?;
+    if auto_windows {
+        if !build_windows.is_empty() {
+            return Err("--auto-windows and --window cannot be combined".into());
+        }
+        if !options.build.embed_digest {
+            return Err("--auto-windows requires a digest; remove --no-digest".into());
+        }
+        options.build.windows = WindowSelection::AutoDigest;
+    } else if !build_windows.is_empty() {
+        options.build.windows = WindowSelection::Explicit(build_windows);
+    }
     match (start_cycle, end_cycle, start_ms, end_ms) {
         (None, None, None, None) => {}
         (Some(start), Some(end), None, None) => options.range = Some(RangeArg::Cycles(start, end)),
@@ -577,7 +603,7 @@ fn open_target(options: &IndexOptions) -> Result<Opened, Failure> {
         target,
         &LocateOptions {
             source_check: options.source_check.unwrap_or(SourceCheckMode::Sampled),
-            build: options.build,
+            build: options.build.clone(),
             cache_dir: None,
         },
         |reason, path| {
@@ -1260,6 +1286,12 @@ fn text_info(out: &mut String, manifest: &Manifest) {
         manifest.entry_count,
         manifest.threads.len()
     );
+    if !manifest.kept_windows.is_empty() {
+        let _ = writeln!(out, "kept_windows (cycles):");
+        for window in &manifest.kept_windows {
+            let _ = writeln!(out, "  [{}..{})", window.start_cycle, window.end_cycle);
+        }
+    }
     let _ = writeln!(out, "sections:");
     for section in &manifest.sections {
         let _ = writeln!(
@@ -1328,7 +1360,7 @@ fn build(options: &IndexOptions) -> Result<String, Failure> {
         .clone()
         .unwrap_or_else(|| default_index_path(&options.target));
     let started = Instant::now();
-    let report = build_index(&options.target, &output, options.build)?;
+    let report = build_index(&options.target, &output, options.build.clone())?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     match options.format {
         OutputFormat::Json => {
@@ -1402,7 +1434,7 @@ fn verify(options: &IndexOptions) -> Result<String, Failure> {
         &VerifyOptions {
             scopes: options.scopes.clone(),
             max_frames: options.max_frames,
-            build: Some(options.build),
+            build: Some(options.build.clone()),
         },
     )?;
     let rendered = match options.format {

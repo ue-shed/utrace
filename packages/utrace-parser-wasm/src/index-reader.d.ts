@@ -101,6 +101,8 @@ export type IndexManifest = {
   cycle_frequency?: number;
   begin_cycle?: number;
   end_cycle?: number;
+  /** Half-open detail windows. An empty array means full capture. */
+  kept_windows: CycleRange[];
   begin_count: number;
   completed_scope_count: number;
   dashboard_interval_count: number;

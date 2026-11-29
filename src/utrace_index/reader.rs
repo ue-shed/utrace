@@ -622,9 +622,21 @@ impl<S: RangeSource> TraceIndex<S> {
         {
             return Ok(first..first);
         }
-        let begin = pages
+        let mut begin = pages
             .partition_point(|page| page.begin_cycle <= start_cycle)
             .saturating_sub(1);
+        // A page ending before the range is needed only to carry open scopes
+        // forward. The next checkpoint tells us when the gap has no live scopes.
+        if pages[begin].end_cycle < start_cycle
+            && pages
+                .get(begin + 1)
+                .is_some_and(|next| next.stack_depth == 0)
+        {
+            begin += 1;
+            if pages[begin].begin_cycle > end_cycle {
+                return Ok(first + begin..first + begin);
+            }
+        }
         let end = pages[begin..]
             .iter()
             .position(|page| page.begin_cycle > end_cycle)

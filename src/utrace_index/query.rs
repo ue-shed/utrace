@@ -452,6 +452,15 @@ impl<S: RangeSource> TraceIndex<S> {
         &self,
         selector: &ScopeSelector,
     ) -> Result<ResolvedScope, IndexError> {
+        if self
+            .manifest()
+            .section(SectionKind::ScopeDirectory)
+            .is_none()
+        {
+            return Err(IndexError::NotFound(
+                "index was built without scope tables (--no-scopes)".into(),
+            ));
+        }
         let catalog = self.catalog()?;
         let mut spec_ids = match selector {
             ScopeSelector::SpecId(id) => vec![*id],

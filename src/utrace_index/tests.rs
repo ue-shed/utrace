@@ -123,6 +123,326 @@ fn open(bytes: &[u8]) -> Index<'_> {
     TraceIndex::open(CountingSource::new(MemorySource(bytes))).unwrap()
 }
 
+fn assert_window_parity(full: &Index<'_>, windowed: &Index<'_>) {
+    assert!(!windowed.manifest().kept_windows.is_empty());
+    let ranges = windowed.manifest().kept_windows.iter().flat_map(|&window| {
+        let inner = (window.end_cycle - window.start_cycle > 2)
+            .then(|| CycleRange::new(window.start_cycle + 1, window.end_cycle - 1));
+        std::iter::once(window).chain(inner)
+    });
+    for range in ranges {
+        for thread_id in
+            std::iter::once(None).chain(full.threads().iter().map(|thread| Some(thread.thread_id)))
+        {
+            for (limit, search) in [(1, None), (100, None), (100, Some("keep".to_owned()))] {
+                let query = IntervalQuery {
+                    range: Some(range),
+                    thread_id,
+                    search: search.clone(),
+                    limit,
+                    ..IntervalQuery::default()
+                };
+                assert_eq!(
+                    full.intervals(&query).unwrap(),
+                    windowed.intervals(&query).unwrap(),
+                    "{query:?}"
+                );
+                assert_eq!(
+                    full.overview(&query).unwrap().timeline,
+                    windowed.overview(&query).unwrap().timeline,
+                    "{query:?}"
+                );
+                let timers = CpuTimerStatsQuery {
+                    start_cycle: Some(range.start_cycle),
+                    end_cycle: Some(range.end_cycle),
+                    thread_id,
+                    search,
+                    limit: Some(limit),
+                    group_by: TimerGrouping::Identity,
+                };
+                assert_eq!(
+                    full.timer_stats(&timers).unwrap(),
+                    windowed.timer_stats(&timers).unwrap(),
+                    "{timers:?}"
+                );
+            }
+            if let Some(thread_id) = thread_id {
+                let tree = CallTreeQuery {
+                    range,
+                    thread_id,
+                    max_depth: 8,
+                    max_children: 8,
+                    max_nodes: 100,
+                };
+                assert_eq!(
+                    full.call_tree(&tree).unwrap(),
+                    windowed.call_tree(&tree).unwrap(),
+                    "{tree:?}"
+                );
+            }
+        }
+        assert_eq!(
+            full.logs(Some(range), 100).unwrap(),
+            windowed.logs(Some(range), 100).unwrap()
+        );
+    }
+}
+
+#[test]
+fn explicit_windows_prune_catalogs_and_keep_balanced_queries() {
+    use crate::utrace::LogVerbosity;
+    use crate::utrace_progress::ProgressiveFrameTiming;
+
+    let timeline = index_from_events_with_metadata(
+        &[
+            (1, "Parent"),
+            (2, "Render"),
+            (3, "Dropped"),
+            (4, "GPU only"),
+            (5, "Unused"),
+            (6, "Open"),
+        ],
+        &[
+            (21, 2, Some("kept rendered name")),
+            (22, 3, Some("in the gap")),
+            (23, 5, Some("never referenced")),
+        ],
+        &[
+            (2, 1, Some(CpuTimerRef::Spec(1))),
+            (2, 8, Some(CpuTimerRef::Metadata(21))),
+            (2, 12, None),
+            (2, 14, Some(CpuTimerRef::Spec(2))),
+            (2, 20, None),
+            (2, 20, Some(CpuTimerRef::Metadata(22))),
+            (2, 21, None),
+            (2, 30_000, Some(CpuTimerRef::Spec(3))),
+            (2, 30_001, None),
+            (2, 49_999, Some(CpuTimerRef::Metadata(21))),
+            (2, 50_000, None),
+            (2, 50_000, Some(CpuTimerRef::Metadata(21))),
+            (2, 50_100, None),
+            (2, 50_101, Some(CpuTimerRef::Spec(2))),
+            (2, 50_101, None),
+            (2, 70_000, None),
+            (3, 900, Some(CpuTimerRef::Spec(3))),
+            (3, 901, None),
+            (7, 5, Some(CpuTimerRef::Spec(6))),
+        ],
+        b"window test",
+    );
+    let annotations = TimestampedAnnotations {
+        bookmarks: vec![(30_000, "in the gap".into())],
+        bookmarks_dropped: 0,
+        log_messages: vec![
+            (10, 50, "kept at start".into()),
+            (20, 40, "excluded at end".into()),
+            (51_000, 50, "also kept".into()),
+        ],
+        log_messages_dropped: 0,
+        log_points: [(30, "Unused"), (40, "Gap"), (50, "Kept")]
+            .map(|(id, name)| (id, name.to_owned(), LogVerbosity::Warning, "%s".to_owned()))
+            .to_vec(),
+    };
+    let mut builder = GpuTimelineIndexBuilder::new(1_000_000).capturing_all(true);
+    for (name, start, frame, spec_id) in [
+        ("drop", 30_000, Some(8), Some(5)),
+        ("timestamp overlap", 15, None, Some(4)),
+        ("frame overlap", 100_000, Some(7), None),
+    ] {
+        builder.record(
+            GpuTimelineIntervalView {
+                queue_id: 0,
+                kind: GpuTimelineIntervalKind::Work,
+                spec_id,
+                name,
+                start_timestamp: start,
+                end_timestamp: start + 2,
+                duration: 2,
+            },
+            frame,
+        );
+    }
+    let gpu = builder.finish();
+    let frames = [(7, 5, 15), (8, 30_000, 40_000)].map(|(frame_number, begin_cycle, end_cycle)| {
+        ProgressiveFrameTiming {
+            frame_number,
+            frame_type: 0,
+            begin_cycle,
+            end_cycle,
+            duration_cycles: end_cycle - begin_cycle,
+            duration_seconds: None,
+            gpu_submitted_work_count: 0,
+            gpu_submitted_work_cycles: 0,
+        }
+    });
+    let input = WriteInput {
+        source: &SourceRecord {
+            name: "sparse.utrace".into(),
+            bytes: 11,
+            fingerprint: 0,
+            sample_hash: 0,
+        },
+        timeline: &timeline,
+        thread_names: [(2, "GameThread")].into_iter().collect(),
+        frames: &frames,
+        annotations: &annotations,
+        dashboard_interval_count: timeline.info().indexed_interval_count,
+        gpu: Some(&gpu),
+        digest: None,
+        dashboard: None,
+        inventory: None,
+    };
+    let mut full_bytes = Vec::new();
+    let mut windowed_bytes = Vec::new();
+    let mut lean_bytes = Vec::new();
+    let options = BuildOptions {
+        windows: WindowSelection::Explicit(vec![
+            CycleRange::new(50_000, 51_001),
+            CycleRange::new(16, 20),
+            CycleRange::new(10, 16),
+            CycleRange::new(12, 17),
+        ]),
+        page_merge: 8,
+        ..BuildOptions::default()
+    };
+    write_index(&input, BuildOptions::default(), &mut full_bytes).unwrap();
+    write_index(&input, options.clone(), &mut windowed_bytes).unwrap();
+    write_index(
+        &input,
+        BuildOptions {
+            embed_scopes: false,
+            ..options
+        },
+        &mut lean_bytes,
+    )
+    .unwrap();
+    let full = open(&full_bytes);
+    let windowed = open(&windowed_bytes);
+    let lean = open(&lean_bytes);
+    let count = |index: &Index<'_>, kind| index.manifest().section(kind).unwrap().item_count;
+    assert_eq!(count(&full, SectionKind::LogPoints), 2);
+    assert_eq!(count(&full, SectionKind::SpecCatalog), 6);
+    assert_eq!(
+        windowed.manifest().kept_windows,
+        [CycleRange::new(10, 20), CycleRange::new(50_000, 51_001)]
+    );
+    assert_eq!(
+        windowed
+            .catalog()
+            .unwrap()
+            .spec_names()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [1, 2, 4, 6]
+    );
+    assert_eq!(
+        windowed
+            .rendered_names([21, 22, 23])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [(21, "kept rendered name".to_owned())]
+    );
+    assert_eq!(count(&windowed, SectionKind::LogPoints), 1);
+    assert_eq!(count(&windowed, SectionKind::LogMessages), 2);
+    assert_eq!(count(&windowed, SectionKind::GpuNames), 2);
+    let gpu = windowed
+        .gpu_intervals(&GpuQuery {
+            limit: 10,
+            ..GpuQuery::default()
+        })
+        .unwrap();
+    assert_eq!(
+        gpu.intervals
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["timestamp overlap", "frame overlap"]
+    );
+    assert_eq!(windowed.gpu_frame(7, 10).unwrap().interval_count, 1);
+    assert_eq!(windowed.gpu_frame(8, 10).unwrap().interval_count, 0);
+    assert_eq!(windowed.frames().unwrap(), full.frames().unwrap());
+    assert_eq!(
+        windowed.bookmarks(None, 100).unwrap(),
+        full.bookmarks(None, 100).unwrap()
+    );
+    assert!(
+        windowed
+            .directory()
+            .unwrap()
+            .iter()
+            .all(|page| { !(page.begin_cycle < 20 && page.end_cycle >= 50_000) })
+    );
+    assert_window_parity(&full, &windowed);
+    assert_window_parity(&full, &lean);
+    for kind in [
+        SectionKind::ScopeBlobs,
+        SectionKind::ScopeDirectory,
+        SectionKind::PostingsDirectory,
+        SectionKind::PostingsData,
+    ] {
+        assert!(lean.manifest().section(kind).is_none());
+    }
+    let scope = ScopeSelector::SpecId(2);
+    let instances = InstanceQuery {
+        scope: scope.clone(),
+        range: None,
+        thread_id: None,
+        limit: 10,
+        max_ancestors: 0,
+    };
+    let butterfly = ButterflyQuery {
+        scope,
+        range: None,
+        thread_id: None,
+        limit: 10,
+    };
+    let err = "index was built without scope tables (--no-scopes)";
+    assert!(matches!(lean.instances(&instances), Err(IndexError::NotFound(text)) if text == err));
+    assert!(matches!(lean.butterfly(&butterfly), Err(IndexError::NotFound(text)) if text == err));
+    assert!(windowed.instances(&instances).unwrap().instance_count > 0);
+}
+
+#[test]
+fn pages_split_at_idle_gaps_with_or_without_merging() {
+    let mut events = vec![(2, 0, Some(CpuTimerRef::Spec(1)))];
+    for base in [0, 4_700, 15_000] {
+        for offset in 1..=3_000 {
+            events.push((2, base + offset, Some(CpuTimerRef::Spec(2))));
+            events.push((2, base + offset, None));
+        }
+    }
+    events.push((2, 18_005, None));
+    let timeline = index_from_events(&[(1, "Parent"), (2, "Child")], &events, b"presliced");
+    for page_merge in [1, 8] {
+        let bytes = write_with(
+            &timeline,
+            BuildOptions {
+                page_merge,
+                ..BuildOptions::default()
+            },
+            None,
+        );
+        let index = open(&bytes);
+        let pages = index.directory().unwrap();
+        assert!(pages.len() >= 3);
+        for page in pages {
+            assert!(page.end_cycle - page.begin_cycle < 5_000);
+            assert!(!(page.begin_cycle <= 3_000 && page.end_cycle >= 4_701));
+            assert!(!(page.begin_cycle <= 7_700 && page.end_cycle >= 15_001));
+        }
+        assert_eq!(disk_intervals(&index), memory_intervals(&timeline));
+        assert_queries_match(
+            &timeline,
+            &index,
+            &[
+                CycleRange::new(2_999, 3_700),
+                CycleRange::new(8_500, 11_000),
+            ],
+        );
+    }
+}
+
 /// Every interval of every thread, walked from index pages.
 fn disk_intervals<S: RangeSource>(
     index: &TraceIndex<S>,
@@ -1274,18 +1594,37 @@ fn file_provided_counts_are_bounded_before_allocation() {
         sections: Vec::new(),
         threads: Vec::new(),
         levels: Vec::new(),
+        kept_windows: Vec::new(),
     };
     let bytes = encode_manifest(&manifest);
     assert_eq!(decode_manifest(&bytes, 1_000).unwrap(), manifest);
     let len = bytes.len();
-    // Section, thread and level counts are the last three u32 fields.
+    assert_eq!(decode_manifest(&bytes[..len - 4], 1_000).unwrap(), manifest);
+    let mut windowed = manifest.clone();
+    windowed.kept_windows = vec![CycleRange::new(10, 20), CycleRange::new(20, 30)];
+    assert_eq!(
+        decode_manifest(&encode_manifest(&windowed), 1_000).unwrap(),
+        windowed
+    );
+    for windows in [
+        vec![CycleRange::new(20, 20)],
+        vec![CycleRange::new(20, 10)],
+        vec![CycleRange::new(10, 20), CycleRange::new(19, 30)],
+        vec![CycleRange::new(30, 40), CycleRange::new(10, 20)],
+    ] {
+        windowed.kept_windows = windows;
+        assert!(decode_manifest(&encode_manifest(&windowed), 1_000).is_err());
+    }
+    // Section, thread, level and window counts are the last four u32 fields.
     for (field, value) in [
+        (len - 16, u32::MAX),
+        (len - 16, 1_000),
+        (len - 12, 60_000),
         (len - 12, u32::MAX),
-        (len - 12, 1_000),
-        (len - 8, 60_000),
-        (len - 8, u32::MAX),
-        (len - 4, 17),
-        (len - 4, 3),
+        (len - 8, 17),
+        (len - 8, 3),
+        (len - 4, 4_097),
+        (len - 4, 1),
     ] {
         let mut patched = bytes.clone();
         patched[field..field + 4].copy_from_slice(&value.to_le_bytes());
@@ -1683,6 +2022,71 @@ fn synthetic_run_trace() -> Vec<u8> {
         cycle = end + 20;
     }
     trace.build()
+}
+
+#[test]
+fn auto_windows_preserve_full_capture_summaries_and_window_queries() {
+    let dir = temp_dir("auto-windows");
+    let trace = dir.join("synthetic-run.utrace");
+    std::fs::write(&trace, synthetic_run_trace()).unwrap();
+    let mut decoded = super::build::decode_trace(&trace, true).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = BuildOptions {
+        windows: WindowSelection::AutoDigest,
+        slim_dashboard: true,
+        ..BuildOptions::default()
+    };
+    let mut full = Vec::new();
+    let mut windowed = Vec::new();
+    write_index(
+        &decoded.write_input(),
+        BuildOptions {
+            windows: WindowSelection::All,
+            ..options.clone()
+        },
+        &mut full,
+    )
+    .unwrap();
+    write_index(&decoded.write_input(), options.clone(), &mut windowed).unwrap();
+    let full = open(&full);
+    let windowed = open(&windowed);
+    assert!(windowed.manifest().kept_windows.len() > 1);
+    assert_eq!(
+        windowed.manifest().kept_windows,
+        decoded
+            .digest
+            .as_ref()
+            .unwrap()
+            .windows
+            .iter()
+            .map(|window| CycleRange::new(window.start_cycle, window.end_cycle))
+            .collect::<Vec<_>>(),
+    );
+    assert!(windowed.manifest().entry_count < full.manifest().entry_count);
+    assert_eq!(windowed.frames().unwrap(), full.frames().unwrap());
+    for section in [
+        SectionKind::Digest,
+        SectionKind::Dashboard,
+        SectionKind::Inventory,
+    ] {
+        let expected = full.json_section(section).unwrap();
+        assert!(expected.is_some());
+        assert_eq!(windowed.json_section(section).unwrap(), expected);
+    }
+    assert_window_parity(&full, &windowed);
+    assert!(matches!(
+        write_index(
+            &decoded.write_input(),
+            BuildOptions { embed_digest: false, ..options.clone() },
+            io::sink()
+        ),
+        Err(IndexError::InvalidQuery(message)) if message.contains("--no-digest")
+    ));
+    decoded.digest.as_mut().unwrap().windows.clear();
+    assert!(matches!(
+        write_index(&decoded.write_input(), options, io::sink()),
+        Err(IndexError::InvalidQuery(message)) if message.contains("selected no windows")
+    ));
 }
 
 /// The web end-to-end tests read this index by HTTP range requests and as a

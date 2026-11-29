@@ -13,11 +13,13 @@ use serde::Serialize;
 use super::IndexError;
 use super::format::{
     BlobRef, Codec, DirectoryEntry, FORMAT_VERSION, LevelEntry, MAX_BLOB_RAW_BYTES,
-    MAX_MANIFEST_BYTES, MAX_SECTION_RAW_BYTES, Manifest, PutLe, SAMPLE_WINDOW_BYTES,
-    SAMPLE_WINDOWS, SectionEntry, SectionKind, SourceRecord, ThreadEntry, checksum, compress,
-    encode_directory_entry, encode_header, encode_manifest_region, encode_trailer, try_compress,
+    MAX_KEPT_WINDOWS, MAX_MANIFEST_BYTES, MAX_SECTION_RAW_BYTES, Manifest, PutLe,
+    SAMPLE_WINDOW_BYTES, SAMPLE_WINDOWS, SectionEntry, SectionKind, SourceRecord, ThreadEntry,
+    checksum, compress, encode_directory_entry, encode_header, encode_manifest_region,
+    encode_trailer, try_compress,
 };
 use super::gpu::{GPU_PAGE_ROWS, encode_gpu_page};
+use super::model::CycleRange;
 use super::parallel;
 use super::source::{FileSource, RangeSource};
 use crate::utrace::{
@@ -29,10 +31,9 @@ use crate::utrace_digest::{
     timestamped_annotations,
 };
 use crate::utrace_monotonic_timeline::CpuTimerRef;
-use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
     PAGE_FORMAT_VERSION, Resolver, ScopeVisitor, WalkFrame, encode_page_body, for_each_page_timer,
-    merge_pages, page_facts, timer_tag, walk_thread,
+    page_facts, prepare_pages, timer_tag, walk_thread,
 };
 pub(crate) use crate::utrace_monotonic_timeline::{
     apply_zigzag_delta as unzigzag, zigzag_delta as zigzag,
@@ -57,7 +58,17 @@ const SCOPE_BLOCK_BYTES: usize = 128 * 1024;
 /// Pages compressed together before writing, bounding build memory.
 const PAGE_BATCH: usize = 512;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Which cycle ranges retain timeline detail.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum WindowSelection {
+    #[default]
+    All,
+    Explicit(Vec<CycleRange>),
+    AutoDigest,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildOptions {
     /// Codec for pages and sections when compression makes them smaller.
     pub codec: Codec,
@@ -71,6 +82,10 @@ pub struct BuildOptions {
     pub embed_dashboard: bool,
     /// Keep the dashboard shape but leave the three CPU summary arrays empty.
     pub slim_dashboard: bool,
+    /// Windows that retain timeline detail.
+    pub windows: WindowSelection,
+    /// Store the tables used by scope instance and butterfly queries.
+    pub embed_scopes: bool,
 }
 
 impl Default for BuildOptions {
@@ -82,6 +97,8 @@ impl Default for BuildOptions {
             embed_digest: true,
             embed_dashboard: true,
             slim_dashboard: false,
+            windows: WindowSelection::All,
+            embed_scopes: true,
         }
     }
 }
@@ -227,6 +244,11 @@ pub fn build_index(
     output: &Path,
     options: BuildOptions,
 ) -> Result<BuildReport, IndexError> {
+    if options.windows == WindowSelection::AutoDigest && !options.embed_digest {
+        return Err(IndexError::InvalidQuery(
+            "--auto-windows requires a digest; remove --no-digest".into(),
+        ));
+    }
     let decoded = decode_trace(trace, options.embed_digest)?;
     let mut report = write_index_file(&decoded.write_input(), options, output)?;
     report.decode_ms = decoded.decode_ms;
@@ -301,6 +323,60 @@ impl Decoded {
             inventory: Some(&self.inventory),
         }
     }
+}
+
+fn kept_windows(
+    options: &BuildOptions,
+    digest: Option<&Result<TraceDigest, String>>,
+) -> Result<Vec<CycleRange>, IndexError> {
+    let mut windows = match &options.windows {
+        WindowSelection::All => return Ok(Vec::new()),
+        WindowSelection::Explicit(windows) => windows.clone(),
+        WindowSelection::AutoDigest => {
+            if !options.embed_digest {
+                return Err(IndexError::InvalidQuery(
+                    "--auto-windows requires a digest; remove --no-digest".into(),
+                ));
+            }
+            let digest = digest
+                .ok_or_else(|| IndexError::InvalidQuery("no digest for --auto-windows".into()))?
+                .as_ref()
+                .map_err(|error| {
+                    IndexError::InvalidQuery(format!("cannot select digest windows: {error}"))
+                })?;
+            digest
+                .windows
+                .iter()
+                .map(|row| CycleRange::new(row.start_cycle, row.end_cycle))
+                .collect()
+        }
+    };
+    if windows.is_empty() {
+        return Err(IndexError::InvalidQuery(match options.windows {
+            WindowSelection::AutoDigest => "the digest selected no windows".into(),
+            _ => "at least one window is required".into(),
+        }));
+    }
+    windows.sort_unstable_by_key(|range| (range.start_cycle, range.end_cycle));
+    let mut merged: Vec<CycleRange> = Vec::new();
+    for window in windows {
+        if window.start_cycle >= window.end_cycle {
+            return Err(IndexError::InvalidQuery(
+                "window start must precede its end".into(),
+            ));
+        }
+        if let Some(last) = merged.last_mut()
+            && window.start_cycle <= last.end_cycle
+        {
+            last.end_cycle = last.end_cycle.max(window.end_cycle);
+        } else {
+            if merged.len() >= MAX_KEPT_WINDOWS as usize {
+                return Err(IndexError::ResourceLimit("too many kept windows".into()));
+            }
+            merged.push(window);
+        }
+    }
+    Ok(merged)
 }
 
 struct Positioned<W> {
@@ -636,6 +712,7 @@ struct Analyzer<'a> {
     thread_id: u16,
     resolver: &'a Resolver,
     row_specs: &'a FxHashSet<u32>,
+    embed_scopes: bool,
     /// Collect level rows at least this long (second pass); histogram only
     /// when `None`.
     level_floor: Option<u64>,
@@ -678,6 +755,9 @@ impl ScopeVisitor for Analyzer<'_> {
         if terminated {
             self.out.histogram[bucket_of(duration)] += 1;
         }
+        if !self.embed_scopes {
+            return;
+        }
         let parent = self.stack.last().map(|(parent, _)| *parent);
         let facts = InstanceFacts {
             thread_id: self.thread_id,
@@ -700,6 +780,14 @@ impl ScopeVisitor for Analyzer<'_> {
     }
 }
 
+#[derive(Default)]
+struct PageUsage {
+    begin_counts: FxHashMap<u32, u64>,
+    specs: FxHashSet<u32>,
+    metadata: FxHashSet<u32>,
+    posting_specs: Vec<Vec<u32>>,
+}
+
 /// Serialize a decoded trace. Pages stream straight to `out`.
 pub(crate) fn write_index<W: Write>(
     input: &WriteInput<'_>,
@@ -710,41 +798,54 @@ pub(crate) fn write_index<W: Write>(
     let workers = parallel::workers();
     let export = input.timeline.export();
     let info = export.info();
+    let kept_windows = kept_windows(&options, input.digest)?;
     let end_cycle = info.end_cycle.unwrap_or(0);
     let codec = options.codec;
     let resolver = Resolver::from_pairs(export.metadata().map(|(id, spec, _)| (id, spec)));
-    let merged;
     let threads = export.threads();
-    let thread_pages: Vec<&[Page]> = if options.page_merge > 1 {
-        merged = parallel::map(&threads, workers, |thread| {
-            merge_pages(thread.pages, options.page_merge)
-        });
-        merged.iter().map(Vec::as_slice).collect()
-    } else {
-        threads.iter().map(|thread| thread.pages).collect()
-    };
+    let thread_pages = parallel::map(&threads, workers, |thread| {
+        prepare_pages(
+            thread.pages,
+            options.page_merge,
+            &kept_windows,
+            info.cycle_frequency,
+        )
+    });
     let thread_indices = (0..threads.len()).collect::<Vec<_>>();
 
     // Collect begin counts and each page's distinct specs in one timer-column pass.
-    let page_specs = parallel::map(&thread_indices, workers, |&index| {
-        let mut counts = FxHashMap::<u32, u64>::default();
-        let mut pages = Vec::with_capacity(thread_pages[index].len());
-        let mut specs = FxHashSet::default();
-        for page in thread_pages[index] {
+    let page_usage = parallel::map(&thread_pages, workers, |pages| {
+        let mut usage = PageUsage::default();
+        let mut page_specs = FxHashSet::default();
+        for page in pages {
             for_each_page_timer(page, |timer, began| {
                 let spec = resolver.resolve(timer);
-                specs.insert(spec);
-                if began {
-                    *counts.entry(spec).or_default() += 1;
+                if let CpuTimerRef::Metadata(id) = timer {
+                    usage.metadata.insert(id);
+                }
+                if options.embed_scopes {
+                    page_specs.insert(spec);
+                    if began {
+                        *usage.begin_counts.entry(spec).or_default() += 1;
+                    }
+                } else {
+                    usage.specs.insert(spec);
                 }
             });
-            pages.push(specs.drain().collect::<Vec<_>>());
+            if options.embed_scopes {
+                usage.specs.extend(page_specs.iter().copied());
+                usage.posting_specs.push(page_specs.drain().collect());
+            }
         }
-        (counts, pages)
+        usage
     });
     let mut begin_counts = FxHashMap::<u32, u64>::default();
-    for (counts, _) in &page_specs {
-        for (spec, count) in counts {
+    let mut used_specs = FxHashSet::default();
+    let mut used_metadata = FxHashSet::default();
+    for usage in &page_usage {
+        used_specs.extend(usage.specs.iter().copied());
+        used_metadata.extend(usage.metadata.iter().copied());
+        for (spec, count) in &usage.begin_counts {
             *begin_counts.entry(*spec).or_default() += count;
         }
     }
@@ -760,6 +861,7 @@ pub(crate) fn write_index<W: Write>(
             thread_id: threads[index].thread_id,
             resolver: &resolver,
             row_specs: &row_specs,
+            embed_scopes: options.embed_scopes,
             level_floor: None,
             stack: Vec::new(),
             out: ThreadAnalysis {
@@ -767,7 +869,7 @@ pub(crate) fn write_index<W: Write>(
                 ..ThreadAnalysis::default()
             },
         };
-        walk_thread(thread_pages[index], end_cycle, &mut analyzer);
+        walk_thread(&thread_pages[index], end_cycle, &mut analyzer);
         analyzer.out
     });
     let mut stats = FxHashMap::<u32, SpecStats>::default();
@@ -817,11 +919,12 @@ pub(crate) fn write_index<W: Write>(
                     thread_id: threads[index].thread_id,
                     resolver: &resolver,
                     row_specs: &row_specs,
+                    embed_scopes: false,
                     level_floor: Some(floor),
                     stack: Vec::new(),
                     out: ThreadAnalysis::default(),
                 };
-                walk_thread(thread_pages[index], end_cycle, &mut analyzer);
+                walk_thread(&thread_pages[index], end_cycle, &mut analyzer);
                 analyzer.out.level_rows
             });
             let mut rows = collected.into_iter().flatten().collect::<Vec<_>>();
@@ -849,7 +952,7 @@ pub(crate) fn write_index<W: Write>(
     for (index, thread) in threads.iter().enumerate() {
         let first_page = u32::try_from(directory.len())
             .map_err(|_| IndexError::ResourceLimit("index exceeds u32::MAX pages".into()))?;
-        let pages = thread_pages[index];
+        let pages = &thread_pages[index];
         for batch in pages.chunks(PAGE_BATCH) {
             let encoded = parallel::map(batch, workers, |page| {
                 let facts = page_facts(page)?;
@@ -887,7 +990,10 @@ pub(crate) fn write_index<W: Write>(
                 .iter()
                 .map(|page| u64::from(page.begin_count))
                 .sum(),
-            completed_scope_count: thread.completed_scope_count,
+            completed_scope_count: thread_directory
+                .iter()
+                .map(|page| u64::from(page.entry_count - page.begin_count))
+                .sum(),
             begin_cycle: thread_directory.first().map_or(0, |page| page.begin_cycle),
             end_cycle: thread_directory.last().map_or(0, |page| page.end_cycle),
         });
@@ -932,6 +1038,9 @@ pub(crate) fn write_index<W: Write>(
         Ok(())
     };
     for (id, spec, rendered) in export.metadata() {
+        if !used_metadata.contains(&id) {
+            continue;
+        }
         if block_rows == 0 {
             block_first = id;
             previous_id = id;
@@ -1031,13 +1140,15 @@ pub(crate) fn write_index<W: Write>(
             }
         }
     }
-    sections.push(out.region(SectionKind::ScopeBlobs, scope_start, scope_block_count));
-    sizes.push(SectionSize {
-        name: "ScopeBlobs".into(),
-        stored_bytes: out.position - scope_start,
-        raw_bytes: scope_raw,
-        items: scope_block_count,
-    });
+    if options.embed_scopes {
+        sections.push(out.region(SectionKind::ScopeBlobs, scope_start, scope_block_count));
+        sizes.push(SectionSize {
+            name: "ScopeBlobs".into(),
+            stored_bytes: out.position - scope_start,
+            raw_bytes: scope_raw,
+            items: scope_block_count,
+        });
+    }
     drop(scopes);
 
     // Overview level chunks.
@@ -1099,22 +1210,42 @@ pub(crate) fn write_index<W: Write>(
     let mut gpu_frames = Vec::new();
     let mut gpu_names = Vec::new();
     let mut gpu_interval_count = 0_u64;
-    let gpu_name_count = input.gpu.map_or(0, |gpu| gpu.captured().0.len() as u64);
+    let mut gpu_name_count = 0_u64;
     let mut gpu_frame_count = 0_u64;
     let gpu_start = out.position;
     let mut gpu_raw = 0_u64;
     let mut gpu_page_count = 0_u64;
     if let Some(gpu) = input.gpu {
         let (names, captured) = gpu.captured();
-        gpu_interval_count = captured.len() as u64;
-        for name in names {
-            gpu_names.put_text(name);
-        }
+        let kept_frames = input
+            .frames
+            .iter()
+            .filter(|frame| {
+                CycleRange::any_overlap(&kept_windows, frame.begin_cycle, frame.end_cycle)
+            })
+            .filter_map(|frame| u32::try_from(frame.frame_number).ok())
+            .collect::<FxHashSet<_>>();
+        let mut name_ids = FxHashMap::default();
         let mut by_queue = FxHashMap::<u32, Vec<u32>>::default();
         // `(begin, end, page_end, count)` where `page_end` covers backward-timestamp
         // breadcrumbs (`start > end`) so page filtering never drops them.
         let mut frames = FxHashMap::<u32, (u64, u64, u64, u64)>::default();
         for (sequence, interval) in captured.iter().enumerate() {
+            if !kept_windows.is_empty()
+                && !interval
+                    .frame
+                    .is_some_and(|frame| kept_frames.contains(&frame))
+                && !CycleRange::any_overlap(
+                    &kept_windows,
+                    interval.start_timestamp.min(interval.end_timestamp),
+                    interval.start_timestamp.max(interval.end_timestamp),
+                )
+            {
+                continue;
+            }
+            gpu_interval_count += 1;
+            name_ids.entry(interval.name_id).or_insert(0);
+            used_specs.extend(interval.spec_id);
             let sequence = u32::try_from(sequence)
                 .map_err(|_| IndexError::ResourceLimit("too many GPU intervals".into()))?;
             by_queue
@@ -1131,6 +1262,14 @@ pub(crate) fn write_index<W: Write>(
                 entry.3 += 1;
             }
         }
+        // Preserve source name order and rewrite ids when encoding pages.
+        for (id, name) in names.iter().enumerate() {
+            if let Some(compact) = name_ids.get_mut(&(id as u32)) {
+                *compact = gpu_name_count as u32;
+                gpu_name_count += 1;
+                gpu_names.put_text(name);
+            }
+        }
         let mut queues = by_queue.into_iter().collect::<Vec<_>>();
         queues.sort_unstable_by_key(|(queue, _)| *queue);
         for (queue, mut sequences) in queues {
@@ -1138,7 +1277,7 @@ pub(crate) fn write_index<W: Write>(
                 (captured[*sequence as usize].start_timestamp, *sequence)
             });
             for page in sequences.chunks(GPU_PAGE_ROWS) {
-                let raw = encode_gpu_page(page, captured);
+                let raw = encode_gpu_page(page, captured, |id| name_ids[&id]);
                 let raw_len = raw.len();
                 let stored = compress(raw, codec)?;
                 let blob = out.blob(&stored, raw_len)?;
@@ -1184,6 +1323,9 @@ pub(crate) fn write_index<W: Write>(
     let mut spec_catalog = Vec::new();
     let mut spec_count = 0;
     for (id, name) in export.specs() {
+        if !used_specs.contains(&id) {
+            continue;
+        }
         spec_catalog.put_u32(id);
         spec_catalog.put_text(name);
         spec_count += 1;
@@ -1202,22 +1344,24 @@ pub(crate) fn write_index<W: Write>(
             },
             directory.len() as u64,
         ),
-        (
-            SectionKind::ScopeDirectory,
-            scope_directory,
-            scope_block_count,
-        ),
         (SectionKind::LevelDirectory, level_directory, chunk_count),
         (SectionKind::GpuNames, gpu_names, gpu_name_count),
         (SectionKind::GpuDirectory, gpu_directory, gpu_page_count),
         (SectionKind::GpuFrames, gpu_frames, gpu_frame_count),
     ];
+    if options.embed_scopes {
+        whole.push((
+            SectionKind::ScopeDirectory,
+            scope_directory,
+            scope_block_count,
+        ));
+    }
 
     // Postings for frequent specs only.
     let mut postings = FxHashMap::<u32, Vec<u32>>::default();
     let mut ordinal = 0_u32;
-    for (_, pages) in page_specs {
-        for specs in pages {
+    for usage in page_usage {
+        for specs in usage.posting_specs {
             for spec in specs {
                 if !row_specs.contains(&spec) {
                     postings.entry(spec).or_default().push(ordinal);
@@ -1245,11 +1389,13 @@ pub(crate) fn write_index<W: Write>(
         postings_directory.put_u32((postings_data.len() as u64 - offset) as u32);
         postings_directory.put_u64(begin_counts.get(spec).copied().unwrap_or(0));
     }
-    whole.push((
-        SectionKind::PostingsDirectory,
-        postings_directory,
-        posting_specs.len() as u64,
-    ));
+    if options.embed_scopes {
+        whole.push((
+            SectionKind::PostingsDirectory,
+            postings_directory,
+            posting_specs.len() as u64,
+        ));
+    }
 
     let mut frames = input.frames.to_vec();
     frames.sort_by_key(|frame| (frame.frame_type, frame.begin_cycle, frame.frame_number));
@@ -1279,7 +1425,21 @@ pub(crate) fn write_index<W: Write>(
     records.extend_from_slice(&text);
     whole.push((SectionKind::Bookmarks, records, bookmarks.len() as u64));
 
-    let mut points = annotations.log_points.iter().collect::<Vec<_>>();
+    let kept_messages = annotations.log_messages.iter().filter(|(cycle, ..)| {
+        kept_windows.is_empty()
+            || kept_windows
+                .get(kept_windows.partition_point(|window| window.end_cycle <= *cycle))
+                .is_some_and(|window| window.start_cycle <= *cycle)
+    });
+    let used_points = kept_messages
+        .clone()
+        .map(|(_, point, _)| *point)
+        .collect::<FxHashSet<_>>();
+    let mut points = annotations
+        .log_points
+        .iter()
+        .filter(|(point, ..)| used_points.contains(point))
+        .collect::<Vec<_>>();
     points.sort_by_key(|(point, ..)| *point);
     let point_index = points
         .iter()
@@ -1301,9 +1461,7 @@ pub(crate) fn write_index<W: Write>(
     }
     records.extend_from_slice(&text);
     whole.push((SectionKind::LogPoints, records, points.len() as u64));
-    let mut messages = annotations
-        .log_messages
-        .iter()
+    let mut messages = kept_messages
         .filter_map(|(cycle, point, message)| {
             point_index
                 .get(point)
@@ -1326,7 +1484,10 @@ pub(crate) fn write_index<W: Write>(
     let mut digest_error = None;
     if let Some(digest) = input.digest {
         match digest {
-            Ok(digest) => whole.push((SectionKind::Digest, json_bytes(digest)?, 1)),
+            Ok(digest) if options.embed_digest => {
+                whole.push((SectionKind::Digest, json_bytes(digest)?, 1));
+            }
+            Ok(_) => {}
             Err(error) => digest_error = Some(error.clone()),
         }
     }
@@ -1362,20 +1523,22 @@ pub(crate) fn write_index<W: Write>(
         sections.push(entry);
     }
     // Stored raw so a reader can fetch one spec's list with a range read.
-    let postings_entry = out.section(
-        SectionKind::PostingsData,
-        &postings_data,
-        postings_data.len(),
-        posting_specs.len() as u64,
-        Codec::Raw,
-    )?;
-    sizes.push(SectionSize {
-        name: "PostingsData".into(),
-        stored_bytes: postings_entry.stored_len,
-        raw_bytes: postings_entry.raw_len,
-        items: posting_specs.len() as u64,
-    });
-    sections.push(postings_entry);
+    if options.embed_scopes {
+        let postings_entry = out.section(
+            SectionKind::PostingsData,
+            &postings_data,
+            postings_data.len(),
+            posting_specs.len() as u64,
+            Codec::Raw,
+        )?;
+        sizes.push(SectionSize {
+            name: "PostingsData".into(),
+            stored_bytes: postings_entry.stored_len,
+            raw_bytes: postings_entry.raw_len,
+            items: posting_specs.len() as u64,
+        });
+        sections.push(postings_entry);
+    }
 
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
@@ -1396,6 +1559,7 @@ pub(crate) fn write_index<W: Write>(
         sections,
         threads: manifest_threads,
         levels,
+        kept_windows,
     };
     let manifest_offset = out.position;
     let manifest_region = encode_manifest_region(&manifest);

@@ -34,6 +34,13 @@ impl CycleRange {
         begin < self.end_cycle && end > self.start_cycle
     }
 
+    pub(crate) fn any_overlap(windows: &[Self], begin: u64, end: u64) -> bool {
+        let first = windows.partition_point(|window| window.end_cycle <= begin);
+        windows
+            .get(first)
+            .is_some_and(|window| window.overlaps(begin, end))
+    }
+
     pub(crate) fn clip(self, begin: u64, end: u64) -> u64 {
         end.min(self.end_cycle)
             .saturating_sub(begin.max(self.start_cycle))

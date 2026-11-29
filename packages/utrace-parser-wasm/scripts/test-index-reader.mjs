@@ -33,6 +33,7 @@ assert.ok(client instanceof UtraceIndexClient);
 try {
   const manifest = await client.manifest();
   assert.equal(manifest.format_version, 3);
+  assert.deepEqual(manifest.kept_windows, []);
   assert.equal(manifest.completed_scope_count, 3);
   assert.match(manifest.source_fingerprint, /^fnv1a64:[a-f0-9]{16}$/);
   const thread = manifest.threads.find((entry) => entry.name === "GameThread");

@@ -28,7 +28,8 @@ uasset utrace index digest|dashboard|inventory <target>
 uasset utrace index findings   <target>
 uasset utrace index build      <trace> [-o <index>] [--codec deflate|lz4|none]
                               [--no-dashboard|--slim-dashboard] [--no-digest]
-                              [--page-merge <n>] [--row-cap <n>]
+                              [--window <start>:<end> ... | --auto-windows]
+                              [--no-scopes] [--page-merge <n>] [--row-cap <n>]
 uasset utrace index verify     <trace> [--scope <name>]... [--max-frames <n>]
 ```
 
@@ -78,6 +79,29 @@ includes CPU summaries used by the web panels. `--slim-dashboard` leaves its
 omits the section and the capture panels backed by it. The index timeline,
 scope, and GPU queries remain available with either option.
 
+### Windowed indexes
+
+Pass repeatable `--window <start_cycle>:<end_cycle>` flags to keep detail in
+specific half-open cycle ranges. The builder sorts the windows and merges
+overlapping or touching ranges. `--auto-windows` takes the whole-capture
+digest's selected windows and requires a digest with at least one window.
+Use either explicit windows or digest selection for a build.
+
+`index info` reports `kept_windows`. An empty array means the index covers its
+entire source trace. A windowed build preserves whole-capture frames, digest,
+inventory, bookmarks, and any requested dashboard. It stores overlapping CPU
+scopes with their original enter and leave cycles, log messages inside the
+windows, and GPU intervals whose timestamps overlap a window or whose frame
+number matches an overlapping CPU frame. Interval, overview, timer, call-tree,
+and log queries have the same data within each retained window as a full
+build. The overview's source and optional approximate count depend on the
+stored page and level layout.
+
+`--no-scopes` saves space by omitting `ScopeBlobs`, `ScopeDirectory`,
+`PostingsDirectory`, and `PostingsData`. Instance and butterfly queries
+return `not_found` with a message identifying the missing scope tables.
+Timeline queries, including timer stats and call trees, still use CPU pages.
+
 ## Layout
 
 ```text
@@ -85,7 +109,7 @@ header    16 B   "UTRCIDX\0", format version u32 (3), flags u32
 regions   ...    CPU pages; metadata blocks; scope blocks; overview chunks; GPU pages
 sections  ...    catalogs, directories and tables, each read whole
 manifest  ...    checksum u64, then source identity, timeline facts, section
-                 table, thread table, overview levels
+                 table, thread table, overview levels, kept windows
 trailer   32 B   manifest offset u64, region length u32, flags u32,
                  format version u32, page layout version u32, "UTRCIDXE"
 ```
@@ -94,6 +118,11 @@ The trailer keeps the format version at the same distance from the end as
 versions 1 and 2 did, so old indexes are recognised without being parsed. Opening
 reads the trailer and the manifest: two requests, about 5 KB on real
 captures, and no section, blob or page.
+
+The optional trailing manifest table starts with a u32 window count followed
+by pairs of u64 start and end cycles. The reader accepts up to 4,096 sorted,
+disjoint, nonempty ranges. Earlier v3 indexes without the table decode with
+an empty `kept_windows` array.
 
 A 24-byte blob reference contains a u64 offset, u32 stored length, u32 raw
 length, and u64 checksum. Equal lengths indicate raw storage. A shorter
@@ -107,8 +136,10 @@ always changes it.
 ### CPU pages
 
 A page holds 8,192 enter/leave entries of one thread (the in-memory
-timeline's page; `--page-merge` stores 2 or 4 of them per page): a page
-version-3 page body. Its header contains the version byte, six u32 fields
+timeline's page by default), with `--page-merge` combining consecutive pages.
+Page cuts at window edges and at forward jumps of at least 1.5 seconds when the
+cycle frequency is available take precedence over merging. Each cut carries
+forward the live stack. The version-3 page header contains the version byte, six u32 fields
 (entry count, begin count, stack depth, cycle column byte length, timer
 palette count and metadata pair count), then a flags byte. The body stores
 the open stack at the page start, metadata-to-spec pairs, the begin bitmap,
@@ -130,9 +161,11 @@ order, so a time range maps to pages without scanning.
 
 ### Catalogs
 
-- `SpecCatalog`: every scope id and name, read with the page directory.
+- `SpecCatalog`: IDs and names referenced by stored CPU page entries, page
+  checkpoints, and GPU intervals, sorted by ID and read with the page directory.
 - `MetadataBlocks` (region) and `MetadataBlockIndex`: metadata id, scope id
-  and rendered name, in blocks of about 32 KB. A query reads only the blocks
+  and rendered name for metadata referenced by stored CPU pages, in blocks
+  of about 32 KB. A query reads only the blocks
   holding the metadata ids its result rows show, or, for a text search, the
   ids on the pages it loaded.
 
@@ -144,7 +177,7 @@ order, so a time range maps to pages without scanning.
   length, and scope payload.
 - Each scope payload holds its instance count, total and direct-children
   time, up to 32 longest instances, and its callers and callees (count and
-  time per edge) over the whole trace.
+  time per edge) over the stored CPU scopes.
 - A nonzero `--row-cap` stores every instance for scopes up to the cap.
   Instance rows store thread, begin, duration, depth, caller, children time,
   and flags, ordered by begin cycle, thread, and depth. When there are at
@@ -182,11 +215,11 @@ and text searches read the range's pages.
 
 - `Frames`: every frame (number, type, begin, end) with the GPU work
   submitted during it (count and cycles).
-- `Bookmarks`, `LogPoints`, `LogMessages`: every bookmark with its rendered
-  message; every log message with its category, verbosity, format string
-  and the message rendered with its arguments.
+- `Bookmarks`, `LogPoints`, `LogMessages`: every source bookmark and the
+  stored log messages with category, verbosity, format string and rendered
+  arguments. The log point catalog includes only points used by those messages.
 - `GpuPages` (region), `GpuDirectory`, `GpuNames`, `GpuFrames`: every GPU
-  interval the dashboard pass decodes, in or out of a GPU frame, per queue
+  interval retained from the dashboard pass, in or out of a GPU frame, per queue
   and sorted by start timestamp, with range queries in the trace's GPU
   timestamp domain and per-frame queries equal to the in-memory GPU index.
   GPU page columns follow the row count and flags. They store record
@@ -194,7 +227,8 @@ and text searches read the range's pages.
   end deltas relative to starts, and optional duration deltas relative to
   the nonnegative timestamp span. The kind is a bitmap, spec and name IDs
   are varints, and frames use value/run-length varint pairs. Duration delta
-  bytes are present only when flag bit 0 is set.
+  bytes are present only when flag bit 0 is set. GPU name indices are compact
+  and reference only names used by stored intervals.
 - `Digest`, `Dashboard`, `Inventory`: the `uasset utrace digest` output, the
   dashboard object the web panels read, and the inventory, as JSON read
   only on request.

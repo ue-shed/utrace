@@ -21,6 +21,7 @@ use serde::Serialize;
 use uasset_parser::{ArchiveLimits, Reader};
 
 use super::IndexError;
+use super::model::CycleRange;
 use crate::utrace_monotonic_timeline::persist::{
     MAX_PAGE_ENTRIES, MAX_PAGE_STACK_DEPTH, PAGE_FORMAT_VERSION,
 };
@@ -37,6 +38,7 @@ pub(crate) const MAX_BLOB_RAW_BYTES: u32 = 64 * 1024 * 1024;
 pub(crate) const MAX_THREADS: u32 = 65_536;
 pub(crate) const MAX_SECTIONS: u32 = 1_024;
 pub(crate) const MAX_LEVELS: u32 = 16;
+pub(crate) const MAX_KEPT_WINDOWS: u32 = 4_096;
 pub(crate) const MAX_TEXT_BYTES: u32 = 64 * 1024;
 
 pub(crate) const DIRECTORY_ENTRY_LEN: usize = 56;
@@ -279,6 +281,8 @@ pub struct Manifest {
     pub sections: Vec<SectionEntry>,
     pub threads: Vec<ThreadEntry>,
     pub levels: Vec<LevelEntry>,
+    /// Sorted, disjoint half-open detail windows. Empty means full capture.
+    pub kept_windows: Vec<CycleRange>,
 }
 
 impl Manifest {
@@ -638,6 +642,11 @@ pub(crate) fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
         out.put_u64(level.threshold_cycles);
         out.put_u64(level.row_count);
     }
+    out.put_u32(manifest.kept_windows.len() as u32);
+    for window in &manifest.kept_windows {
+        out.put_u64(window.start_cycle);
+        out.put_u64(window.end_cycle);
+    }
     out
 }
 
@@ -784,6 +793,35 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
             row_count: cursor.u64("Level.RowCount")?,
         });
     }
+    // Earlier v3 indexes ended with the level table.
+    let mut kept_windows: Vec<CycleRange> = Vec::new();
+    if cursor.reader.remaining() != 0 {
+        let count = cursor.u32("Manifest.KeptWindowCount")?;
+        if count > MAX_KEPT_WINDOWS {
+            return Err(IndexError::malformed(
+                "Manifest.KeptWindows",
+                "too many windows",
+            ));
+        }
+        let capacity =
+            cursor.capacity::<CycleRange>(u64::from(count), 16, "Manifest.KeptWindows")?;
+        kept_windows.reserve_exact(capacity);
+        for _ in 0..count {
+            let start = cursor.u64("KeptWindow.StartCycle")?;
+            let end = cursor.u64("KeptWindow.EndCycle")?;
+            if start >= end
+                || kept_windows
+                    .last()
+                    .is_some_and(|previous| previous.end_cycle > start)
+            {
+                return Err(IndexError::malformed(
+                    "Manifest.KeptWindows",
+                    "windows must be nonempty, sorted and non-overlapping",
+                ));
+            }
+            kept_windows.push(CycleRange::new(start, end));
+        }
+    }
     cursor.finish("Manifest")?;
     Ok(Manifest {
         format_version,
@@ -804,6 +842,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
         sections,
         threads,
         levels,
+        kept_windows,
     })
 }
 

@@ -7,7 +7,7 @@
 //! disk queries run the exact range query and timer aggregation code used in
 //! memory over only the pages they loaded, without the metadata catalog.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -19,6 +19,7 @@ use super::{
     apply_cycle_delta, apply_zigzag_delta, read_varint, text_at, zigzag_delta,
 };
 use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult};
+use crate::utrace_index::CycleRange;
 use crate::utrace_timeline::{CpuTimelineIndexInfo, TimelineIndexError};
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
 
@@ -51,7 +52,6 @@ pub(crate) struct TimelineExport<'a> {
 /// One thread's pages, exported in page order.
 pub(crate) struct ThreadExport<'a> {
     pub(crate) thread_id: u16,
-    pub(crate) completed_scope_count: u64,
     pub(crate) pages: &'a [Page],
 }
 
@@ -106,7 +106,6 @@ impl<'a> TimelineExport<'a> {
             .iter()
             .map(|(&thread_id, timeline)| ThreadExport {
                 thread_id,
-                completed_scope_count: timeline.completed_scope_count,
                 pages: &timeline.pages,
             })
             .collect::<Vec<_>>();
@@ -129,29 +128,161 @@ impl<'a> TimelineExport<'a> {
     }
 }
 
-/// Merge runs of `factor` consecutive pages of one thread into one page, to
-/// store larger pages than the in-memory timeline uses.
-pub(crate) fn merge_pages(pages: &[Page], factor: usize) -> Vec<Page> {
-    if factor <= 1 {
-        return pages.to_vec();
-    }
-    pages
-        .chunks(factor)
-        .map(|chunk| {
-            let mut merged = Page::new(chunk[0].begin_cycle, &chunk[0].initial_stack);
-            for page in chunk {
-                page.for_each_entry(|_, cycle, timer| {
-                    match timer {
-                        Some(timer) => merged.append_begin(cycle, timer),
-                        None => merged.append_end(cycle),
-                    }
-                    true
-                });
+/// Repage one thread without merging across window edges or large idle jumps.
+/// A kept scope's original enter and leave stay in stream order, with a
+/// checkpoint of the retained live stack at every new page.
+pub(crate) fn prepare_pages<'a>(
+    pages: &'a [Page],
+    factor: usize,
+    windows: &[CycleRange],
+    cycle_frequency: Option<u64>,
+) -> Vec<Cow<'a, Page>> {
+    // Shorter idle periods are common on worker threads in full captures.
+    let gap = cycle_frequency
+        .filter(|&frequency| frequency > 0)
+        .map(|frequency| frequency.saturating_add(frequency / 2));
+    let retained = (!windows.is_empty()).then(|| retained_entries(pages, windows));
+    let mut result = Vec::new();
+    let mut stack = Vec::new();
+    let factor = factor.max(1);
+    for (chunk_index, chunk) in pages.chunks(factor).enumerate() {
+        if retained.is_none() {
+            if let [page] = chunk
+                && gap.is_none_or(|gap| !has_gap(page, gap))
+            {
+                result.push(Cow::Borrowed(page));
+                continue;
             }
-            merged.encode();
-            merged
-        })
-        .collect()
+            stack.clear();
+            stack.extend_from_slice(&chunk[0].initial_stack);
+        }
+        let mut current: Option<Page> = None;
+        let mut previous = None;
+        for (index, page) in chunk.iter().enumerate() {
+            let keep = retained
+                .as_ref()
+                .map(|flags| &flags[chunk_index * factor + index]);
+            page.for_each_entry(|entry, cycle, timer| {
+                if keep.is_some_and(|bits| bits[entry / 64] & (1 << (entry % 64)) == 0) {
+                    return true;
+                }
+                let next = windows.partition_point(|window| window.end_cycle <= cycle);
+                let region = 2 * next
+                    + usize::from(
+                        windows
+                            .get(next)
+                            .is_some_and(|window| window.start_cycle <= cycle),
+                    );
+                if previous.is_some_and(|(last_cycle, last_region)| {
+                    last_region != region
+                        || gap.is_some_and(|gap| cycle.saturating_sub(last_cycle) >= gap)
+                }) {
+                    finish_page(&mut current, &mut result);
+                }
+                previous = Some((cycle, region));
+                let page = current.get_or_insert_with(|| Page::new(cycle, &stack));
+                match timer {
+                    Some(timer) => {
+                        page.append_begin(cycle, timer);
+                        stack.push(OpenScope {
+                            start_cycle: cycle,
+                            timer,
+                        });
+                    }
+                    None => {
+                        page.append_end(cycle);
+                        stack.pop();
+                    }
+                }
+                true
+            });
+        }
+        finish_page(&mut current, &mut result);
+    }
+    result
+}
+
+fn finish_page(page: &mut Option<Page>, result: &mut Vec<Cow<'_, Page>>) {
+    if let Some(mut page) = page.take() {
+        page.encode();
+        result.push(Cow::Owned(page));
+    }
+}
+
+fn has_gap(page: &Page, gap: u64) -> bool {
+    // Unsigned deltas bound every forward jump by the page's span.
+    if matches!(
+        page.columns,
+        PageColumns::Encoded {
+            unsigned_cycles: true,
+            ..
+        }
+    ) && page.end_cycle - page.begin_cycle < gap
+    {
+        return false;
+    }
+    let mut last = page.begin_cycle;
+    let mut found = false;
+    page.for_each_entry(|_, cycle, _| {
+        found = cycle.saturating_sub(last) >= gap;
+        last = cycle;
+        !found
+    });
+    found
+}
+
+/// Mark both endpoints of overlapping scopes in the original entry stream.
+/// An unfinished scope can remain live in any window after its begin.
+fn retained_entries(pages: &[Page], windows: &[CycleRange]) -> Vec<Vec<u64>> {
+    #[derive(Clone, Copy)]
+    struct Begin {
+        page: usize,
+        entry: usize,
+        cycle: u64,
+        kept_child: bool,
+    }
+    let mut retained = pages
+        .iter()
+        .map(|page| vec![0; page.entry_count().div_ceil(64)])
+        .collect::<Vec<_>>();
+    let mut stack: Vec<Begin> = Vec::new();
+    let mark = |flags: &mut [Vec<u64>], page: usize, entry: usize| {
+        flags[page][entry / 64] |= 1 << (entry % 64);
+    };
+    for (index, page) in pages.iter().enumerate() {
+        page.for_each_entry(|entry, cycle, timer| {
+            if timer.is_some() {
+                stack.push(Begin {
+                    page: index,
+                    entry,
+                    cycle,
+                    kept_child: false,
+                });
+            } else if let Some(begin) = stack.pop()
+                && (begin.kept_child || CycleRange::any_overlap(windows, begin.cycle, cycle))
+            {
+                mark(&mut retained, begin.page, begin.entry);
+                mark(&mut retained, index, entry);
+                if let Some(parent) = stack.last_mut() {
+                    parent.kept_child = true;
+                }
+            }
+            true
+        });
+    }
+    let mut kept_child = false;
+    for begin in stack.into_iter().rev() {
+        if kept_child
+            || begin.kept_child
+            || windows
+                .last()
+                .is_some_and(|window| begin.cycle < window.end_cycle)
+        {
+            mark(&mut retained, begin.page, begin.entry);
+            kept_child = true;
+        }
+    }
+    retained
 }
 
 /// Facts the directory stores about a page.
@@ -883,8 +1014,12 @@ pub(crate) fn walk_pages<P: Borrow<Page>, E>(
 }
 
 /// Walk every page of one thread from its start, borrowing the pages.
-pub(crate) fn walk_thread(pages: &[Page], end_cycle: u64, visitor: &mut impl ScopeVisitor) {
-    let mut pages = pages.iter();
+pub(crate) fn walk_thread<P: Borrow<Page>>(
+    pages: &[P],
+    end_cycle: u64,
+    visitor: &mut impl ScopeVisitor,
+) {
+    let mut pages = pages.iter().map(Borrow::borrow);
     let _ = walk_pages::<_, ()>(
         |_| {
             Ok(pages
@@ -1062,14 +1197,17 @@ mod tests {
             assert!(decode_page_body(&deep, 0, 0).is_err());
         }
         // Merged pages hold the same entries.
-        let merged = merge_pages(threads[0].pages, 2);
+        let merged = prepare_pages(threads[0].pages, 2, &[], None);
         assert_eq!(merged.len(), threads[0].pages.len().div_ceil(2));
         let original = threads[0]
             .pages
             .iter()
             .flat_map(entries)
             .collect::<Vec<_>>();
-        let combined = merged.iter().flat_map(entries).collect::<Vec<_>>();
+        let combined = merged
+            .iter()
+            .flat_map(|page| entries(page))
+            .collect::<Vec<_>>();
         assert_eq!(original, combined);
     }
 }

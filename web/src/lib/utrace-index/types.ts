@@ -49,6 +49,7 @@ export type IndexManifest = {
   cycle_frequency?: number;
   begin_cycle?: number;
   end_cycle?: number;
+  kept_windows: CycleRange[];
   begin_count: number;
   completed_scope_count: number;
   page_count: number;

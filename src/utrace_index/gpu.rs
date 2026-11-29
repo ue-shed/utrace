@@ -18,7 +18,11 @@ use crate::utrace_gpu_timeline::CapturedGpuInterval;
 pub(crate) const GPU_PAGE_ROWS: usize = 2_048;
 const GPU_DURATION_DELTAS: u8 = 1;
 
-pub(crate) fn encode_gpu_page(sequences: &[u32], captured: &[CapturedGpuInterval]) -> Vec<u8> {
+pub(crate) fn encode_gpu_page(
+    sequences: &[u32],
+    captured: &[CapturedGpuInterval],
+    name_id: impl Fn(u32) -> u32,
+) -> Vec<u8> {
     let intervals = || {
         sequences
             .iter()
@@ -68,7 +72,7 @@ pub(crate) fn encode_gpu_page(sequences: &[u32], captured: &[CapturedGpuInterval
         out.put_varint(row.spec_id.map_or(0, |id| u64::from(id) + 1));
     }
     for row in intervals() {
-        out.put_varint(u64::from(row.name_id));
+        out.put_varint(u64::from(name_id(row.name_id)));
     }
     for run in sequences
         .chunk_by(|&left, &right| captured[left as usize].frame == captured[right as usize].frame)
@@ -476,7 +480,7 @@ mod tests {
             max_end: 90,
             blob: BlobRef::default(),
         };
-        let mut body = encode_gpu_page(&[1, 0], &captured);
+        let mut body = encode_gpu_page(&[1, 0], &captured, |id| id);
         assert_eq!(body[1], GPU_DURATION_DELTAS);
         let decoded = decode_gpu_page(&page, &body, 2).unwrap();
         for (record, sequence) in decoded.iter().zip([1, 0]) {
@@ -497,7 +501,7 @@ mod tests {
 
         captured[0].duration = 0;
         captured[1].duration = 10;
-        let body = encode_gpu_page(&[1, 0], &captured);
+        let body = encode_gpu_page(&[1, 0], &captured, |id| id);
         assert_eq!(body[1], 0);
         let decoded = decode_gpu_page(&page, &body, 2).unwrap();
         assert_eq!(decoded[0].duration, 10);

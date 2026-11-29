@@ -35,7 +35,9 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-pub use build::{BuildOptions, BuildReport, SectionSize, build_index, default_index_path};
+pub use build::{
+    BuildOptions, BuildReport, SectionSize, WindowSelection, build_index, default_index_path,
+};
 pub use format::{
     Codec, FORMAT_VERSION, LevelEntry, Manifest, SectionEntry, SectionKind, SourceRecord,
     ThreadEntry,

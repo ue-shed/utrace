@@ -85,16 +85,16 @@ type MemoryIndex<'a> = TraceIndex<CountingSource<MemorySource<&'a [u8]>>>;
 
 pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport, IndexError> {
     let started = Instant::now();
-    let build = options.build.unwrap_or_default();
+    let build = options.build.clone().unwrap_or_default();
     let decoded = decode_trace(path, build.embed_digest)?;
     let mut bytes = Vec::new();
-    write_index(&decoded.write_input(), build, &mut bytes)?;
+    write_index(&decoded.write_input(), build.clone(), &mut bytes)?;
     let mut raw_bytes = Vec::new();
     write_index(
         &decoded.write_input(),
         BuildOptions {
             codec: Codec::Raw,
-            ..build
+            ..build.clone()
         },
         &mut raw_bytes,
     )?;

@@ -84,6 +84,15 @@ Import `@ue-shed/utrace-parser-wasm/index-reader` to open a prebuilt index in a
 browser, worker, or Node.js. Generate one with
 `uasset utrace index build capture.utrace -o capture.utidx`.
 
+Build a smaller index with repeatable `--window <start_cycle>:<end_cycle>`
+flags or with `--auto-windows` to use the whole-capture digest's selections.
+`manifest.kept_windows` lists the sorted half-open ranges where the index
+retains detail. An empty array means full-capture detail. Frames, digest,
+bookmarks, inventory, and the selected dashboard are whole-capture summaries.
+Every build prunes unused CPU specs, metadata, log points, and GPU names.
+Add `--no-scopes` to omit the tables needed by `instances()` and
+`butterfly()`. Interval, overview, timer-stats and call-tree queries still work.
+
 ```js
 import { openUtraceIndex, urlBackend } from "@ue-shed/utrace-parser-wasm/index-reader";
 

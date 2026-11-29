@@ -157,7 +157,7 @@ pub fn open_for_trace(
     let decoded = decode_trace(trace, options.build.embed_digest)?;
     let input = decoded.write_input();
     let (path, used_cache_directory, mut report) =
-        match write_index_file(&input, options.build, &beside) {
+        match write_index_file(&input, options.build.clone(), &beside) {
             Ok(report) => (beside, false, report),
             Err(beside_error) => {
                 let Some(cache) = cache else {
@@ -166,7 +166,7 @@ pub fn open_for_trace(
                 if let Some(parent) = cache.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let report = write_index_file(&input, options.build, &cache)?;
+                let report = write_index_file(&input, options.build.clone(), &cache)?;
                 (cache, true, report)
             }
         };
