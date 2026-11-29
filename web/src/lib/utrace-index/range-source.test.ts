@@ -3,6 +3,7 @@ import {
   ByteRangeSource,
   RangeSourceError,
   URL_TAIL_BYTES,
+  bufferBackend,
   coalesce,
   fileBackend,
   parseContentRange,
@@ -190,6 +191,34 @@ describe("ByteRangeSource over HTTP", () => {
     await expect(source.read([{ offset: 0, len: 10 }], { signal: controller.signal })).rejects.toThrow();
   });
 
+  it("forwards abort after the response headers arrive", async () => {
+    let bodyStarted!: () => void;
+    const started = new Promise<void>((resolve) => { bodyStarted = resolve; });
+    const backend = urlBackend("https://example.test/a.utidx", async (_url, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason));
+        },
+        pull() { bodyStarted(); },
+      });
+      return new Response(stream, { status: 206, headers: { "content-range": "bytes 0-99/100" } });
+    });
+    const controller = new AbortController();
+    const opening = new ByteRangeSource(backend).open(controller.signal);
+    await started;
+    controller.abort(new Error("stop reading"));
+    await expect(opening).rejects.toThrow("stop reading");
+  });
+
+  it("refuses an oversized suffix response before reading its body", async () => {
+    const backend = urlBackend("https://example.test/a.utidx", async (_url, init) => {
+      expect(new Headers(init?.headers).get("range")).toBe("bytes=-64");
+      return new Response(null, { status: 206, headers: { "content-range": "bytes 0-999999/1000000" } });
+    });
+    await expect(new ByteRangeSource(backend).open(undefined, { remaining: 64, limit: 64 }))
+      .rejects.toMatchObject({ kind: "headers" });
+  });
+
   it("rejects ranges outside the index", async () => {
     const server = rangeServer(bytes(100_000));
     const source = new ByteRangeSource(urlBackend("https://example.test/a.utidx", server.fetchImpl));
@@ -226,5 +255,72 @@ describe("coalescing around the cache", () => {
       { offset: 15_000, len: 1_000 },
     ]);
     expect(server.served.slice(2).map((entry) => entry.range)).toEqual(["bytes=5000-5999", "bytes=15000-15999"]);
+  });
+
+  it("looks up cached bytes across many blocks inserted out of order", async () => {
+    const body = bytes(1600);
+    const source = new ByteRangeSource({ ...bufferBackend(body), coalesceGap: 0 });
+    await source.open();
+    for (let index = 127; index >= 0; index -= 1) {
+      await source.read([{ offset: index * 12, len: 4 }]);
+    }
+    const ranges = [0, 73, 127, 14, 51].map((index) => ({ offset: index * 12 + 1, len: 2 }));
+    expect(source.plan(ranges)).toEqual([]);
+    expect(await source.read(ranges)).toEqual(ranges.map(({ offset, len }) => body.slice(offset, offset + len)));
+    expect(source.io.requests).toBe(128);
+    expect(source.cachedBytes).toBe(512);
+  });
+
+  it("coalesces partial misses and preserves nested cached bytes", async () => {
+    const body = bytes(256);
+    const source = new ByteRangeSource(bufferBackend(body));
+    await source.open();
+    await source.read([{ offset: 40, len: 40 }]);
+    const ranges = [{ offset: 20, len: 80 }, { offset: 45, len: 5 }, { offset: 90, len: 30 }];
+    expect(source.plan(ranges).map(({ offset, len }) => [offset, len])).toEqual([[20, 20], [80, 40]]);
+    expect(await source.read(ranges)).toEqual(ranges.map(({ offset, len }) => body.slice(offset, offset + len)));
+    expect(source.cachedBytes).toBe(100);
+    expect(source.io).toMatchObject({ bytes: 100, cachedBytes: 45 });
+    expect(source.plan([{ offset: 20, len: 100 }])).toEqual([]);
+  });
+
+  it("deduplicates overlapping and nested reads that finish together", async () => {
+    const body = bytes(256);
+    const source = new ByteRangeSource(bufferBackend(body));
+    await source.open();
+    await Promise.all([
+      source.read([{ offset: 20, len: 50 }]),
+      source.read([{ offset: 40, len: 50 }]),
+      source.read([{ offset: 30, len: 10 }]),
+    ]);
+    expect(source.cachedBytes).toBe(70);
+    expect(await source.read([{ offset: 20, len: 70 }])).toEqual([body.slice(20, 90)]);
+    expect(source.io.requests).toBe(3);
+  });
+
+  it("evicts by use when the blocks are sorted by offset", async () => {
+    const source = new ByteRangeSource(bufferBackend(bytes(128)), { cacheBytes: 20 });
+    await source.open();
+    const high = { offset: 70, len: 10 };
+    const low = { offset: 0, len: 10 };
+    const middle = { offset: 40, len: 10 };
+    await source.read([high]);
+    await source.read([low]);
+    await source.read([high]);
+    await source.read([middle]);
+    expect(source.plan([high, middle])).toEqual([]);
+    expect(source.plan([low])).toMatchObject([low]);
+    expect(source.cachedBytes).toBe(20);
+  });
+
+  it("serves the full round even when reads do not fit in the cache", async () => {
+    const body = bytes(100);
+    const source = new ByteRangeSource(bufferBackend(body), { cacheBytes: 15, maxReadBytes: 10 });
+    await source.open();
+    await source.read([{ offset: 0, len: 5 }]);
+    expect(await source.read([{ offset: 0, len: 26 }, { offset: 27, len: 0 }]))
+      .toEqual([body.slice(0, 26), new Uint8Array()]);
+    expect(source.io).toMatchObject({ requests: 4, bytes: 26, cachedBytes: 5 });
+    expect(source.cachedBytes).toBeLessThanOrEqual(15);
   });
 });

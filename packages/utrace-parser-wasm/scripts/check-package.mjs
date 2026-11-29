@@ -25,6 +25,9 @@ const config = await readParserBuildConfig({ packageRoot, repositoryRoot });
 const distDirectory = resolve(packageRoot, "dist");
 const gluePath = resolve(distDirectory, "wasm", "utrace_parser_wasm.js");
 const wasmPath = resolve(distDirectory, "wasm", "utrace_parser_wasm_bg.wasm");
+const indexWasmDirectory = resolve(distDirectory, "wasm-index");
+const indexGluePath = resolve(indexWasmDirectory, "utrace_index_wasm.js");
+const indexWasmPath = resolve(indexWasmDirectory, "utrace_index_wasm_bg.wasm");
 const requiredPaths = [
   resolve(distDirectory, "index.js"),
   resolve(distDirectory, "index.d.ts"),
@@ -38,16 +41,25 @@ const requiredPaths = [
   resolve(distDirectory, "manifest.js"),
   resolve(distDirectory, "manifest.d.ts"),
   resolve(distDirectory, "parser-manifest.json"),
+  resolve(distDirectory, "index-reader.js"),
+  resolve(distDirectory, "index-reader.d.ts"),
+  resolve(distDirectory, "index-reader-node.js"),
+  resolve(distDirectory, "range-source.js"),
   gluePath,
   wasmPath,
+  indexGluePath,
+  indexWasmPath,
+  resolve(indexWasmDirectory, "utrace_index_wasm.d.ts"),
+  resolve(indexWasmDirectory, "utrace_index_wasm_bg.wasm.d.ts"),
 ];
 for (const requiredPath of requiredPaths) {
   if (!existsSync(requiredPath)) throw new Error(`Missing package artifact: ${requiredPath}`);
 }
 
-const wasm = readFileSync(wasmPath);
-if (wasm.length < 8 || wasm[0] !== 0 || wasm[1] !== 0x61 || wasm[2] !== 0x73 || wasm[3] !== 0x6d) {
-  throw new Error("The generated UTrace parser artifact is not a WebAssembly binary");
+for (const path of [wasmPath, indexWasmPath]) {
+  if (!WebAssembly.validate(readFileSync(path))) {
+    throw new Error(`Invalid WebAssembly artifact: ${path}`);
+  }
 }
 
 const expectedManifest = createParserManifest({
@@ -71,8 +83,10 @@ for (const exportName of [
 if (glue.includes("uasset-inspect") || glue.includes("export function parse(")) {
   throw new Error("The npm package unexpectedly includes the combined UAsset WASM API");
 }
+assert.ok(readFileSync(indexGluePath, "utf8").includes("export class UtraceIndexSession"));
+assert.ok(!glue.includes("UtraceIndexSession"));
 
-const expectedExports = [".", "./manifest", "./node", "./parser-manifest.json", "./worker"];
+const expectedExports = [".", "./index-reader", "./manifest", "./node", "./parser-manifest.json", "./worker"];
 assert.deepEqual(
   Object.keys(packageManifest.exports).sort(),
   expectedExports.sort(),

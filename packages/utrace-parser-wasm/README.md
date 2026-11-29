@@ -39,8 +39,8 @@ const eventInventory = await inventory({ bytes, filename: file.name });
 
 ## Node.js API and CLI
 
-Node consumers must use the explicit `node` entry. It initializes the same
-generated WASM artifact from the package filesystem and does not call
+For raw `.utrace` captures, Node consumers use the explicit `node` entry.
+It initializes the same generated WASM artifact from the package filesystem and does not call
 `fetch(file://...)`. Keeping Node built-ins out of the root entry prevents
 browser bundlers from pulling in filesystem shims.
 
@@ -77,6 +77,70 @@ JSON envelopes emitted by the Rust parser. Their top-level
 `schema_version` is currently `2`; treat a version change as a wire-contract
 change. The nested trace DTOs are intentionally typed as JSON objects because
 the parser supports expanding Unreal Engine event families between releases.
+
+## Read a `.utidx` index
+
+Import `@ue-shed/utrace-parser-wasm/index-reader` to open a prebuilt index in a
+browser, worker, or Node.js. Generate one with
+`uasset utrace index build capture.utrace -o capture.utidx`.
+
+```js
+import { openUtraceIndex, urlBackend } from "@ue-shed/utrace-parser-wasm/index-reader";
+
+const controller = new AbortController();
+const client = await openUtraceIndex(urlBackend("https://example.com/capture.utidx"), {
+  signal: controller.signal,
+  maxBytes: 8 * 1024 * 1024,
+});
+
+try {
+  const manifest = await client.manifest();
+  const thread = manifest.threads.find(({ name }) => name === "GameThread");
+  if (thread && thread.end_cycle > thread.begin_cycle) {
+    const tree = await client.callTree({
+      thread: thread.thread_id,
+      start_cycle: thread.begin_cycle,
+      end_cycle: thread.end_cycle,
+    }, { signal: controller.signal });
+    console.log(tree.roots);
+  }
+  console.log(client.io());
+} finally {
+  client.release();
+}
+```
+
+For a local file selected in the browser, pass `fileBackend(file)` to read its
+slices. In Node, pass `bufferBackend(bytes)` with a `Uint8Array` or `Buffer`.
+The Node entry for this subpath initializes the bundled WASM from disk.
+
+The HTTP backend starts with a suffix range and requests additional ranges as
+queries need them. Serve `.utidx` files with HTTP Range support and identity
+encoding. For cross-origin reads, the server must allow the viewer's origin
+and expose `Content-Range`. Expose `ETag` or `Last-Modified` to help detect
+changes during a session.
+
+`maxBytes` limits backend bytes used to open the index, including the suffix
+read, and sets the default budget for each later query. It defaults to 24 MiB.
+Pass query options to override the budget or cancel that query. Use
+`maxBytes: Infinity` to disable the I/O budget. Cached bytes are free. When the next
+read would exceed the budget, the query throws a `RangeSourceError` with
+`kind: "budget"` and `neededBytes`. `io()` returns cumulative read counters.
+Queries on one client run in order. `release()` cancels them and frees the
+session and its cache.
+
+The client returns typed query results. `digest()`, `dashboard()`, and
+`inventory()` return `null` if the corresponding section is absent. Cycle
+values use JavaScript numbers. Use `manifest.source_fingerprint` for the exact
+64-bit fingerprint as text. Call trees default to 8 levels, 8 children per
+node, and 120 returned nodes. The reader caps these at 64 levels, 10,000
+children per node, and 10,000 returned nodes.
+
+For custom I/O, initialize with `initIndexReader()` and construct an
+`UtraceIndexSession(filename, size)`. Call `run(requestJson)`, feed each
+requested range to `supply(offset, bytes)`, and repeat the same request until
+the session returns `type: "done"`. Call `free()` when finished. The subpath
+also exports `ByteRangeSource` and `coalesce`.
 
 ## Worker API
 
@@ -203,6 +267,8 @@ cd packages/utrace-parser-wasm
 npm install
 npm run build
 npm run check
+npm run test:node
 ```
 
 The build requires `wasm-pack` and Rust's `wasm32-unknown-unknown` target.
+The packed Node tests build sample indexes with the native Rust CLI.
