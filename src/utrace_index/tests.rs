@@ -1558,16 +1558,33 @@ fn overview_upper_bound_uses_no_boundary_page_reads() {
 
 #[test]
 fn frequent_instance_continuations_fetch_multiple_pages_per_round() {
-    let mut events = vec![(2, 0, Some(CpuTimerRef::Spec(1)))];
+    let mut events = vec![
+        (2, 0, Some(CpuTimerRef::Spec(3))),
+        (2, 0, Some(CpuTimerRef::Spec(1))),
+    ];
     let end = (page_entries() * 20) as u64;
     for cycle in (1..end).step_by(2) {
         events.push((2, cycle, Some(CpuTimerRef::Spec(2))));
         events.push((2, cycle + 1, None));
     }
     events.push((2, end + 1, None));
-    let timeline = index_from_events(&[(1, "long"), (2, "filler")], &events, b"continuation");
+    let thread_end = end + (page_entries() * 2) as u64;
+    for cycle in (end + 2..thread_end).step_by(2) {
+        events.push((2, cycle, Some(CpuTimerRef::Spec(2))));
+        events.push((2, cycle + 1, None));
+    }
+    events.push((2, thread_end + 1, None));
+    let timeline = index_from_events(
+        &[(1, "long"), (2, "filler"), (3, "ambient")],
+        &events,
+        b"continuation",
+    );
     let bytes = write(&timeline, Codec::Deflate);
-    let index = open(&bytes);
+    let source = Recording {
+        bytes: &bytes,
+        log: Mutex::default(),
+    };
+    let index = TraceIndex::open(CountingSource::new(&source)).unwrap();
     let query = InstanceQuery {
         scope: ScopeSelector::SpecId(1),
         range: Some(CycleRange::new(1, 2)),
@@ -1584,6 +1601,19 @@ fn frequent_instance_continuations_fetch_multiple_pages_per_round() {
     assert!(found.instances[0].terminated);
     assert!(read.requests >= 20);
     assert!(read.round_trips <= 10, "{read:?}");
+    let directory = index.directory().unwrap();
+    let trailing = directory
+        .iter()
+        .filter(|page| page.begin_cycle > end + 1)
+        .collect::<Vec<_>>();
+    assert!(!trailing.is_empty());
+    let log = source.log.lock().unwrap();
+    assert!(
+        trailing
+            .iter()
+            .all(|page| !log.contains(&page.blob.range()))
+    );
+    drop(log);
     let before = index.source().stats();
     assert_eq!(index.instances(&query).unwrap(), found);
     assert_eq!(

@@ -778,12 +778,19 @@ impl<S: RangeSource> TraceIndex<S> {
                         }
                         if continuation.len() == 0 {
                             let cap = (next + batch_size).min(thread_pages.end);
-                            // A saved empty stack proves no target can span
-                            // into that page from the current run.
-                            let end = directory[next + 1..cap]
-                                .iter()
-                                .position(|page| page.stack_depth == 0)
-                                .map_or(cap, |offset| next + 1 + offset);
+                            // A continuing target is on the page's saved stack
+                            // and therefore in its postings. Stop batching at
+                            // the first gap or empty stack.
+                            let mut posting =
+                                candidates.partition_point(|&ordinal| ordinal <= next);
+                            let mut end = next + 1;
+                            while end < cap
+                                && candidates.get(posting) == Some(&end)
+                                && directory[end].stack_depth != 0
+                            {
+                                end += 1;
+                                posting += 1;
+                            }
                             let ordinals = (next..end).collect::<Vec<_>>();
                             let loaded = self.load_pages(&ordinals)?;
                             resolver.borrow_mut().extend_from(&loaded.resolver);
