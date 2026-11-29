@@ -1,6 +1,5 @@
 //! Minimal scoped work sharing for index builds, without extra dependencies.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Worker threads for a build: the machine's parallelism, at most 8.
@@ -21,24 +20,33 @@ pub(crate) fn map<T: Sync, R: Send>(
         return items.iter().map(work).collect();
     }
     let next = AtomicUsize::new(0);
-    let results = Mutex::new((0..items.len()).map(|_| None).collect::<Vec<Option<R>>>());
+    let mut results = (0..items.len()).map(|_| None).collect::<Vec<_>>();
     std::thread::scope(|scope| {
-        for _ in 0..workers.min(items.len()) {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(index) else {
-                        break;
-                    };
-                    let result = work(item);
-                    results.lock().expect("no worker panicked")[index] = Some(result);
-                }
-            });
+        let handles = (0..workers.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            break;
+                        };
+                        local.push((index, work(item)));
+                    }
+                    local
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            let local = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (index, result) in local {
+                results[index] = Some(result);
+            }
         }
     });
     results
-        .into_inner()
-        .expect("no worker panicked")
         .into_iter()
         .map(|result| result.expect("every item was processed"))
         .collect()

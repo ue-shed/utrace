@@ -1,9 +1,9 @@
-# UTrace index (`.utidx`, format version 2)
+# UTrace index (`.utidx`, format version 3)
 
 An index is built once per capture and saved next to it. Questions about the
 capture are then answered by reading only the parts of the index they need,
 in milliseconds instead of re-parsing the capture. Readers accept only format
-version 2; an index of another version is rebuilt (or rejected when it was
+version 3. An index of another version is rebuilt (or rejected when it was
 named explicitly). Code: `src/utrace_index/` and the page bridge
 `src/utrace_monotonic_timeline/persist.rs`.
 
@@ -26,7 +26,9 @@ uasset utrace index gpu        <target> [--gpu-start <ts> --gpu-end <ts>] [--que
 uasset utrace index gpu-frame  <target> --gpu-frame <n>
 uasset utrace index digest|dashboard|inventory <target>
 uasset utrace index findings   <target>
-uasset utrace index build      <trace> [-o <index>] [--no-compress] [--no-digest] [--page-merge <n>] [--row-cap <n>]
+uasset utrace index build      <trace> [-o <index>] [--codec deflate|lz4|none]
+                              [--no-dashboard|--slim-dashboard] [--no-digest]
+                              [--page-merge <n>] [--row-cap <n>]
 uasset utrace index verify     <trace> [--scope <name>]... [--max-frames <n>]
 ```
 
@@ -69,12 +71,18 @@ at the trace end). Point events (bookmarks, logs) are in range when
 `start <= cycle < end`. Without a range, instance and caller queries cover
 every instance, including empty ones at the trace's first cycle.
 
+Builds use raw DEFLATE by default. Choose `--codec lz4` for LZ4 blocks
+or `--codec none` (`--no-compress`) for raw storage. The default dashboard
+includes CPU summaries used by the web panels. `--slim-dashboard` leaves its
+`cpu.threads`, `cpu.scopes` and `cpu.specs` arrays empty. `--no-dashboard`
+omits the section and the capture panels backed by it. The index timeline,
+scope, and GPU queries remain available with either option.
+
 ## Layout
 
 ```text
-header    16 B   "UTRCIDX\0", format version u32 (2), flags u32
-regions   ...    CPU pages; metadata blocks; scope blobs and scope directory
-                 blocks; overview chunks; GPU pages
+header    16 B   "UTRCIDX\0", format version u32 (3), flags u32
+regions   ...    CPU pages; metadata blocks; scope blocks; overview chunks; GPU pages
 sections  ...    catalogs, directories and tables, each read whole
 manifest  ...    checksum u64, then source identity, timeline facts, section
                  table, thread table, overview levels
@@ -83,13 +91,16 @@ trailer   32 B   manifest offset u64, region length u32, flags u32,
 ```
 
 The trailer keeps the format version at the same distance from the end as
-version 1 did, so old indexes are recognised without being parsed. Opening
+versions 1 and 2 did, so old indexes are recognised without being parsed. Opening
 reads the trailer and the manifest: two requests, about 5 KB on real
 captures, and no section, blob or page.
 
-Every region item is a *blob*: offset, stored and raw length, and a 64-bit
-checksum; it is LZ4 block compressed when that is smaller (`stored < raw`).
-Whole sections carry the same checksum. The checksum is word-at-a-time: each
+A 24-byte blob reference contains a u64 offset, u32 stored length, u32 raw
+length, and u64 checksum. Equal lengths indicate raw storage. A shorter
+stored length uses the manifest's u16 blob codec, immediately after
+`scope_row_cap`. Whole sections have individual codec fields and store the
+same checksum. Codec values are 0 for raw, 1 for LZ4 block, and 2 for raw
+DEFLATE (RFC 1951). The checksum is word-at-a-time: each
 8-byte step is a bijection of the state, so any change confined to one word
 always changes it.
 
@@ -97,11 +108,21 @@ always changes it.
 
 A page holds 8,192 enter/leave entries of one thread (the in-memory
 timeline's page; `--page-merge` stores 2 or 4 of them per page): a page
-layout version byte, the open stack at the page start, begin and metadata
-bitmaps, zig-zag delta varint cycle and timer-id columns, and the scope id
-each metadata timer on the page resolves to. Decoding yields the in-memory
-`Page`, so range queries and timer statistics run the in-memory code over the
-loaded pages, and no metadata catalog is needed to resolve them.
+version-3 page body. Its header contains the version byte, six u32 fields
+(entry count, begin count, stack depth, cycle column byte length, timer
+palette count and metadata pair count), then a flags byte. The body stores
+the open stack at the page start, metadata-to-spec pairs, the begin bitmap,
+and the metadata bitmap when flag bit 1 is set.
+
+The first cycle comes from the directory. Later cycles are varint deltas
+from the previous cycle. Flag bit 0 selects unsigned deltas for monotonic
+pages. Other pages use signed zigzag deltas. Signed deltas use the
+two's-complement difference, allowing the full u64 timestamp range.
+After the cycle column, the page stores timer IDs as varints in a local
+palette. Begin entries store one-byte palette indices for up to 256 IDs,
+or varint indices for larger palettes. The metadata bitmap is omitted on
+pages with no metadata timers, including the initial stack. Decoding
+yields an in-memory `Page` for the regular range and timer queries.
 
 The page directory (56 B per page) gives each page's begin and end cycle,
 blob, entry and begin counts and stack depth, threads concatenated in thread
@@ -117,18 +138,23 @@ order, so a time range maps to pages without scanning.
 
 ### Scopes
 
-- `ScopeDirectory` is a block index over directory blocks stored with the
-  scope blobs (256 scopes per block), so a scope query reads one small block.
-- Each scope's blob holds its instance count, total and direct-children time,
-  its 32 longest instances, and its callers and callees (count and time per
-  edge) over the whole trace.
-- Scopes with at most `--row-cap` instances (default 8,192) also store every
-  instance: thread, begin, duration, depth, caller, children time, flags.
+- `ScopeDirectory` records each block's first spec ID, last spec ID, row count
+  and blob reference. Each block can hold up to 64 scopes. A scope query
+  reads the block itself, whose records contain a spec ID delta, payload
+  length, and scope payload.
+- Each scope payload holds its instance count, total and direct-children
+  time, up to 32 longest instances, and its callers and callees (count and
+  time per edge) over the whole trace.
+- A nonzero `--row-cap` stores every instance for scopes up to the cap.
+  Instance rows store thread, begin, duration, depth, caller, children time,
+  and flags, ordered by begin cycle, thread, and depth. When there are at
+  most 32 rows, the reader derives the longest list from those rows.
   Range and thread questions about them read no pages, except the page or
   two where each *listed* instance begins (for its chain of enclosing
   scopes), and, for callees in a range, the pages of instances that have
   children.
-- Frequent scopes keep page postings (`PostingsDirectory`, `PostingsData`):
+- Scopes without instance rows keep page postings (`PostingsDirectory`,
+  `PostingsData`). This is the default (`--row-cap 0`). Postings list
   the pages where they begin or are open at the page start. Every instance,
   and every direct child of one, closes in such a page.
 
@@ -163,9 +189,15 @@ and text searches read the range's pages.
   interval the dashboard pass decodes, in or out of a GPU frame, per queue
   and sorted by start timestamp, with range queries in the trace's GPU
   timestamp domain and per-frame queries equal to the in-memory GPU index.
+  GPU page columns follow the row count and flags. They store record
+  sequence deltas, start deltas anchored at the directory's first start,
+  end deltas relative to starts, and optional duration deltas relative to
+  the nonnegative timestamp span. The kind is a bitmap, spec and name IDs
+  are varints, and frames use value/run-length varint pairs. Duration delta
+  bytes are present only when flag bit 0 is set.
 - `Digest`, `Dashboard`, `Inventory`: the `uasset utrace digest` output, the
-  dashboard object the web panels read, and the inventory, as LZ4 JSON, read
-  only on request. The dashboard is built with default dashboard options.
+  dashboard object the web panels read, and the inventory, as JSON read
+  only on request.
 
 ## Staleness
 
@@ -271,11 +303,11 @@ panel (index only) lists a scope's instances longest first with their call
 stacks, and its callers and callees, over the selected range or the whole
 capture; an instance opens on the timeline. The capture-wide panels (frames
 list, GPU, counters, memory, I/O, tasks, logs, capture) come from the
-embedded dashboard, loaded on request (2.2 MB on the Hex capture). GPU work
+embedded dashboard, loaded on request. GPU work
 is available per GPU frame through that panel; GPU intervals for a CPU range
 are not shown, because GPU timestamps are not mapped to the CPU clock.
 
-**Measurements.** Chromium on the same machine, index served by
+**Format v2 measurements.** Chromium on the same machine, index served by
 `web/scripts/range-server.mjs` on localhost (no network latency), from
 `web/e2e/utrace-index-real.spec.ts`. Times varied by up to 0.25 s between
 runs (Hex overview 0.47 to 0.70 s); requests and bytes were identical every run.

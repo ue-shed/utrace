@@ -61,7 +61,11 @@ impl<S: RangeSource> TraceIndex<S> {
                 rows: cursor.u32("Level.Rows")?,
                 first_begin: cursor.u64("Level.FirstBegin")?,
                 max_end: cursor.u64("Level.MaxEnd")?,
-                blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
+                blob: BlobRef::decode(
+                    &mut cursor.reader,
+                    self.file_len(),
+                    self.manifest().blob_codec,
+                )?,
             };
             if chunk.level as usize >= self.manifest().levels.len() {
                 return Err(IndexError::malformed("LevelDirectory", "unknown level"));

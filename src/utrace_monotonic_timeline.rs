@@ -543,6 +543,7 @@ enum PageColumns {
     },
     Encoded {
         entry_count: usize,
+        unsigned_cycles: bool,
         cycles: Vec<u8>,
         timer_ids: Vec<u8>,
     },
@@ -564,7 +565,7 @@ impl Page {
     }
 
     fn start_entry(&mut self, cycle: u64) -> usize {
-        self.end_cycle = cycle;
+        self.end_cycle = self.end_cycle.max(cycle);
         let entry_index = self.entry_count();
         if entry_index % 64 == 0 {
             self.begin_bits.push(0);
@@ -622,6 +623,7 @@ impl Page {
             &mut self.columns,
             PageColumns::Encoded {
                 entry_count: 0,
+                unsigned_cycles: true,
                 cycles: Vec::new(),
                 timer_ids: Vec::new(),
             },
@@ -629,10 +631,21 @@ impl Page {
             return;
         };
         let entry_count = cycles.len();
+        debug_assert!(
+            cycles
+                .first()
+                .is_none_or(|cycle| *cycle == self.begin_cycle)
+        );
         let mut encoded_cycles = Vec::with_capacity(entry_count.saturating_mul(3));
-        let mut previous_cycle = 0_u64;
-        for cycle in cycles {
-            append_varint(&mut encoded_cycles, zigzag_delta(cycle, previous_cycle));
+        let unsigned_cycles = cycles.windows(2).all(|pair| pair[0] <= pair[1]);
+        let mut previous_cycle = self.begin_cycle;
+        for cycle in cycles.into_iter().skip(1) {
+            let delta = if unsigned_cycles {
+                cycle - previous_cycle
+            } else {
+                zigzag_delta(cycle, previous_cycle)
+            };
+            append_varint(&mut encoded_cycles, delta);
             previous_cycle = cycle;
         }
         let mut encoded_timer_ids = Vec::with_capacity(timer_ids.len().saturating_mul(3));
@@ -648,6 +661,7 @@ impl Page {
         encoded_timer_ids.shrink_to_fit();
         self.columns = PageColumns::Encoded {
             entry_count,
+            unsigned_cycles,
             cycles: encoded_cycles,
             timer_ids: encoded_timer_ids,
         };
@@ -689,19 +703,24 @@ impl Page {
             }
             PageColumns::Encoded {
                 entry_count,
+                unsigned_cycles,
                 cycles,
                 timer_ids,
             } => {
                 let mut cycle_cursor = 0;
                 let mut timer_cursor = 0;
-                let mut cycle = 0_u64;
+                let mut cycle = self.begin_cycle;
                 let mut timer_id = 0_u64;
                 let mut timer_index = 0;
                 for entry_index in 0..*entry_count {
-                    let Some(delta) = read_varint(cycles, &mut cycle_cursor) else {
-                        break;
-                    };
-                    cycle = apply_zigzag_delta(cycle, delta);
+                    if entry_index != 0 {
+                        let Some(next) = read_varint(cycles, &mut cycle_cursor)
+                            .and_then(|delta| apply_cycle_delta(cycle, delta, *unsigned_cycles))
+                        else {
+                            break;
+                        };
+                        cycle = next;
+                    }
                     let decoded_timer = if self.is_begin(entry_index) {
                         let Some(delta) = read_varint(timer_ids, &mut timer_cursor) else {
                             break;
@@ -1127,6 +1146,9 @@ fn read_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
     for shift in (0..=63).step_by(7) {
         let byte = *input.get(*cursor)?;
         *cursor += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some(value);
@@ -1135,23 +1157,23 @@ fn read_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
     None
 }
 
-fn zigzag_delta(value: u64, previous: u64) -> u64 {
-    if value >= previous {
-        value.saturating_sub(previous).saturating_mul(2)
-    } else {
-        previous
-            .saturating_sub(value)
-            .saturating_mul(2)
-            .saturating_add(1)
-    }
+/// Signed deltas use the two's-complement difference so all u64 values
+/// round-trip, including transitions across the ends of the counter range.
+pub(crate) fn zigzag_delta(value: u64, previous: u64) -> u64 {
+    let delta = value.wrapping_sub(previous) as i64;
+    ((delta as u64) << 1) ^ ((delta >> 63) as u64)
 }
 
-fn apply_zigzag_delta(previous: u64, encoded: u64) -> u64 {
-    let magnitude = encoded >> 1;
-    if encoded & 1 == 0 {
-        previous.saturating_add(magnitude)
+pub(crate) fn apply_zigzag_delta(previous: u64, encoded: u64) -> u64 {
+    let delta = (encoded >> 1) ^ 0_u64.wrapping_sub(encoded & 1);
+    previous.wrapping_add(delta)
+}
+
+fn apply_cycle_delta(previous: u64, delta: u64, unsigned: bool) -> Option<u64> {
+    if unsigned {
+        previous.checked_add(delta)
     } else {
-        previous.saturating_sub(magnitude)
+        Some(apply_zigzag_delta(previous, delta))
     }
 }
 
@@ -1255,7 +1277,7 @@ mod tests {
         assert_eq!(result.intervals[0].end_cycle, 35);
         assert_eq!(result.intervals[1].name, "inner");
         assert_eq!(result.intervals[1].end_cycle, 30);
-        assert_eq!(index.stats().payload_bytes, 22);
+        assert_eq!(index.stats().payload_bytes, 21);
         assert_eq!(index.stats().uncompressed_payload_bytes, 56);
     }
 

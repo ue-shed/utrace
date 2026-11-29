@@ -9,20 +9,20 @@
 
 use std::borrow::Borrow;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uasset_parser::{ArchiveLimits, Reader};
 
 use super::{
     Catalog, CpuMonotonicTimelineIndex, CpuTimerRef, MetadataCatalogRecord, OpenScope, Page,
     PageColumns, SpecCatalogRecord, StringRef, ThreadTimeline, TimelineView, append_varint,
-    apply_zigzag_delta, text_at, zigzag_delta,
+    apply_cycle_delta, apply_zigzag_delta, read_varint, text_at, zigzag_delta,
 };
 use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult};
 use crate::utrace_timeline::{CpuTimelineIndexInfo, TimelineIndexError};
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
 
 /// Version of the page body layout, stored in every page.
-pub(crate) const PAGE_FORMAT_VERSION: u8 = 2;
+pub(crate) const PAGE_FORMAT_VERSION: u8 = 3;
 /// Upper bound on entries in one stored page. Pages normally hold 8192
 /// entries (or a small multiple when merged); deep stacks can extend a page
 /// to at least its checkpoint depth.
@@ -113,6 +113,7 @@ impl<'a> TimelineExport<'a> {
         threads
     }
 
+    #[cfg(test)]
     /// Resolve a timer to the spec id its catalog record names. Unresolved
     /// metadata maps to [`UNRESOLVED_SPEC`], matching in-memory query output.
     pub(crate) fn resolve_spec(&self, timer: CpuTimerRef) -> u32 {
@@ -177,12 +178,27 @@ pub(crate) fn for_each_page_timer(page: &Page, mut visit: impl FnMut(CpuTimerRef
     for open in &page.initial_stack {
         visit(open.timer, false);
     }
-    page.for_each_entry(|_, _, timer| {
-        if let Some(timer) = timer {
-            visit(timer, true);
+    for_each_begin_timer(page, |timer| visit(timer, true));
+}
+
+fn for_each_begin_timer(page: &Page, mut visit: impl FnMut(CpuTimerRef)) {
+    match &page.columns {
+        PageColumns::Open { timer_ids, .. } => {
+            for (index, &id) in timer_ids.iter().enumerate() {
+                visit(page.timer_ref(index, id));
+            }
         }
-        true
-    });
+        PageColumns::Encoded { timer_ids, .. } => {
+            let mut cursor = 0;
+            let mut id = 0;
+            let mut index = 0;
+            while let Some(delta) = read_varint(timer_ids, &mut cursor) {
+                id = apply_zigzag_delta(id, delta);
+                visit(page.timer_ref(index, id as u32));
+                index += 1;
+            }
+        }
+    }
 }
 
 fn begin_count(page: &Page) -> u32 {
@@ -208,37 +224,52 @@ pub(crate) fn encode_page_body(
     };
     let PageColumns::Encoded {
         entry_count,
+        unsigned_cycles,
         cycles,
-        timer_ids,
+        ..
     } = &page.columns
     else {
         unreachable!("page columns were encoded above");
     };
-    let mut pairs = page
-        .initial_stack
-        .iter()
-        .map(|open| open.timer)
-        .filter_map(|timer| match timer {
-            CpuTimerRef::Metadata(id) => Some((id, resolve(timer))),
-            CpuTimerRef::Spec(_) => None,
-        })
-        .collect::<Vec<_>>();
-    page.for_each_entry(|_, _, timer| {
-        if let Some(timer @ CpuTimerRef::Metadata(id)) = timer {
-            pairs.push((id, resolve(timer)));
+    let mut dictionary = FxHashMap::default();
+    let mut palette = Vec::new();
+    let mut indices = Vec::with_capacity(begin_count(page) as usize);
+    let mut metadata_ids = FxHashSet::default();
+    for_each_page_timer(page, |timer, began| {
+        let id = match timer {
+            CpuTimerRef::Metadata(id) => {
+                metadata_ids.insert(id);
+                id
+            }
+            CpuTimerRef::Spec(id) => id,
+        };
+        if began {
+            let index = *dictionary.entry(id).or_insert_with(|| {
+                let index = palette.len();
+                palette.push(id);
+                index
+            });
+            indices.push(index);
         }
-        true
     });
-    pairs.sort_unstable();
-    pairs.dedup_by_key(|pair| pair.0);
+    let mut metadata_ids = metadata_ids.into_iter().collect::<Vec<_>>();
+    metadata_ids.sort_unstable();
     let u32_of = |value: usize| u32::try_from(value).expect("page sizes are bounded by facts");
     out.push(PAGE_FORMAT_VERSION);
     out.extend_from_slice(&u32_of(*entry_count).to_le_bytes());
-    out.extend_from_slice(&begin_count(page).to_le_bytes());
+    out.extend_from_slice(&u32_of(indices.len()).to_le_bytes());
     out.extend_from_slice(&u32_of(page.initial_stack.len()).to_le_bytes());
     out.extend_from_slice(&u32_of(cycles.len()).to_le_bytes());
-    out.extend_from_slice(&u32_of(timer_ids.len()).to_le_bytes());
-    out.extend_from_slice(&u32_of(pairs.len()).to_le_bytes());
+    out.extend_from_slice(&u32_of(palette.len()).to_le_bytes());
+    out.extend_from_slice(&u32_of(metadata_ids.len()).to_le_bytes());
+    out.push(
+        if *unsigned_cycles { UNSIGNED_CYCLES } else { 0 }
+            | if metadata_ids.is_empty() {
+                0
+            } else {
+                HAS_METADATA
+            },
+    );
     let mut previous = 0_u64;
     for open in &page.initial_stack {
         append_varint(out, zigzag_delta(open.start_cycle, previous));
@@ -246,19 +277,31 @@ pub(crate) fn encode_page_body(
         append_varint(out, timer_tag(open.timer));
     }
     let mut previous = 0_u32;
-    for (metadata_id, spec_id) in &pairs {
-        append_varint(out, u64::from(metadata_id - previous));
-        previous = *metadata_id;
-        append_varint(out, u64::from(*spec_id));
+    for &id in &metadata_ids {
+        append_varint(out, u64::from(id - previous));
+        previous = id;
+        append_varint(out, u64::from(resolve(CpuTimerRef::Metadata(id))));
     }
     for word in &page.begin_bits {
         out.extend_from_slice(&word.to_le_bytes());
     }
-    for word in &page.metadata_bits {
-        out.extend_from_slice(&word.to_le_bytes());
+    if !metadata_ids.is_empty() {
+        for word in &page.metadata_bits {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
     }
     out.extend_from_slice(cycles);
-    out.extend_from_slice(timer_ids);
+    let small_palette = palette.len() <= 256;
+    for id in palette {
+        append_varint(out, u64::from(id));
+    }
+    if small_palette {
+        out.extend(indices.into_iter().map(|index| index as u8));
+    } else {
+        for index in indices {
+            append_varint(out, index as u64);
+        }
+    }
 }
 
 /// A page read back from disk with the metadata it resolves.
@@ -268,7 +311,9 @@ pub(crate) struct DiskPage {
     pub(crate) metadata: Vec<(u32, u32)>,
 }
 
-const PAGE_HEADER_BYTES: usize = 25;
+const PAGE_HEADER_BYTES: usize = 26;
+const UNSIGNED_CYCLES: u8 = 1;
+const HAS_METADATA: u8 = 2;
 
 /// Decode a page body. Every count is validated against the format limits
 /// and the remaining body bytes before allocating.
@@ -293,9 +338,18 @@ pub(crate) fn decode_page_body(
     let begin_count = reader.read_u32("Page.BeginCount")?;
     let stack_depth = reader.read_u32("Page.StackDepth")?;
     let cycles_len = reader.read_u32("Page.CyclesLen")? as usize;
-    let timer_ids_len = reader.read_u32("Page.TimerIdsLen")? as usize;
+    let palette_count = reader.read_u32("Page.PaletteCount")?;
     let pair_count = reader.read_u32("Page.MetadataCount")?;
-    if entry_count > MAX_PAGE_ENTRIES
+    let flags = reader.read_u8("Page.Flags")?;
+    let unsigned_cycles = flags & UNSIGNED_CYCLES != 0;
+    let has_metadata = flags & HAS_METADATA != 0;
+    if flags & !(UNSIGNED_CYCLES | HAS_METADATA) != 0
+        || has_metadata != (pair_count != 0)
+        || palette_count > begin_count
+        || (palette_count == 0) != (begin_count == 0)
+        || entry_count == 0
+        || cycles_len < (entry_count as usize - 1)
+        || entry_count > MAX_PAGE_ENTRIES
         || begin_count > entry_count
         || stack_depth > MAX_PAGE_STACK_DEPTH
         || pair_count > begin_count.saturating_add(stack_depth)
@@ -332,17 +386,80 @@ pub(crate) fn decode_page_body(
         previous = id;
         metadata.push((id, spec));
     }
+    let metadata_has = |id| metadata.binary_search_by_key(&id, |&(id, _)| id).is_ok();
+    if initial_stack.iter().any(|open| match open.timer {
+        CpuTimerRef::Metadata(id) => !metadata_has(id),
+        CpuTimerRef::Spec(_) => false,
+    }) {
+        return Err(PageDecodeError("page stack metadata is missing".into()));
+    }
     let begin_words = (entry_count as usize).div_ceil(64);
-    let metadata_words = (begin_count as usize).div_ceil(64);
     let begin_bits = read_words(&mut reader, begin_words, "Page.BeginBits")?;
-    let metadata_bits = read_words(&mut reader, metadata_words, "Page.MetadataBits")?;
-    if begin_bits.iter().map(|word| word.count_ones()).sum::<u32>() != begin_count {
+    if !padding_is_zero(&begin_bits, entry_count)
+        || begin_bits.iter().map(|word| word.count_ones()).sum::<u32>() != begin_count
+    {
         return Err(PageDecodeError(
             "page begin bitmap disagrees with its begin count".into(),
         ));
     }
-    let cycles = reader.read_bytes(cycles_len, "Page.Cycles")?.to_vec();
-    let timer_ids = reader.read_bytes(timer_ids_len, "Page.TimerIds")?.to_vec();
+    let metadata_bits = if has_metadata {
+        let words = (begin_count as usize).div_ceil(64);
+        let bits = read_words(&mut reader, words, "Page.MetadataBits")?;
+        if !padding_is_zero(&bits, begin_count) {
+            return Err(PageDecodeError(
+                "page metadata bitmap has nonzero padding".into(),
+            ));
+        }
+        bits
+    } else {
+        Vec::new()
+    };
+    let cycles = reader.read_bytes(cycles_len, "Page.Cycles")?;
+    let mut cycle = begin_cycle;
+    let mut max_cycle = begin_cycle;
+    let mut cursor = 0;
+    for _ in 1..entry_count {
+        cycle = read_varint(cycles, &mut cursor)
+            .and_then(|delta| apply_cycle_delta(cycle, delta, unsigned_cycles))
+            .ok_or_else(|| PageDecodeError("invalid page cycle delta".into()))?;
+        max_cycle = max_cycle.max(cycle);
+    }
+    if cursor != cycles.len() || max_cycle != end_cycle {
+        return Err(PageDecodeError(
+            "page cycles disagree with the directory or length".into(),
+        ));
+    }
+    let capacity = reader.checked_vec_capacity::<u32>(palette_count as usize, 1, "Page.Palette")?;
+    let mut palette = Vec::with_capacity(capacity);
+    for _ in 0..palette_count {
+        let id = u32::try_from(read_reader_varint(&mut reader)?)
+            .map_err(|_| PageDecodeError("page palette id exceeds u32".into()))?;
+        palette.push(id);
+    }
+    let capacity =
+        reader.checked_vec_capacity::<u8>(begin_count as usize, 1, "Page.TimerIndices")?;
+    let mut timer_ids = Vec::with_capacity(capacity);
+    let mut previous_id = 0;
+    for index in 0..begin_count as usize {
+        let palette_index = if palette_count <= 256 {
+            usize::from(reader.read_u8("Page.TimerIndex")?)
+        } else {
+            usize::try_from(read_reader_varint(&mut reader)?)
+                .map_err(|_| PageDecodeError("page palette index exceeds usize".into()))?
+        };
+        let id = *palette
+            .get(palette_index)
+            .ok_or_else(|| PageDecodeError("page palette index is out of range".into()))?;
+        if metadata_bits
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+            && !metadata_has(id)
+        {
+            return Err(PageDecodeError("page timer metadata is missing".into()));
+        }
+        append_varint(&mut timer_ids, zigzag_delta(u64::from(id), previous_id));
+        previous_id = u64::from(id);
+    }
     if reader.remaining() != 0 {
         return Err(PageDecodeError("page body has trailing bytes".into()));
     }
@@ -355,12 +472,18 @@ pub(crate) fn decode_page_body(
             metadata_bits,
             columns: PageColumns::Encoded {
                 entry_count: entry_count as usize,
-                cycles,
+                unsigned_cycles,
+                cycles: cycles.to_vec(),
                 timer_ids,
             },
         },
         metadata,
     })
+}
+
+fn padding_is_zero(words: &[u64], count: u32) -> bool {
+    let bits = count % 64;
+    bits == 0 || words.last().is_some_and(|word| word >> bits == 0)
 }
 
 fn read_words(
@@ -380,14 +503,15 @@ fn read_reader_varint(reader: &mut Reader<'_>) -> Result<u64, PageDecodeError> {
     let mut value = 0_u64;
     for shift in (0..=63).step_by(7) {
         let byte = reader.read_u8("Page.Varint")?;
+        if shift == 63 && byte > 1 {
+            break;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok(value);
         }
     }
-    Err(PageDecodeError(
-        "page varint is longer than 10 bytes".into(),
-    ))
+    Err(PageDecodeError("page varint exceeds u64".into()))
 }
 
 /// `id << 1 | is_metadata`.
@@ -414,6 +538,12 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
+    pub(crate) fn from_pairs(pairs: impl Iterator<Item = (u32, u32)>) -> Self {
+        Self {
+            metadata: pairs.collect(),
+        }
+    }
+
     pub(crate) fn extend(&mut self, pairs: &[(u32, u32)]) {
         self.metadata.extend(pairs.iter().copied());
     }
@@ -825,6 +955,43 @@ mod tests {
             true
         });
         out
+    }
+
+    #[test]
+    fn page_round_trips_wide_palette_and_backwards_cycles() {
+        let mut page = Page::new(1 << 63, &[]);
+        for id in 0..300 {
+            page.append_begin((1 << 63) + u64::from(id), CpuTimerRef::Spec(id));
+        }
+        page.append_end(5);
+        page.append_end(u64::MAX);
+        page.append_end(4);
+        let mut body = Vec::new();
+        encode_page_body(&page, |_| unreachable!(), &mut body);
+        assert_eq!(body[25], 0);
+        let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle).unwrap();
+        assert_eq!(entries(&decoded.page), entries(&page));
+        assert!(decoded.page.metadata_bits.is_empty());
+        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle - 1).is_err());
+
+        // Damage the last two-byte palette index, retaining its encoded width.
+        let len = body.len();
+        body[len - 2..].copy_from_slice(&[0xff, 0x7f]);
+        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle).is_err());
+    }
+
+    #[test]
+    fn page_omits_first_cycle_and_clears_metadata_flag() {
+        let mut page = Page::new(u64::MAX - 4, &[]);
+        page.append_begin(u64::MAX - 4, CpuTimerRef::Spec(1));
+        page.append_end(u64::MAX);
+        let mut body = Vec::new();
+        encode_page_body(&page, |_| unreachable!(), &mut body);
+        assert_eq!(body[25], UNSIGNED_CYCLES);
+        assert_eq!(&body[13..17], &1_u32.to_le_bytes());
+        assert_eq!(body.len(), PAGE_HEADER_BYTES + 8 + 1 + 1 + 1);
+        let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle).unwrap();
+        assert_eq!(entries(&decoded.page), entries(&page));
     }
 
     #[test]

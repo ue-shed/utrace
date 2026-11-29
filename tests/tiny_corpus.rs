@@ -671,7 +671,10 @@ fn bundle_cli_writes_the_index_and_names_it() {
     let index = index.unwrap();
     assert_eq!(manifest["files"]["index"]["path"], "index.utidx");
     assert_eq!(manifest["files"]["index"]["bytes"], index.len());
-    assert_eq!(manifest["files"]["index"]["format_version"], 2);
+    assert_eq!(
+        manifest["files"]["index"]["format_version"],
+        utrace_parser::utrace_index::FORMAT_VERSION
+    );
     // The index describes the same capture the bundle names.
     let info: Value = serde_json::from_slice(&index_info.stdout).unwrap();
     assert_eq!(

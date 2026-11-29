@@ -6,12 +6,79 @@
 //! reports them.
 
 use super::IndexError;
-use super::build::unzigzag;
-use super::format::{BLOB_REF_LEN, BlobRef, Cursor, SectionKind};
+use super::build::{unzigzag, zigzag};
+use super::format::{BLOB_REF_LEN, BlobRef, Cursor, PutLe, SectionKind};
 use super::model::{CycleRange, GpuIntervalRow, GpuQuery, GpuRangeResult, MAX_ROW_LIMIT};
+use super::query::optional_id;
 use super::reader::{TraceIndex, fixed_count};
 use super::source::RangeSource;
 use crate::utrace::{GpuTimelineDashboard, GpuTimelineInterval, GpuTimelineIntervalKind};
+use crate::utrace_gpu_timeline::CapturedGpuInterval;
+
+pub(crate) const GPU_PAGE_ROWS: usize = 2_048;
+const GPU_DURATION_DELTAS: u8 = 1;
+
+pub(crate) fn encode_gpu_page(sequences: &[u32], captured: &[CapturedGpuInterval]) -> Vec<u8> {
+    let intervals = || {
+        sequences
+            .iter()
+            .map(|&sequence| &captured[sequence as usize])
+    };
+    let duration_deltas = intervals()
+        .any(|row| row.duration != row.end_timestamp.saturating_sub(row.start_timestamp));
+    let mut out = Vec::new();
+    out.put_varint(sequences.len() as u64);
+    out.put_u8(if duration_deltas {
+        GPU_DURATION_DELTAS
+    } else {
+        0
+    });
+    let mut previous = 0;
+    for &sequence in sequences {
+        let sequence = u64::from(sequence);
+        out.put_varint(zigzag(sequence, previous));
+        previous = sequence;
+    }
+    let mut previous = captured[sequences[0] as usize].start_timestamp;
+    for row in intervals() {
+        out.put_varint(zigzag(row.start_timestamp, previous));
+        previous = row.start_timestamp;
+    }
+    for row in intervals() {
+        out.put_varint(zigzag(row.end_timestamp, row.start_timestamp));
+    }
+    if duration_deltas {
+        for row in intervals() {
+            let span = row.end_timestamp.saturating_sub(row.start_timestamp);
+            out.put_varint(zigzag(row.duration, span));
+        }
+    }
+    for chunk in sequences.chunks(8) {
+        let kinds = chunk
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (index, &sequence)| {
+                let is_breadcrumb =
+                    captured[sequence as usize].kind == GpuTimelineIntervalKind::Breadcrumb;
+                bits | (u8::from(is_breadcrumb) << index)
+            });
+        out.put_u8(kinds);
+    }
+    for row in intervals() {
+        out.put_varint(row.spec_id.map_or(0, |id| u64::from(id) + 1));
+    }
+    for row in intervals() {
+        out.put_varint(u64::from(row.name_id));
+    }
+    for run in sequences
+        .chunk_by(|&left, &right| captured[left as usize].frame == captured[right as usize].frame)
+    {
+        let frame = captured[run[0] as usize].frame;
+        out.put_varint(frame.map_or(0, |frame| u64::from(frame) + 1));
+        out.put_varint(run.len() as u64);
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug)]
 struct GpuPage {
@@ -33,7 +100,14 @@ pub(crate) struct GpuDirectory {
 /// One stored GPU interval with its record order.
 struct GpuRecord {
     sequence: u32,
-    row: GpuIntervalRow,
+    queue_id: u32,
+    name_id: u32,
+    kind: GpuTimelineIntervalKind,
+    spec_id: Option<u32>,
+    start: u64,
+    end: u64,
+    duration: u64,
+    frame_number: Option<u32>,
 }
 
 impl<S: RangeSource> TraceIndex<S> {
@@ -55,13 +129,27 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut cursor = Cursor::new(&directory);
         let mut pages = Vec::with_capacity(count);
         for _ in 0..count {
-            pages.push(GpuPage {
+            let page = GpuPage {
                 queue_id: cursor.u32("GpuPage.Queue")?,
                 rows: cursor.u32("GpuPage.Rows")?,
                 first_start: cursor.u64("GpuPage.FirstStart")?,
                 max_end: cursor.u64("GpuPage.MaxEnd")?,
-                blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
-            });
+                blob: BlobRef::decode(
+                    &mut cursor.reader,
+                    self.file_len(),
+                    self.manifest().blob_codec,
+                )?,
+            };
+            if page.rows == 0
+                || page.rows as usize > GPU_PAGE_ROWS
+                || page.first_start > page.max_end
+            {
+                return Err(IndexError::malformed(
+                    "GpuDirectory",
+                    "invalid page row count or time range",
+                ));
+            }
+            pages.push(page);
         }
         let name_count = self
             .manifest()
@@ -75,6 +163,16 @@ impl<S: RangeSource> TraceIndex<S> {
         }
         cursor.finish("GpuNames")?;
         let frame_count = fixed_count(&frames, 32, "GpuFrames")?;
+        let declared_frames = self
+            .manifest()
+            .section(SectionKind::GpuFrames)
+            .map_or(0, |section| section.item_count);
+        if frame_count as u64 != declared_frames {
+            return Err(IndexError::malformed(
+                "GpuFrames",
+                "frame count disagrees with the manifest",
+            ));
+        }
         let mut cursor = Cursor::new(&frames);
         let mut frame_list = Vec::with_capacity(frame_count);
         for _ in 0..frame_count {
@@ -106,61 +204,7 @@ impl<S: RangeSource> TraceIndex<S> {
         )?;
         let mut records = Vec::new();
         for (page, bytes) in pages.iter().zip(raw) {
-            let mut cursor = Cursor::new(&bytes);
-            let count = cursor.varint("GpuPage.Count")?;
-            if count != u64::from(page.rows) {
-                return Err(IndexError::malformed(
-                    "GpuPage",
-                    "row count disagrees with the directory",
-                ));
-            }
-            let mut previous = 0;
-            for _ in 0..count {
-                let sequence = cursor.varint_u32("Gpu.Sequence")?;
-                let start = unzigzag(previous, cursor.varint("Gpu.Start")?);
-                previous = start;
-                let end = unzigzag(start, cursor.varint("Gpu.End")?);
-                let duration = cursor.varint("Gpu.Duration")?;
-                let kind = match cursor.u8("Gpu.Kind")? {
-                    0 => GpuTimelineIntervalKind::Work,
-                    1 => GpuTimelineIntervalKind::Breadcrumb,
-                    _ => return Err(IndexError::malformed("Gpu.Kind", "unknown kind")),
-                };
-                let spec_id = match cursor.varint("Gpu.Spec")? {
-                    0 => None,
-                    value => Some(
-                        u32::try_from(value - 1)
-                            .map_err(|_| IndexError::malformed("Gpu.Spec", "exceeds u32"))?,
-                    ),
-                };
-                let name_id = cursor.varint("Gpu.Name")? as usize;
-                let name = directory
-                    .names
-                    .get(name_id)
-                    .ok_or_else(|| IndexError::malformed("Gpu.Name", "name out of range"))?
-                    .clone();
-                let frame_number = match cursor.varint("Gpu.Frame")? {
-                    0 => None,
-                    value => Some(
-                        u32::try_from(value - 1)
-                            .map_err(|_| IndexError::malformed("Gpu.Frame", "exceeds u32"))?,
-                    ),
-                };
-                records.push(GpuRecord {
-                    sequence,
-                    row: GpuIntervalRow {
-                        queue_id: page.queue_id,
-                        kind,
-                        spec_id,
-                        name,
-                        start_timestamp: start,
-                        end_timestamp: end,
-                        duration,
-                        frame_number,
-                    },
-                });
-            }
-            cursor.finish("GpuPage")?;
+            records.extend(decode_gpu_page(page, &bytes, directory.names.len())?);
         }
         Ok(records)
     }
@@ -186,21 +230,10 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut rows = self
             .gpu_records(&pages)?
             .into_iter()
-            .filter(|record| {
-                let row = &record.row;
-                row.start_timestamp < range.end_cycle
-                    && row.end_timestamp.max(row.start_timestamp) > range.start_cycle
-            })
+            .filter(|row| row.start < range.end_cycle && row.end.max(row.start) > range.start_cycle)
             .collect::<Vec<_>>();
         let interval_count = rows.len() as u64;
-        rows.sort_by_key(|record| {
-            (
-                record.row.start_timestamp,
-                record.row.end_timestamp,
-                record.row.queue_id,
-                record.sequence,
-            )
-        });
+        rows.sort_by_key(|row| (row.start, row.end, row.queue_id, row.sequence));
         let limit = query.limit.clamp(1, MAX_ROW_LIMIT);
         rows.truncate(limit);
         Ok(GpuRangeResult {
@@ -208,7 +241,19 @@ impl<S: RangeSource> TraceIndex<S> {
             queue_count: queues.len() as u64,
             interval_count,
             truncated: interval_count > rows.len() as u64,
-            intervals: rows.into_iter().map(|record| record.row).collect(),
+            intervals: rows
+                .into_iter()
+                .map(|row| GpuIntervalRow {
+                    queue_id: row.queue_id,
+                    kind: row.kind,
+                    spec_id: row.spec_id,
+                    name: directory.names[row.name_id as usize].clone(),
+                    start_timestamp: row.start,
+                    end_timestamp: row.end,
+                    duration: row.duration,
+                    frame_number: row.frame_number,
+                })
+                .collect(),
         })
     }
 
@@ -240,7 +285,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut records = self
             .gpu_records(&pages)?
             .into_iter()
-            .filter(|record| record.row.frame_number == Some(frame_number))
+            .filter(|record| record.frame_number == Some(frame_number))
             .collect::<Vec<_>>();
         records.sort_by_key(|record| record.sequence);
         records.truncate(limit);
@@ -253,13 +298,13 @@ impl<S: RangeSource> TraceIndex<S> {
             intervals: records
                 .into_iter()
                 .map(|record| GpuTimelineInterval {
-                    queue_id: record.row.queue_id,
-                    kind: record.row.kind,
-                    spec_id: record.row.spec_id,
-                    name: record.row.name,
-                    start_timestamp: record.row.start_timestamp,
-                    end_timestamp: record.row.end_timestamp,
-                    duration: record.row.duration,
+                    queue_id: record.queue_id,
+                    kind: record.kind,
+                    spec_id: record.spec_id,
+                    name: directory.names[record.name_id as usize].clone(),
+                    start_timestamp: record.start,
+                    end_timestamp: record.end,
+                    duration: record.duration,
                 })
                 .collect(),
         })
@@ -268,5 +313,189 @@ impl<S: RangeSource> TraceIndex<S> {
     /// GPU frame numbers with intervals.
     pub(crate) fn gpu_frame_numbers(&self) -> Result<Vec<u32>, IndexError> {
         Ok(self.gpu()?.frames.iter().map(|frame| frame.0).collect())
+    }
+}
+
+fn decode_gpu_page(
+    page: &GpuPage,
+    bytes: &[u8],
+    names: usize,
+) -> Result<Vec<GpuRecord>, IndexError> {
+    let mut cursor = Cursor::new(bytes);
+    let count = cursor.varint("GpuPage.Count")?;
+    if count != u64::from(page.rows) || count == 0 || count > GPU_PAGE_ROWS as u64 {
+        return Err(IndexError::malformed(
+            "GpuPage",
+            "invalid row count or directory mismatch",
+        ));
+    }
+    let flags = cursor.u8("GpuPage.Flags")?;
+    if flags & !GPU_DURATION_DELTAS != 0 {
+        return Err(IndexError::malformed("GpuPage", "unknown flags"));
+    }
+    let has_durations = flags & GPU_DURATION_DELTAS != 0;
+    let capacity =
+        cursor.capacity::<GpuRecord>(count, 5 + usize::from(has_durations), "GpuPage.Columns")?;
+    let bitmap_len = capacity.div_ceil(8);
+    let min_bytes = capacity * (5 + usize::from(has_durations)) + bitmap_len + 2;
+    if cursor.reader.remaining() < min_bytes as u64 {
+        return Err(IndexError::malformed(
+            "GpuPage",
+            "columns exceed the page length",
+        ));
+    }
+
+    let mut records = Vec::with_capacity(capacity);
+    let mut previous = 0;
+    for _ in 0..capacity {
+        let sequence = unzigzag(previous, cursor.varint("Gpu.Sequence")?);
+        previous = sequence;
+        let sequence = u32::try_from(sequence)
+            .map_err(|_| IndexError::malformed("Gpu.Sequence", "exceeds u32"))?;
+        records.push(GpuRecord {
+            sequence,
+            queue_id: page.queue_id,
+            name_id: 0,
+            kind: GpuTimelineIntervalKind::Work,
+            spec_id: None,
+            start: 0,
+            end: 0,
+            duration: 0,
+            frame_number: None,
+        });
+    }
+    let mut previous = page.first_start;
+    for (index, record) in records.iter_mut().enumerate() {
+        let start = unzigzag(previous, cursor.varint("Gpu.Start")?);
+        if start < previous || (index == 0 && start != previous) {
+            return Err(IndexError::malformed(
+                "Gpu.Start",
+                "timestamps are unsorted or disagree with the directory",
+            ));
+        }
+        record.start = start;
+        previous = start;
+    }
+    let mut max_end = 0;
+    for record in &mut records {
+        let start = record.start;
+        let end = unzigzag(start, cursor.varint("Gpu.End")?);
+        record.end = end;
+        record.duration = end.saturating_sub(start);
+        max_end = max_end.max(start).max(end);
+    }
+    if max_end != page.max_end {
+        return Err(IndexError::malformed(
+            "Gpu.End",
+            "timestamps disagree with the directory",
+        ));
+    }
+    if has_durations {
+        for record in &mut records {
+            record.duration = unzigzag(record.duration, cursor.varint("Gpu.Duration")?);
+        }
+    }
+    let kinds = cursor.reader.read_bytes(bitmap_len, "Gpu.Kinds")?;
+    let padding = capacity % 8;
+    if padding != 0 && kinds[bitmap_len - 1] >> padding != 0 {
+        return Err(IndexError::malformed(
+            "Gpu.Kinds",
+            "bitmap has nonzero padding",
+        ));
+    }
+    for (index, record) in records.iter_mut().enumerate() {
+        if kinds[index / 8] & (1 << (index % 8)) != 0 {
+            record.kind = GpuTimelineIntervalKind::Breadcrumb;
+        }
+        record.spec_id = optional_id(cursor.varint("Gpu.Spec")?, "Gpu.Spec")?;
+    }
+    for record in &mut records {
+        let name_id = cursor.varint_u32("Gpu.Name")?;
+        if name_id as usize >= names {
+            return Err(IndexError::malformed("Gpu.Name", "name out of range"));
+        }
+        record.name_id = name_id;
+    }
+    let mut remaining = records.as_mut_slice();
+    while !remaining.is_empty() {
+        let frame = optional_id(cursor.varint("Gpu.Frame")?, "Gpu.Frame")?;
+        let len = cursor.varint_u32("Gpu.FrameRunLength")? as usize;
+        if len == 0 || len > remaining.len() {
+            return Err(IndexError::malformed(
+                "Gpu.Frame",
+                "invalid frame run length",
+            ));
+        }
+        let (run, rest) = remaining.split_at_mut(len);
+        for record in run {
+            record.frame_number = frame;
+        }
+        remaining = rest;
+    }
+    cursor.finish("GpuPage")?;
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_columns_handle_duration_adjustments_and_reject_invalid_runs() {
+        let mut captured = [
+            CapturedGpuInterval {
+                queue_id: 2,
+                kind: GpuTimelineIntervalKind::Breadcrumb,
+                spec_id: Some(u32::MAX),
+                name_id: 0,
+                start_timestamp: 90,
+                end_timestamp: 88,
+                duration: 7,
+                frame: Some(3),
+            },
+            CapturedGpuInterval {
+                queue_id: 2,
+                kind: GpuTimelineIntervalKind::Work,
+                spec_id: None,
+                name_id: 1,
+                start_timestamp: 70,
+                end_timestamp: 80,
+                duration: 7,
+                frame: Some(3),
+            },
+        ];
+        let page = GpuPage {
+            queue_id: 2,
+            rows: 2,
+            first_start: 70,
+            max_end: 90,
+            blob: BlobRef::default(),
+        };
+        let mut body = encode_gpu_page(&[1, 0], &captured);
+        assert_eq!(body[1], GPU_DURATION_DELTAS);
+        let decoded = decode_gpu_page(&page, &body, 2).unwrap();
+        for (record, sequence) in decoded.iter().zip([1, 0]) {
+            let expected = &captured[sequence];
+            assert_eq!(record.sequence as usize, sequence);
+            assert_eq!(record.spec_id, expected.spec_id);
+            assert_eq!(record.name_id, expected.name_id);
+            assert_eq!(record.kind, expected.kind);
+            assert_eq!(record.end, expected.end_timestamp);
+            assert_eq!(record.duration, expected.duration);
+            assert_eq!(record.frame_number, expected.frame);
+        }
+
+        *body.last_mut().unwrap() = 3;
+        assert!(decode_gpu_page(&page, &body, 2).is_err());
+        *body.last_mut().unwrap() = 0;
+        assert!(decode_gpu_page(&page, &body, 2).is_err());
+
+        captured[0].duration = 0;
+        captured[1].duration = 10;
+        let body = encode_gpu_page(&[1, 0], &captured);
+        assert_eq!(body[1], 0);
+        let decoded = decode_gpu_page(&page, &body, 2).unwrap();
+        assert_eq!(decoded[0].duration, 10);
+        assert_eq!(decoded[1].duration, 0);
     }
 }

@@ -13,8 +13,8 @@ use serde::Serialize;
 
 use super::IndexError;
 use super::format::{
-    BLOB_REF_LEN, BlobRef, Codec, Cursor, DIRECTORY_ENTRY_LEN, DirectoryEntry, Manifest,
-    SectionEntry, SectionKind, TRAILER_LEN, ThreadEntry, checksum, decode_directory_entry,
+    BLOB_REF_LEN, BlobRef, Cursor, DIRECTORY_ENTRY_LEN, DirectoryEntry, Manifest, SectionEntry,
+    SectionKind, TRAILER_LEN, ThreadEntry, checksum, decode_directory_entry,
     decode_manifest_region, decode_trailer, inflate, inflate_blob,
 };
 use super::model::{
@@ -251,7 +251,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let raw = blobs
             .iter()
             .zip(stored)
-            .map(|(blob, bytes)| inflate_blob(blob, bytes, what))
+            .map(|(blob, bytes)| inflate_blob(blob, bytes, self.manifest.blob_codec, what))
             .collect();
         self.charge(started, |profile| &mut profile.section_decode_ms);
         raw
@@ -415,7 +415,11 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut cursor = Cursor::new(bytes);
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            entries.push(decode_directory_entry(&mut cursor, self.file_len)?);
+            entries.push(decode_directory_entry(
+                &mut cursor,
+                self.file_len,
+                self.manifest.blob_codec,
+            )?);
         }
         Ok(entries)
     }
@@ -462,7 +466,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let started = Stopwatch::start();
         let mut pages = Vec::with_capacity(entries.len());
         for (entry, bytes) in entries.iter().zip(stored) {
-            let body = inflate_blob(&entry.blob, bytes, "page")?;
+            let body = inflate_blob(&entry.blob, bytes, self.manifest.blob_codec, "page")?;
             let page = decode_page_body(&body, entry.begin_cycle, entry.end_cycle)?;
             resolver.extend(&page.metadata);
             pages.push(page.page);
@@ -659,7 +663,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 first_id: cursor.u32("MetadataBlock.FirstId")?,
                 last_id: cursor.u32("MetadataBlock.LastId")?,
                 rows: cursor.u32("MetadataBlock.Rows")?,
-                blob: BlobRef::decode(&mut cursor.reader, self.file_len)?,
+                blob: BlobRef::decode(&mut cursor.reader, self.file_len, self.manifest.blob_codec)?,
             };
             if block.first_id > block.last_id
                 || blocks
@@ -945,10 +949,7 @@ fn inflate_section(entry: &SectionEntry, stored: Vec<u8>) -> Result<Vec<u8>, Ind
             "checksum mismatch",
         ));
     }
-    match entry.codec {
-        Codec::Raw => Ok(stored),
-        Codec::Lz4 => inflate(&stored, entry.raw_len as usize, "section"),
-    }
+    inflate(entry.codec, stored, entry.raw_len as usize, "section")
 }
 
 pub(crate) fn fixed_count(
@@ -989,17 +990,4 @@ fn check_text(text: &[u8], (offset, len): TextRef, what: &'static str) -> Result
 
 fn text_of(text: &[u8], (offset, len): TextRef) -> String {
     String::from_utf8_lossy(&text[offset as usize..offset as usize + len as usize]).into_owned()
-}
-
-pub(crate) fn read_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
-    let mut value = 0_u64;
-    for shift in (0..=63).step_by(7) {
-        let byte = *input.get(*cursor)?;
-        *cursor += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-    None
 }

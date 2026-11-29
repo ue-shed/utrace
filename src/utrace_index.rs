@@ -1,4 +1,4 @@
-//! One-time trace index (`.utidx`, format version 2).
+//! One-time trace index (`.utidx`, format version 3).
 //!
 //! An index is built once per capture and saved next to it (or in a per-user
 //! cache directory when the trace's directory cannot be written). Questions

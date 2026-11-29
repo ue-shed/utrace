@@ -64,7 +64,9 @@ fn builds_queries_and_detects_stale_or_damaged_indexes() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("building index"), "{stderr}");
     let info: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(info["result"]["format_version"], 2);
+    assert_eq!(info["result"]["format_version"], 3);
+    assert_eq!(info["result"]["blob_codec"], "deflate");
+    assert_eq!(info["result"]["scope_row_cap"], 0);
     assert_eq!(info["built"]["reason"]["kind"], "missing");
     assert_eq!(info["source_check"]["mode"], "sampled");
     assert_eq!(info["io"]["query"]["requests"], 0);
@@ -226,6 +228,51 @@ fn builds_queries_and_detects_stale_or_damaged_indexes() {
         "json",
     ]);
     assert_eq!(code, 2, "{stderr}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn build_options_control_codec_rows_and_dashboard() {
+    let directory = scratch("build-options");
+    let trace = directory.join("work.utrace");
+    std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
+    for (codec, dashboard, expected_codec) in [
+        (&["--codec", "lz4"][..], "--slim-dashboard", "lz4"),
+        (&["--codec", "none"][..], "--no-dashboard", "raw"),
+        (&["--no-compress"][..], "--no-dashboard", "raw"),
+    ] {
+        let index = directory.join("work.utidx");
+        let mut args = vec![
+            "utrace",
+            "index",
+            "build",
+            path(&trace),
+            "-o",
+            path(&index),
+            "--row-cap",
+            "3",
+            dashboard,
+            "--format",
+            "json",
+        ];
+        args.extend_from_slice(codec);
+        let built = json(&args);
+        assert_eq!(built["result"]["instance_rows"], 3);
+        let info = json(&["utrace", "index", "info", path(&index), "--format", "json"]);
+        assert_eq!(info["result"]["blob_codec"], expected_codec);
+        let (code, stdout, stderr) = uasset(&["utrace", "index", "dashboard", path(&index)]);
+        if dashboard == "--slim-dashboard" {
+            assert_eq!(code, 0, "{stderr}");
+            let body: Value = serde_json::from_str(&stdout).unwrap();
+            for key in ["specs", "scopes", "threads"] {
+                assert_eq!(body["cpu"][key].as_array().unwrap().len(), 0);
+            }
+            assert_eq!(body["cpu"]["batches"]["intervals"], 3);
+        } else {
+            assert_ne!(code, 0);
+            assert!(stderr.contains("has no dashboard section"), "{stderr}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&directory);
 }
 

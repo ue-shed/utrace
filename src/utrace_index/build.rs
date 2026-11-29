@@ -12,17 +12,17 @@ use serde::Serialize;
 
 use super::IndexError;
 use super::format::{
-    BlobRef, Codec, DirectoryEntry, FORMAT_VERSION, LevelEntry, Manifest, PutLe,
-    SAMPLE_WINDOW_BYTES, SAMPLE_WINDOWS, SectionEntry, SectionKind, SourceRecord, ThreadEntry,
-    checksum, deflate, encode_directory_entry, encode_header, encode_manifest_region,
-    encode_trailer,
+    BlobRef, Codec, DirectoryEntry, FORMAT_VERSION, LevelEntry, MAX_BLOB_RAW_BYTES,
+    MAX_MANIFEST_BYTES, MAX_SECTION_RAW_BYTES, Manifest, PutLe, SAMPLE_WINDOW_BYTES,
+    SAMPLE_WINDOWS, SectionEntry, SectionKind, SourceRecord, ThreadEntry, checksum, compress,
+    encode_directory_entry, encode_header, encode_manifest_region, encode_trailer, try_compress,
 };
+use super::gpu::{GPU_PAGE_ROWS, encode_gpu_page};
 use super::parallel;
 use super::source::{FileSource, RangeSource};
 use crate::utrace::{
-    CpuMonotonicTimelineIndex, DashboardOptions, GpuTimelineIntervalKind, GpuTimelineMemoryIndex,
-    LogVerbosity, ProgressiveDashboardSession, SourceFingerprint, SourceIdentity, TraceDashboard,
-    TraceInventory,
+    CpuMonotonicTimelineIndex, DashboardOptions, GpuTimelineMemoryIndex, LogVerbosity,
+    ProgressiveDashboardSession, SourceFingerprint, SourceIdentity, TraceDashboard, TraceInventory,
 };
 use crate::utrace_digest::{
     DigestOptions, DigestTransport, TimestampedAnnotations, TraceDigest, digest_from_parts,
@@ -31,17 +31,19 @@ use crate::utrace_digest::{
 use crate::utrace_monotonic_timeline::CpuTimerRef;
 use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
-    PAGE_FORMAT_VERSION, ScopeVisitor, TimelineExport, WalkFrame, encode_page_body,
-    for_each_page_timer, merge_pages, page_facts, timer_tag, walk_thread,
+    PAGE_FORMAT_VERSION, Resolver, ScopeVisitor, WalkFrame, encode_page_body, for_each_page_timer,
+    merge_pages, page_facts, timer_tag, walk_thread,
+};
+pub(crate) use crate::utrace_monotonic_timeline::{
+    apply_zigzag_delta as unzigzag, zigzag_delta as zigzag,
 };
 use crate::utrace_progress::ProgressiveFrameTiming;
 
 const READ_CHUNK_BYTES: usize = 1024 * 1024;
 /// Longest instances kept per spec for whole-trace answers.
 pub(crate) const TOP_INSTANCES: usize = 32;
-/// Rows per overview chunk and per GPU page.
+/// Rows per overview chunk.
 const LEVEL_CHUNK_ROWS: usize = 1_024;
-const GPU_PAGE_ROWS: usize = 2_048;
 /// Target raw size of one metadata block.
 const METADATA_BLOCK_BYTES: usize = 32 * 1024;
 /// Overview level `k` (from 1) targets `total / LEVEL_BASE / LEVEL_RATIO^(k-1)`
@@ -49,30 +51,37 @@ const METADATA_BLOCK_BYTES: usize = 32 * 1024;
 const LEVEL_BASE: u64 = 256;
 const LEVEL_RATIO: u64 = 16;
 const MIN_LEVEL_ROWS: u64 = 64;
-/// Scope directory records per block.
-const SCOPE_DIRECTORY_BLOCK: usize = 256;
+/// Scope records per block, with early splits for large row lists.
+pub(crate) const SCOPE_BLOCK_SIZE: usize = 64;
+const SCOPE_BLOCK_BYTES: usize = 128 * 1024;
 /// Pages compressed together before writing, bounding build memory.
 const PAGE_BATCH: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BuildOptions {
-    /// LZ4-compress pages and sections when that makes them smaller.
-    pub compress: bool,
+    /// Codec for pages and sections when compression makes them smaller.
+    pub codec: Codec,
     /// In-memory timeline pages (8,192 entries each) merged per stored page.
     pub page_merge: usize,
     /// Specs with at most this many instances store every instance.
     pub scope_row_cap: u32,
     /// Compute and embed the digest (a second CPU pass during the build).
     pub embed_digest: bool,
+    /// Embed the dashboard JSON for the capture panels.
+    pub embed_dashboard: bool,
+    /// Keep the dashboard shape but leave the three CPU summary arrays empty.
+    pub slim_dashboard: bool,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
         Self {
-            compress: true,
+            codec: Codec::Deflate,
             page_merge: 1,
-            scope_row_cap: 8_192,
+            scope_row_cap: 0,
             embed_digest: true,
+            embed_dashboard: true,
+            slim_dashboard: false,
         }
     }
 }
@@ -306,38 +315,47 @@ impl<W: Write> Positioned<W> {
         Ok(())
     }
 
-    /// Write a whole section, LZ4-compressed when allowed and smaller.
     fn section(
         &mut self,
         kind: SectionKind,
-        raw: &[u8],
+        stored: &[u8],
+        raw_len: usize,
         item_count: u64,
-        compress: bool,
-    ) -> io::Result<SectionEntry> {
-        let stored = deflate(raw, compress);
+        codec: Codec,
+    ) -> Result<SectionEntry, IndexError> {
+        if raw_len as u64 > MAX_SECTION_RAW_BYTES {
+            return Err(IndexError::ResourceLimit(format!(
+                "{kind:?} exceeds the section size limit"
+            )));
+        }
         let entry = SectionEntry {
             kind,
-            codec: if stored.len() < raw.len() {
-                Codec::Lz4
+            codec: if stored.len() < raw_len {
+                codec
             } else {
                 Codec::Raw
             },
             offset: self.position,
             stored_len: stored.len() as u64,
-            raw_len: raw.len() as u64,
+            raw_len: raw_len as u64,
             item_count,
-            checksum: checksum(&stored),
+            checksum: checksum(stored),
         };
-        self.write(&stored)?;
+        self.write(stored)?;
         Ok(entry)
     }
 
     /// Write one independently addressed blob of a region.
-    fn blob(&mut self, stored: &[u8], raw_len: usize) -> io::Result<BlobRef> {
+    fn blob(&mut self, stored: &[u8], raw_len: usize) -> Result<BlobRef, IndexError> {
+        if raw_len > MAX_BLOB_RAW_BYTES as usize || stored.len() > raw_len {
+            return Err(IndexError::ResourceLimit(
+                "index blob exceeds the size limit".into(),
+            ));
+        }
         let blob = BlobRef {
             offset: self.position,
-            stored_len: u32::try_from(stored.len()).expect("blobs are bounded"),
-            raw_len: u32::try_from(raw_len).expect("blobs are bounded"),
+            stored_len: stored.len() as u32,
+            raw_len: raw_len as u32,
             checksum: checksum(stored),
         };
         self.write(stored)?;
@@ -410,9 +428,7 @@ struct SpecStats {
     children: u64,
     /// Max-heap in longest-first order: the top is the worst kept.
     top: BinaryHeap<Longest>,
-    rows: Vec<u8>,
-    row_count: u64,
-    previous_begin: u64,
+    rows: Vec<InstanceFacts>,
 }
 
 impl SpecStats {
@@ -428,9 +444,7 @@ impl SpecStats {
             self.top.push(candidate);
         }
         if keep_row {
-            encode_instance(&mut self.rows, &facts, self.previous_begin);
-            self.previous_begin = facts.begin;
-            self.row_count += 1;
+            self.rows.push(facts);
         }
     }
 
@@ -446,19 +460,7 @@ impl SpecStats {
                 self.top.push(candidate);
             }
         }
-        if other.row_count > 0 {
-            // Rows are delta-coded against the previous row; re-anchor the
-            // other thread's first row by re-encoding its stream.
-            let mut cursor = 0;
-            let mut previous = 0;
-            while cursor < other.rows.len() {
-                let facts = decode_instance_raw(&other.rows, &mut cursor, &mut previous)
-                    .expect("rows written by this build decode");
-                encode_instance(&mut self.rows, &facts, self.previous_begin);
-                self.previous_begin = facts.begin;
-            }
-            self.row_count += other.row_count;
-        }
+        self.rows.extend(other.rows);
     }
 }
 
@@ -474,52 +476,113 @@ pub(crate) fn encode_instance(out: &mut Vec<u8>, facts: &InstanceFacts, previous
     out.put_varint(u64::from(facts.has_children) | (u64::from(facts.terminated) << 1));
 }
 
-fn decode_instance_raw(
-    bytes: &[u8],
-    cursor: &mut usize,
-    previous_begin: &mut u64,
-) -> Option<InstanceFacts> {
-    let mut next = || super::reader::read_varint(bytes, cursor);
-    let thread_id = u16::try_from(next()?).ok()?;
-    let begin = unzigzag(*previous_begin, next()?);
-    *previous_begin = begin;
-    let duration = next()?;
-    let depth = u32::try_from(next()?).ok()?;
-    let parent = match next()? {
-        0 => None,
-        value => Some(u32::try_from(value - 1).ok()?),
+struct EncodedScopeBlock {
+    first_spec: u32,
+    last_spec: u32,
+    rows: u32,
+    raw_len: usize,
+    stored: Vec<u8>,
+}
+
+type CallerEdges = FxHashMap<u32, Vec<(Option<u32>, u64, u64)>>;
+type CalleeEdges = FxHashMap<u32, Vec<(u32, u64, u64)>>;
+
+fn encode_scope_blocks(
+    scopes: &[(u32, SpecStats)],
+    callers: &CallerEdges,
+    callees: &CalleeEdges,
+    codec: Codec,
+) -> Result<Vec<EncodedScopeBlock>, IndexError> {
+    let mut blocks = Vec::new();
+    let mut raw = Vec::new();
+    let mut payload = Vec::new();
+    let mut first_spec = 0;
+    let mut last_spec = 0;
+    let mut rows = 0;
+    let mut flush = |raw: Vec<u8>, first_spec, last_spec, rows| -> Result<(), IndexError> {
+        let raw_len = raw.len();
+        let stored = compress(raw, codec)?;
+        blocks.push(EncodedScopeBlock {
+            first_spec,
+            last_spec,
+            rows,
+            raw_len,
+            stored,
+        });
+        Ok(())
     };
-    let children = next()?;
-    let flags = next()?;
-    Some(InstanceFacts {
-        thread_id,
-        begin,
-        end: begin.checked_add(duration)?,
-        depth,
-        parent,
-        children,
-        has_children: flags & 1 != 0,
-        terminated: flags & 2 != 0,
-    })
+    for (spec, stats) in scopes {
+        payload.clear();
+        encode_scope(
+            &mut payload,
+            stats,
+            &callers[spec],
+            callees.get(spec).map_or(&[], Vec::as_slice),
+        );
+        // Spec delta and length each use at most five bytes at these bounds.
+        let record_len = payload.len().saturating_add(10);
+        if record_len > MAX_BLOB_RAW_BYTES as usize {
+            return Err(IndexError::ResourceLimit(
+                "scope exceeds the blob size limit".into(),
+            ));
+        }
+        if rows != 0 && raw.len() + record_len > SCOPE_BLOCK_BYTES {
+            flush(std::mem::take(&mut raw), first_spec, last_spec, rows)?;
+            rows = 0;
+        }
+        if rows == 0 {
+            first_spec = *spec;
+            last_spec = *spec;
+        }
+        raw.put_varint(u64::from(spec - last_spec));
+        raw.put_varint(payload.len() as u64);
+        raw.extend_from_slice(&payload);
+        last_spec = *spec;
+        rows += 1;
+    }
+    if rows != 0 {
+        flush(raw, first_spec, last_spec, rows)?;
+    }
+    Ok(blocks)
 }
 
-pub(crate) fn zigzag(value: u64, previous: u64) -> u64 {
-    if value >= previous {
-        (value - previous) << 1
-    } else {
-        ((previous - value) << 1) | 1
+fn encode_scope(
+    out: &mut Vec<u8>,
+    stats: &SpecStats,
+    callers: &[(Option<u32>, u64, u64)],
+    callees: &[(u32, u64, u64)],
+) {
+    let has_rows = !stats.rows.is_empty();
+    out.put_varint(stats.count);
+    out.put_u8(u8::from(has_rows));
+    out.put_varint(stats.total);
+    out.put_varint(stats.children);
+    if !has_rows || stats.rows.len() > TOP_INSTANCES {
+        let mut previous = 0;
+        for Longest(facts) in stats.top.clone().into_sorted_vec() {
+            encode_instance(out, &facts, previous);
+            previous = facts.begin;
+        }
+    }
+    out.put_varint(callers.len() as u64);
+    for &(parent, count, inclusive) in callers {
+        out.put_varint(parent.map_or(0, |id| u64::from(id) + 1));
+        out.put_varint(count);
+        out.put_varint(inclusive);
+    }
+    out.put_varint(callees.len() as u64);
+    for &(child, count, inclusive) in callees {
+        out.put_varint(u64::from(child));
+        out.put_varint(count);
+        out.put_varint(inclusive);
+    }
+    let mut previous = 0;
+    for facts in &stats.rows {
+        encode_instance(out, facts, previous);
+        previous = facts.begin;
     }
 }
 
-pub(crate) fn unzigzag(previous: u64, encoded: u64) -> u64 {
-    if encoded & 1 == 0 {
-        previous.wrapping_add(encoded >> 1)
-    } else {
-        previous.wrapping_sub(encoded >> 1)
-    }
-}
-
-/// Number of duration histogram buckets: eight per octave.
 const BUCKETS: usize = 64 * 8 + 1;
 
 fn bucket_of(duration: u64) -> usize {
@@ -571,7 +634,7 @@ struct ThreadAnalysis {
 
 struct Analyzer<'a> {
     thread_id: u16,
-    export: &'a TimelineExport<'a>,
+    resolver: &'a Resolver,
     row_specs: &'a FxHashSet<u32>,
     /// Collect level rows at least this long (second pass); histogram only
     /// when `None`.
@@ -587,7 +650,7 @@ impl ScopeVisitor for Analyzer<'_> {
     }
 
     fn open(&mut self, _ancestors: &[WalkFrame], frame: &WalkFrame) {
-        let spec = self.export.resolve_spec(frame.timer);
+        let spec = self.resolver.resolve(frame.timer);
         if let Some(parent) = self.stack.last_mut() {
             parent.1 = true;
         }
@@ -648,7 +711,8 @@ pub(crate) fn write_index<W: Write>(
     let export = input.timeline.export();
     let info = export.info();
     let end_cycle = info.end_cycle.unwrap_or(0);
-    let compress = options.compress;
+    let codec = options.codec;
+    let resolver = Resolver::from_pairs(export.metadata().map(|(id, spec, _)| (id, spec)));
     let merged;
     let threads = export.threads();
     let thread_pages: Vec<&[Page]> = if options.page_merge > 1 {
@@ -661,22 +725,20 @@ pub(crate) fn write_index<W: Write>(
     };
     let thread_indices = (0..threads.len()).collect::<Vec<_>>();
 
-    // Pass 1: begin counts and the specs listed by each page.
+    // Collect begin counts and each page's distinct specs in one timer-column pass.
     let page_specs = parallel::map(&thread_indices, workers, |&index| {
         let mut counts = FxHashMap::<u32, u64>::default();
         let mut pages = Vec::with_capacity(thread_pages[index].len());
+        let mut specs = FxHashSet::default();
         for page in thread_pages[index] {
-            let mut specs = Vec::new();
             for_each_page_timer(page, |timer, began| {
-                let spec = export.resolve_spec(timer);
-                specs.push(spec);
+                let spec = resolver.resolve(timer);
+                specs.insert(spec);
                 if began {
                     *counts.entry(spec).or_default() += 1;
                 }
             });
-            specs.sort_unstable();
-            specs.dedup();
-            pages.push(specs);
+            pages.push(specs.drain().collect::<Vec<_>>());
         }
         (counts, pages)
     });
@@ -696,7 +758,7 @@ pub(crate) fn write_index<W: Write>(
     let analyses = parallel::map(&thread_indices, workers, |&index| {
         let mut analyzer = Analyzer {
             thread_id: threads[index].thread_id,
-            export: &export,
+            resolver: &resolver,
             row_specs: &row_specs,
             level_floor: None,
             stack: Vec::new(),
@@ -753,7 +815,7 @@ pub(crate) fn write_index<W: Write>(
             let collected = parallel::map(&thread_indices, workers, |&index| {
                 let mut analyzer = Analyzer {
                     thread_id: threads[index].thread_id,
-                    export: &export,
+                    resolver: &resolver,
                     row_specs: &row_specs,
                     level_floor: Some(floor),
                     stack: Vec::new(),
@@ -792,17 +854,13 @@ pub(crate) fn write_index<W: Write>(
             let encoded = parallel::map(batch, workers, |page| {
                 let facts = page_facts(page)?;
                 let mut body = Vec::new();
-                encode_page_body(page, |timer| export.resolve_spec(timer), &mut body);
-                let stored = deflate(&body, compress);
-                Ok::<_, IndexError>((facts, body.len(), stored))
+                encode_page_body(page, |timer| resolver.resolve(timer), &mut body);
+                let raw_len = body.len();
+                let stored = compress(body, codec)?;
+                Ok::<_, IndexError>((facts, raw_len, stored))
             });
             for result in encoded {
                 let (facts, raw_len, stored) = result?;
-                if raw_len > super::format::MAX_BLOB_RAW_BYTES as usize {
-                    return Err(IndexError::ResourceLimit(
-                        "page exceeds the size limit".into(),
-                    ));
-                }
                 let blob = out.blob(&stored, raw_len)?;
                 page_raw += raw_len as u64;
                 entry_count += u64::from(facts.entry_count);
@@ -857,19 +915,19 @@ pub(crate) fn write_index<W: Write>(
                            rows: &mut u32,
                            first: u32,
                            last: u32|
-     -> io::Result<()> {
+     -> Result<(), IndexError> {
         if *rows == 0 {
             return Ok(());
         }
-        let stored = deflate(block, compress);
-        let blob = out.blob(&stored, block.len())?;
-        metadata_raw += block.len() as u64;
+        let raw_len = block.len();
+        let stored = compress(std::mem::take(block), codec)?;
+        let blob = out.blob(&stored, raw_len)?;
+        metadata_raw += raw_len as u64;
         block_count += 1;
         block_index.put_u32(first);
         block_index.put_u32(last);
         block_index.put_u32(*rows);
         blob.encode(&mut block_index);
-        block.clear();
         *rows = 0;
         Ok(())
     };
@@ -916,8 +974,8 @@ pub(crate) fn write_index<W: Write>(
     });
 
     // Scope blobs: totals, longest instances, call edges, instance rows.
-    let mut callers = FxHashMap::<u32, Vec<(Option<u32>, u64, u64)>>::default();
-    let mut callees = FxHashMap::<u32, Vec<(u32, u64, u64)>>::default();
+    let mut callers = CallerEdges::default();
+    let mut callees = CalleeEdges::default();
     for ((parent, child), (count, inclusive)) in &edges {
         callers
             .entry(*child)
@@ -930,92 +988,57 @@ pub(crate) fn write_index<W: Write>(
                 .push((*child, *count, *inclusive));
         }
     }
-    let mut spec_ids = stats.keys().copied().collect::<Vec<_>>();
-    spec_ids.sort_unstable();
-    let scope_blobs = parallel::map(&spec_ids, workers, |spec| {
-        let spec_stats = &stats[spec];
-        let mut blob = Vec::new();
-        blob.put_varint(spec_stats.count);
-        blob.put_varint(spec_stats.total);
-        blob.put_varint(spec_stats.children);
-        let mut top = spec_stats.top.clone().into_sorted_vec();
-        top.truncate(TOP_INSTANCES);
-        blob.put_varint(top.len() as u64);
-        let mut previous = 0;
-        for Longest(facts) in &top {
-            encode_instance(&mut blob, facts, previous);
-            previous = facts.begin;
-        }
-        let mut spec_callers = callers.get(spec).cloned().unwrap_or_default();
-        spec_callers.sort_unstable_by_key(|(parent, ..)| parent.map_or(0, |id| u64::from(id) + 1));
-        blob.put_varint(spec_callers.len() as u64);
-        for (parent, count, inclusive) in spec_callers {
-            blob.put_varint(parent.map_or(0, |id| u64::from(id) + 1));
-            blob.put_varint(count);
-            blob.put_varint(inclusive);
-        }
-        let mut spec_callees = callees.get(spec).cloned().unwrap_or_default();
-        spec_callees.sort_unstable_by_key(|(child, ..)| *child);
-        blob.put_varint(spec_callees.len() as u64);
-        for (child, count, inclusive) in spec_callees {
-            blob.put_varint(u64::from(child));
-            blob.put_varint(count);
-            blob.put_varint(inclusive);
-        }
-        let has_rows = row_specs.contains(spec);
-        blob.put_u8(u8::from(has_rows));
-        if has_rows {
-            blob.put_varint(spec_stats.row_count);
-            blob.extend_from_slice(&spec_stats.rows);
-        }
-        let stored = deflate(&blob, compress);
-        (stored, blob.len(), has_rows)
-    });
+    let mut scopes = stats.into_iter().collect::<Vec<_>>();
+    scopes.sort_unstable_by_key(|(id, _)| *id);
+    let scope_count = scopes.len() as u64;
+    let scopes_with_rows = scopes
+        .iter()
+        .filter(|(_, stats)| !stats.rows.is_empty())
+        .count() as u64;
+    let instance_rows = scopes
+        .iter()
+        .map(|(_, stats)| stats.rows.len() as u64)
+        .sum();
+    for (_, stats) in &mut scopes {
+        stats
+            .rows
+            .sort_unstable_by_key(|row| (row.begin, row.thread_id, row.depth));
+    }
+    for rows in callers.values_mut() {
+        rows.sort_unstable_by_key(|(parent, ..)| *parent);
+    }
+    for rows in callees.values_mut() {
+        rows.sort_unstable_by_key(|(child, ..)| *child);
+    }
     let scope_start = out.position;
     let mut scope_directory = Vec::new();
     let mut scope_raw = 0_u64;
-    let mut scopes_with_rows = 0_u64;
-    let mut instance_rows = 0_u64;
-    for (spec, (stored, raw_len, has_rows)) in spec_ids.iter().zip(scope_blobs) {
-        let blob = out.blob(&stored, raw_len)?;
-        scope_raw += raw_len as u64;
-        let spec_stats = &stats[spec];
-        let big = !has_rows;
-        scopes_with_rows += u64::from(has_rows);
-        if has_rows {
-            instance_rows += spec_stats.row_count;
+    let mut scope_block_count = 0_u64;
+    let groups = scopes.chunks(SCOPE_BLOCK_SIZE).collect::<Vec<_>>();
+    for batch in groups.chunks(workers * 2) {
+        let blocks = parallel::map(batch, workers, |group| {
+            encode_scope_blocks(group, &callers, &callees, codec)
+        });
+        for group in blocks {
+            for block in group? {
+                let blob = out.blob(&block.stored, block.raw_len)?;
+                scope_raw += block.raw_len as u64;
+                scope_block_count += 1;
+                scope_directory.put_u32(block.first_spec);
+                scope_directory.put_u32(block.last_spec);
+                scope_directory.put_u32(block.rows);
+                blob.encode(&mut scope_directory);
+            }
         }
-        let mut record = Vec::with_capacity(40);
-        record.put_u32(*spec);
-        record.put_u32(u32::from(has_rows) | (u32::from(big) << 1));
-        record.put_u64(spec_stats.count);
-        blob.encode(&mut record);
-        scope_directory.push((*spec, record));
     }
-    // The scope directory is paged too: a small block index, and blocks of
-    // directory records stored with the blobs.
-    let mut scope_index = Vec::new();
-    for block in scope_directory.chunks(SCOPE_DIRECTORY_BLOCK) {
-        let raw = block
-            .iter()
-            .flat_map(|(_, record)| record.iter().copied())
-            .collect::<Vec<_>>();
-        let stored = deflate(&raw, compress);
-        let blob = out.blob(&stored, raw.len())?;
-        scope_raw += raw.len() as u64;
-        scope_index.put_u32(block[0].0);
-        scope_index.put_u32(block[block.len() - 1].0);
-        scope_index.put_u32(block.len() as u32);
-        blob.encode(&mut scope_index);
-    }
-    let scope_directory = scope_index;
-    sections.push(out.region(SectionKind::ScopeBlobs, scope_start, spec_ids.len() as u64));
+    sections.push(out.region(SectionKind::ScopeBlobs, scope_start, scope_block_count));
     sizes.push(SectionSize {
         name: "ScopeBlobs".into(),
         stored_bytes: out.position - scope_start,
         raw_bytes: scope_raw,
-        items: spec_ids.len() as u64,
+        items: scope_block_count,
     });
+    drop(scopes);
 
     // Overview level chunks.
     let levels_start = out.position;
@@ -1026,7 +1049,7 @@ pub(crate) fn write_index<W: Write>(
     for (level, &threshold) in thresholds.iter().enumerate() {
         let rows = level_rows
             .iter()
-            .filter(|row| row.end == u64::MAX || row.end - row.begin >= threshold)
+            .filter(|row| row.end == u64::MAX || row.end.saturating_sub(row.begin) >= threshold)
             .copied()
             .collect::<Vec<_>>();
         levels.push(LevelEntry {
@@ -1051,9 +1074,10 @@ pub(crate) fn write_index<W: Write>(
                     raw.put_varint(u64::from(row.spec_id));
                 }
             }
-            let stored = deflate(&raw, compress);
-            let blob = out.blob(&stored, raw.len())?;
-            level_raw += raw.len() as u64;
+            let raw_len = raw.len();
+            let stored = compress(raw, codec)?;
+            let blob = out.blob(&stored, raw_len)?;
+            level_raw += raw_len as u64;
             chunk_count += 1;
             level_directory.put_u32(level as u32);
             level_directory.put_u32(chunk.len() as u32);
@@ -1076,7 +1100,7 @@ pub(crate) fn write_index<W: Write>(
     let mut gpu_names = Vec::new();
     let mut gpu_interval_count = 0_u64;
     let gpu_name_count = input.gpu.map_or(0, |gpu| gpu.captured().0.len() as u64);
-    let mut gpu_queue_count = 0_u64;
+    let mut gpu_frame_count = 0_u64;
     let gpu_start = out.position;
     let mut gpu_raw = 0_u64;
     let mut gpu_page_count = 0_u64;
@@ -1089,10 +1113,12 @@ pub(crate) fn write_index<W: Write>(
         let mut by_queue = FxHashMap::<u32, Vec<u32>>::default();
         let mut frames = FxHashMap::<u32, (u64, u64, u64)>::default();
         for (sequence, interval) in captured.iter().enumerate() {
+            let sequence = u32::try_from(sequence)
+                .map_err(|_| IndexError::ResourceLimit("too many GPU intervals".into()))?;
             by_queue
                 .entry(interval.queue_id)
                 .or_default()
-                .push(sequence as u32);
+                .push(sequence);
             if let Some(frame) = interval.frame {
                 let entry = frames.entry(frame).or_insert((u64::MAX, 0, 0));
                 entry.0 = entry.0.min(interval.start_timestamp);
@@ -1102,33 +1128,16 @@ pub(crate) fn write_index<W: Write>(
         }
         let mut queues = by_queue.into_iter().collect::<Vec<_>>();
         queues.sort_unstable_by_key(|(queue, _)| *queue);
-        gpu_queue_count = queues.len() as u64;
         for (queue, mut sequences) in queues {
             sequences.sort_unstable_by_key(|sequence| {
                 (captured[*sequence as usize].start_timestamp, *sequence)
             });
             for page in sequences.chunks(GPU_PAGE_ROWS) {
-                let mut raw = Vec::new();
-                raw.put_varint(page.len() as u64);
-                let mut previous = 0;
-                for &sequence in page {
-                    let interval = &captured[sequence as usize];
-                    raw.put_varint(u64::from(sequence));
-                    raw.put_varint(zigzag(interval.start_timestamp, previous));
-                    previous = interval.start_timestamp;
-                    raw.put_varint(zigzag(interval.end_timestamp, interval.start_timestamp));
-                    raw.put_varint(interval.duration);
-                    raw.put_u8(match interval.kind {
-                        GpuTimelineIntervalKind::Work => 0,
-                        GpuTimelineIntervalKind::Breadcrumb => 1,
-                    });
-                    raw.put_varint(interval.spec_id.map_or(0, |id| u64::from(id) + 1));
-                    raw.put_varint(u64::from(interval.name_id));
-                    raw.put_varint(interval.frame.map_or(0, |frame| u64::from(frame) + 1));
-                }
-                let stored = deflate(&raw, compress);
-                let blob = out.blob(&stored, raw.len())?;
-                gpu_raw += raw.len() as u64;
+                let raw = encode_gpu_page(page, captured);
+                let raw_len = raw.len();
+                let stored = compress(raw, codec)?;
+                let blob = out.blob(&stored, raw_len)?;
+                gpu_raw += raw_len as u64;
                 gpu_page_count += 1;
                 let first = &captured[page[0] as usize];
                 gpu_directory.put_u32(queue);
@@ -1148,6 +1157,7 @@ pub(crate) fn write_index<W: Write>(
         }
         let mut frames = frames.into_iter().collect::<Vec<_>>();
         frames.sort_unstable_by_key(|(frame, _)| *frame);
+        gpu_frame_count = frames.len() as u64;
         for (frame, (begin, end, count)) in frames {
             gpu_frames.put_u32(frame);
             gpu_frames.put_u32(0);
@@ -1189,27 +1199,22 @@ pub(crate) fn write_index<W: Write>(
         (
             SectionKind::ScopeDirectory,
             scope_directory,
-            spec_ids.len() as u64,
+            scope_block_count,
         ),
         (SectionKind::LevelDirectory, level_directory, chunk_count),
         (SectionKind::GpuNames, gpu_names, gpu_name_count),
         (SectionKind::GpuDirectory, gpu_directory, gpu_page_count),
-        (SectionKind::GpuFrames, gpu_frames, gpu_queue_count),
+        (SectionKind::GpuFrames, gpu_frames, gpu_frame_count),
     ];
 
     // Postings for frequent specs only.
-    let big_specs = begin_counts
-        .iter()
-        .filter(|(_, count)| **count > u64::from(options.scope_row_cap))
-        .map(|(spec, _)| *spec)
-        .collect::<FxHashSet<_>>();
     let mut postings = FxHashMap::<u32, Vec<u32>>::default();
     let mut ordinal = 0_u32;
-    for (_, pages) in &page_specs {
+    for (_, pages) in page_specs {
         for specs in pages {
             for spec in specs {
-                if big_specs.contains(spec) {
-                    postings.entry(*spec).or_default().push(ordinal);
+                if !row_specs.contains(&spec) {
+                    postings.entry(spec).or_default().push(ordinal);
                 }
             }
             ordinal += 1;
@@ -1261,7 +1266,7 @@ pub(crate) fn write_index<W: Write>(
     let mut text = Vec::new();
     for (cycle, message) in &bookmarks {
         records.put_u64(*cycle);
-        let (offset, len) = append_text(&mut text, message);
+        let (offset, len) = append_text(&mut text, message)?;
         records.put_u32(offset);
         records.put_u32(len);
     }
@@ -1281,10 +1286,10 @@ pub(crate) fn write_index<W: Write>(
         records.put_u64(*point);
         records.put_u8(verbosity_wire(*verbosity));
         records.extend_from_slice(&[0; 7]);
-        let (offset, len) = append_text(&mut text, category);
+        let (offset, len) = append_text(&mut text, category)?;
         records.put_u32(offset);
         records.put_u32(len);
-        let (offset, len) = append_text(&mut text, format);
+        let (offset, len) = append_text(&mut text, format)?;
         records.put_u32(offset);
         records.put_u32(len);
     }
@@ -1305,7 +1310,7 @@ pub(crate) fn write_index<W: Write>(
     for (cycle, index, message) in &messages {
         records.put_u64(*cycle);
         records.put_u32(*index);
-        let (offset, len) = append_text(&mut text, message);
+        let (offset, len) = append_text(&mut text, message)?;
         records.put_u32(offset);
         records.put_u32(len);
     }
@@ -1319,34 +1324,34 @@ pub(crate) fn write_index<W: Write>(
             Err(error) => digest_error = Some(error.clone()),
         }
     }
-    if let Some(dashboard) = input.dashboard {
-        whole.push((SectionKind::Dashboard, json_bytes(dashboard)?, 1));
+    if let Some(dashboard) = input.dashboard.filter(|_| options.embed_dashboard) {
+        whole.push((
+            SectionKind::Dashboard,
+            dashboard_bytes(dashboard, options.slim_dashboard)?,
+            1,
+        ));
     }
     if let Some(inventory) = input.inventory {
         whole.push((SectionKind::Inventory, json_bytes(inventory)?, 1));
     }
 
-    let compressed = parallel::map(&whole, workers, |(_, raw, _)| deflate(raw, compress));
-    for ((kind, raw, items), stored) in whole.iter().zip(compressed) {
-        let entry = SectionEntry {
-            kind: *kind,
-            codec: if stored.len() < raw.len() {
-                Codec::Lz4
-            } else {
-                Codec::Raw
-            },
-            offset: out.position,
-            stored_len: stored.len() as u64,
-            raw_len: raw.len() as u64,
-            item_count: *items,
-            checksum: checksum(&stored),
-        };
-        out.write(&stored)?;
+    let stored = parallel::map(&whole, workers, |(kind, raw, _)| {
+        if raw.len() as u64 > MAX_SECTION_RAW_BYTES {
+            return Err(IndexError::ResourceLimit(format!(
+                "{kind:?} exceeds the section size limit"
+            )));
+        }
+        try_compress(raw, codec)
+    });
+    for ((kind, raw, items), stored) in whole.into_iter().zip(stored) {
+        let raw_len = raw.len();
+        let stored = stored?.unwrap_or(raw);
+        let entry = out.section(kind, &stored, raw_len, items, codec)?;
         sizes.push(SectionSize {
             name: format!("{kind:?}"),
             stored_bytes: entry.stored_len,
             raw_bytes: entry.raw_len,
-            items: *items,
+            items,
         });
         sections.push(entry);
     }
@@ -1354,8 +1359,9 @@ pub(crate) fn write_index<W: Write>(
     let postings_entry = out.section(
         SectionKind::PostingsData,
         &postings_data,
+        postings_data.len(),
         posting_specs.len() as u64,
-        false,
+        Codec::Raw,
     )?;
     sizes.push(SectionSize {
         name: "PostingsData".into(),
@@ -1380,12 +1386,18 @@ pub(crate) fn write_index<W: Write>(
         entry_count,
         page_merge: options.page_merge.max(1) as u32,
         scope_row_cap: options.scope_row_cap,
+        blob_codec: codec,
         sections,
         threads: manifest_threads,
         levels,
     };
     let manifest_offset = out.position;
     let manifest_region = encode_manifest_region(&manifest);
+    if manifest_region.len() > MAX_MANIFEST_BYTES as usize {
+        return Err(IndexError::ResourceLimit(
+            "index manifest exceeds the size limit".into(),
+        ));
+    }
     out.write(&manifest_region)?;
     out.write(&encode_trailer(manifest_offset, manifest_region.len()))?;
     out.inner.flush()?;
@@ -1399,7 +1411,7 @@ pub(crate) fn write_index<W: Write>(
         index_path: String::new(),
         source_bytes: input.source.bytes,
         index_bytes: out.position,
-        compressed: options.compress,
+        compressed: codec != Codec::Raw,
         page_merge: manifest.page_merge,
         thread_count: manifest.threads.len() as u64,
         page_count: manifest.page_count,
@@ -1410,7 +1422,7 @@ pub(crate) fn write_index<W: Write>(
         bookmark_count: bookmarks.len() as u64,
         log_message_count: messages.len() as u64,
         gpu_interval_count,
-        scope_count: spec_ids.len() as u64,
+        scope_count,
         scopes_with_rows,
         instance_rows,
         bookmarks_dropped: annotations.bookmarks_dropped,
@@ -1429,10 +1441,27 @@ fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>, IndexError> {
         .map_err(|error| IndexError::ResourceLimit(format!("cannot serialize section: {error}")))
 }
 
-fn append_text(text: &mut Vec<u8>, value: &str) -> (u32, u32) {
-    let offset = text.len() as u32;
+pub(crate) fn dashboard_bytes(
+    dashboard: &TraceDashboard,
+    slim: bool,
+) -> Result<Vec<u8>, IndexError> {
+    if !slim {
+        return json_bytes(dashboard);
+    }
+    let mut dashboard = dashboard.clone();
+    dashboard.cpu.specs.clear();
+    dashboard.cpu.scopes.clear();
+    dashboard.cpu.threads.clear();
+    json_bytes(&dashboard)
+}
+
+fn append_text(text: &mut Vec<u8>, value: &str) -> Result<(u32, u32), IndexError> {
+    let failure = || IndexError::ResourceLimit("index text table exceeds the size limit".into());
+    let offset = u32::try_from(text.len()).map_err(|_| failure())?;
+    let len = u32::try_from(value.len()).map_err(|_| failure())?;
+    offset.checked_add(len).ok_or_else(failure)?;
     text.extend_from_slice(value.as_bytes());
-    (offset, value.len() as u32)
+    Ok((offset, len))
 }
 
 fn verbosity_wire(verbosity: LogVerbosity) -> u8 {
@@ -1531,13 +1560,10 @@ mod tests {
             encode_instance(&mut bytes, row, previous);
             previous = row.begin;
         }
-        let mut cursor = 0;
-        let mut previous = 0;
-        for row in &rows {
-            assert_eq!(
-                decode_instance_raw(&bytes, &mut cursor, &mut previous).as_ref(),
-                Some(row)
-            );
-        }
+        let mut cursor = super::super::format::Cursor::new(&bytes);
+        let decoded =
+            super::super::query::decode_instances(&mut cursor, rows.len() as u64).unwrap();
+        assert_eq!(decoded, rows);
+        cursor.finish("Test.Instances").unwrap();
     }
 }

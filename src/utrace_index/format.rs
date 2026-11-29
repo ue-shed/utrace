@@ -1,4 +1,4 @@
-//! On-disk layout of a UTrace index (`.utidx`), format version 2.
+//! On-disk layout of a UTrace index (`.utidx`), format version 3.
 //!
 //! ```text
 //! header   16 B   magic "UTRCIDX\0", format version u32, flags u32
@@ -12,7 +12,7 @@
 //! ```
 //!
 //! A reader opens an index from its tail: the trailer locates the manifest,
-//! and the manifest locates every section. Version 1 indexes keep their
+//! and the manifest locates every section. Version 1 and 2 indexes keep their
 //! format version at the same distance from the end, so they are recognised
 //! and rejected (or rebuilt) without being parsed. All integers are little
 //! endian. Unknown section kinds are skipped.
@@ -21,11 +21,14 @@ use serde::Serialize;
 use uasset_parser::{ArchiveLimits, Reader};
 
 use super::IndexError;
+use crate::utrace_monotonic_timeline::persist::{
+    MAX_PAGE_ENTRIES, MAX_PAGE_STACK_DEPTH, PAGE_FORMAT_VERSION,
+};
 
 pub(crate) const HEAD_MAGIC: [u8; 8] = *b"UTRCIDX\0";
 pub(crate) const TAIL_MAGIC: [u8; 8] = *b"UTRCIDXE";
 /// Format version. Readers reject every other version.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 pub(crate) const HEADER_LEN: u64 = 16;
 pub(crate) const TRAILER_LEN: usize = 32;
 pub(crate) const MAX_MANIFEST_BYTES: u32 = 16 * 1024 * 1024;
@@ -35,8 +38,6 @@ pub(crate) const MAX_THREADS: u32 = 65_536;
 pub(crate) const MAX_SECTIONS: u32 = 1_024;
 pub(crate) const MAX_LEVELS: u32 = 16;
 pub(crate) const MAX_TEXT_BYTES: u32 = 64 * 1024;
-/// LZ4 cannot expand input by more than this factor.
-pub(crate) const MAX_LZ4_RATIO: u64 = 255;
 
 pub(crate) const DIRECTORY_ENTRY_LEN: usize = 56;
 pub(crate) const BLOB_REF_LEN: usize = 24;
@@ -45,7 +46,7 @@ pub(crate) const BLOB_REF_LEN: usize = 24;
 pub(crate) const SAMPLE_WINDOW_BYTES: u64 = 4_096;
 pub(crate) const SAMPLE_WINDOWS: u64 = 17;
 
-/// Sections a version-2 writer emits.
+/// Sections a version-3 writer emits.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -60,7 +61,7 @@ pub enum SectionKind {
     MetadataBlocks,
     /// One fixed record per CPU page, threads concatenated in thread order.
     PageDirectory,
-    /// Per resolved spec id: its scope blob and instance count.
+    /// Spec id ranges and references for scope blocks.
     ScopeDirectory,
     /// Region: per-spec totals, longest instances, call edges and, for
     /// specs with few instances, every instance.
@@ -89,11 +90,11 @@ pub enum SectionKind {
     GpuPages,
     /// GPU frames: timestamp span and interval count per frame number.
     GpuFrames,
-    /// The digest (`uasset utrace digest` JSON), LZ4.
+    /// The digest (`uasset utrace digest` JSON).
     Digest,
-    /// The dashboard object the web panels read, JSON, LZ4.
+    /// The dashboard object the web panels read, JSON.
     Dashboard,
-    /// The trace inventory, JSON, LZ4.
+    /// The trace inventory, JSON.
     Inventory,
 }
 
@@ -170,9 +171,11 @@ impl SectionKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Codec {
     Raw,
     Lz4,
+    Deflate,
 }
 
 impl Codec {
@@ -180,6 +183,28 @@ impl Codec {
         match self {
             Self::Raw => 0,
             Self::Lz4 => 1,
+            Self::Deflate => 2,
+        }
+    }
+
+    fn from_wire(value: u16, path: &'static str) -> Result<Self, IndexError> {
+        match value {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Lz4),
+            2 => Ok(Self::Deflate),
+            _ => Err(IndexError::malformed(path, "unknown codec")),
+        }
+    }
+
+    fn valid_lengths(self, stored: u64, raw: u64) -> bool {
+        match self {
+            Self::Raw => stored == raw,
+            Self::Lz4 => {
+                stored > 0 && stored < raw && raw <= stored.saturating_mul(255).saturating_add(16)
+            }
+            Self::Deflate => {
+                stored > 0 && stored < raw && raw <= stored.saturating_mul(1032).saturating_add(16)
+            }
         }
     }
 }
@@ -230,6 +255,7 @@ pub struct SourceRecord {
 pub struct Manifest {
     pub format_version: u32,
     pub page_version: u32,
+    pub blob_codec: Codec,
     pub builder: String,
     pub source: SourceRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,7 +299,7 @@ pub(crate) struct DirectoryEntry {
 }
 
 /// Location of one independently stored blob: raw when `stored == raw`,
-/// otherwise an LZ4 block.
+/// otherwise compressed with the manifest blob codec.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BlobRef {
     pub(crate) offset: u64,
@@ -283,11 +309,11 @@ pub(crate) struct BlobRef {
 }
 
 impl BlobRef {
-    pub(crate) fn codec(&self) -> Codec {
+    pub(crate) fn codec(&self, blob_codec: Codec) -> Codec {
         if self.stored_len == self.raw_len {
             Codec::Raw
         } else {
-            Codec::Lz4
+            blob_codec
         }
     }
 
@@ -302,7 +328,11 @@ impl BlobRef {
         out.put_u64(self.checksum);
     }
 
-    pub(crate) fn decode(reader: &mut Reader<'_>, file_len: u64) -> Result<Self, IndexError> {
+    pub(crate) fn decode(
+        reader: &mut Reader<'_>,
+        file_len: u64,
+        blob_codec: Codec,
+    ) -> Result<Self, IndexError> {
         let blob = Self {
             offset: reader.read_u64("Blob.Offset")?,
             stored_len: reader.read_u32("Blob.StoredLen")?,
@@ -313,8 +343,9 @@ impl BlobRef {
         if blob.offset < HEADER_LEN
             || end.is_none_or(|end| end > file_len)
             || blob.raw_len > MAX_BLOB_RAW_BYTES
-            || blob.stored_len > blob.raw_len
-            || u64::from(blob.raw_len) > u64::from(blob.stored_len) * MAX_LZ4_RATIO + 16
+            || !blob
+                .codec(blob_codec)
+                .valid_lengths(u64::from(blob.stored_len), u64::from(blob.raw_len))
         {
             return Err(IndexError::malformed(
                 "blob",
@@ -402,15 +433,15 @@ impl<'a> Cursor<'a> {
         let mut value = 0_u64;
         for shift in (0..=63).step_by(7) {
             let byte = self.reader.read_u8(path)?;
+            if shift == 63 && byte > 1 {
+                break;
+            }
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
         }
-        Err(IndexError::malformed(
-            path,
-            "varint is longer than 10 bytes",
-        ))
+        Err(IndexError::malformed(path, "varint exceeds u64"))
     }
 
     pub(crate) fn varint_u32(&mut self, path: &'static str) -> Result<u32, IndexError> {
@@ -491,9 +522,7 @@ pub(crate) fn encode_trailer(manifest_offset: u64, manifest_region_len: usize) -
     out.put_u32(u32::try_from(manifest_region_len).expect("manifest is bounded"));
     out.put_u32(0);
     out.put_u32(FORMAT_VERSION);
-    out.put_u32(u32::from(
-        crate::utrace_monotonic_timeline::persist::PAGE_FORMAT_VERSION,
-    ));
+    out.put_u32(u32::from(PAGE_FORMAT_VERSION));
     out.extend_from_slice(&TAIL_MAGIC);
     out
 }
@@ -510,13 +539,19 @@ pub(crate) fn decode_trailer(bytes: &[u8], file_len: u64) -> Result<Trailer, Ind
     let manifest_len = cursor.u32("Trailer.ManifestLen")?;
     let _flags = cursor.u32("Trailer.Flags")?;
     let version = cursor.u32("Trailer.FormatVersion")?;
-    let _page_version = cursor.u32("Trailer.PageVersion")?;
+    let page_version = cursor.u32("Trailer.PageVersion")?;
     let magic = cursor.reader.read_bytes(8, "Trailer.Magic")?;
     if magic != TAIL_MAGIC {
         return Err(IndexError::NotAnIndex);
     }
     if version != FORMAT_VERSION {
         return Err(IndexError::UnsupportedVersion(version));
+    }
+    if page_version != u32::from(PAGE_FORMAT_VERSION) {
+        return Err(IndexError::malformed(
+            "trailer",
+            "unsupported page layout version",
+        ));
     }
     let manifest_end = manifest_offset.checked_add(u64::from(manifest_len));
     if !(8..=MAX_MANIFEST_BYTES).contains(&manifest_len)
@@ -544,7 +579,9 @@ pub(crate) fn encode_manifest_region(manifest: &Manifest) -> Vec<u8> {
 }
 
 pub(crate) fn decode_manifest_region(region: &[u8], file_len: u64) -> Result<Manifest, IndexError> {
-    let (sum, body) = region.split_at(8);
+    let (sum, body) = region
+        .split_at_checked(8)
+        .ok_or_else(|| IndexError::malformed("manifest", "missing checksum"))?;
     if u64::from_le_bytes(sum.try_into().expect("eight bytes")) != checksum(body) {
         return Err(IndexError::malformed(
             "manifest",
@@ -575,6 +612,7 @@ pub(crate) fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
     out.put_u64(manifest.entry_count);
     out.put_u32(manifest.page_merge);
     out.put_u32(manifest.scope_row_cap);
+    out.put_u16(manifest.blob_codec.wire());
     out.put_u32(manifest.sections.len() as u32);
     for section in &manifest.sections {
         out.put_u16(section.kind.wire());
@@ -611,7 +649,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
         return Err(IndexError::UnsupportedVersion(format_version));
     }
     let page_version = cursor.u32("Manifest.PageVersion")?;
-    if page_version != u32::from(crate::utrace_monotonic_timeline::persist::PAGE_FORMAT_VERSION) {
+    if page_version != u32::from(PAGE_FORMAT_VERSION) {
         return Err(IndexError::malformed(
             "Manifest.PageVersion",
             format!("page layout version {page_version} is not supported"),
@@ -636,6 +674,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
     let entry_count = cursor.u64("Manifest.EntryCount")?;
     let page_merge = cursor.u32("Manifest.PageMerge")?;
     let scope_row_cap = cursor.u32("Manifest.ScopeRowCap")?;
+    let blob_codec = Codec::from_wire(cursor.u16("Manifest.BlobCodec")?, "Manifest.BlobCodec")?;
     let section_count = cursor.u32("Manifest.SectionCount")?;
     if section_count > MAX_SECTIONS {
         return Err(IndexError::malformed(
@@ -647,11 +686,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
     let mut sections = Vec::with_capacity(capacity);
     for _ in 0..section_count {
         let kind = cursor.u16("Section.Kind")?;
-        let codec = match cursor.u16("Section.Codec")? {
-            0 => Codec::Raw,
-            1 => Codec::Lz4,
-            _ => return Err(IndexError::malformed("Section.Codec", "unknown codec")),
-        };
+        let codec = Codec::from_wire(cursor.u16("Section.Codec")?, "Section.Codec")?;
         let offset = cursor.u64("Section.Offset")?;
         let stored_len = cursor.u64("Section.StoredLen")?;
         let raw_len = cursor.u64("Section.RawLen")?;
@@ -662,8 +697,8 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
         if offset < HEADER_LEN
             || end.is_none_or(|end| end > file_len)
             || (!region && raw_len > MAX_SECTION_RAW_BYTES)
-            || (codec == Codec::Raw && raw_len != stored_len)
-            || (codec == Codec::Lz4 && raw_len > stored_len.saturating_mul(MAX_LZ4_RATIO) + 16)
+            || (region && codec != Codec::Raw)
+            || !codec.valid_lengths(stored_len, raw_len)
         {
             return Err(IndexError::malformed(
                 "Section",
@@ -734,7 +769,8 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
             "too many levels",
         ));
     }
-    let mut levels = Vec::with_capacity(level_count as usize);
+    let capacity = cursor.capacity::<LevelEntry>(u64::from(level_count), 16, "Levels")?;
+    let mut levels = Vec::with_capacity(capacity);
     for _ in 0..level_count {
         levels.push(LevelEntry {
             threshold_cycles: cursor.u64("Level.Threshold")?,
@@ -757,6 +793,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
         entry_count,
         page_merge,
         scope_row_cap,
+        blob_codec,
         sections,
         threads,
         levels,
@@ -776,10 +813,11 @@ pub(crate) fn encode_directory_entry(entry: &DirectoryEntry, out: &mut Vec<u8>) 
 pub(crate) fn decode_directory_entry(
     cursor: &mut Cursor<'_>,
     file_len: u64,
+    blob_codec: Codec,
 ) -> Result<DirectoryEntry, IndexError> {
     let begin_cycle = cursor.u64("Directory.BeginCycle")?;
     let end_cycle = cursor.u64("Directory.EndCycle")?;
-    let blob = BlobRef::decode(&mut cursor.reader, file_len)?;
+    let blob = BlobRef::decode(&mut cursor.reader, file_len, blob_codec)?;
     let entry = DirectoryEntry {
         begin_cycle,
         end_cycle,
@@ -789,7 +827,12 @@ pub(crate) fn decode_directory_entry(
         stack_depth: cursor.u32("Directory.StackDepth")?,
     };
     let _reserved = cursor.u32("Directory.Reserved")?;
-    if entry.begin_count > entry.entry_count || entry.begin_cycle > entry.end_cycle {
+    if entry.entry_count == 0
+        || entry.entry_count > MAX_PAGE_ENTRIES
+        || entry.stack_depth > MAX_PAGE_STACK_DEPTH
+        || entry.begin_count > entry.entry_count
+        || entry.begin_cycle > entry.end_cycle
+    {
         return Err(IndexError::malformed(
             "Directory",
             "page counts or cycles are inconsistent",
@@ -802,37 +845,74 @@ pub(crate) fn decode_directory_entry(
 pub(crate) fn inflate_blob(
     blob: &BlobRef,
     stored: Vec<u8>,
+    blob_codec: Codec,
     what: &'static str,
 ) -> Result<Vec<u8>, IndexError> {
     if stored.len() != blob.stored_len as usize || checksum(&stored) != blob.checksum {
         return Err(IndexError::malformed(what, "checksum mismatch"));
     }
-    match blob.codec() {
-        Codec::Raw => Ok(stored),
-        Codec::Lz4 => inflate(&stored, blob.raw_len as usize, what),
-    }
+    inflate(blob.codec(blob_codec), stored, blob.raw_len as usize, what)
 }
 
 pub(crate) fn inflate(
-    stored: &[u8],
+    codec: Codec,
+    stored: Vec<u8>,
     raw_len: usize,
     what: &'static str,
 ) -> Result<Vec<u8>, IndexError> {
-    let mut raw = vec![0_u8; raw_len];
-    match lz4_flex::block::decompress_into(stored, &mut raw) {
-        Ok(written) if written == raw_len => Ok(raw),
-        Ok(_) => Err(IndexError::malformed(what, "LZ4 data has the wrong length")),
-        Err(error) => Err(IndexError::malformed(what, error.to_string())),
+    if codec == Codec::Raw {
+        return Ok(stored);
     }
+    let mut raw = vec![0_u8; raw_len];
+    match codec {
+        Codec::Lz4 => {
+            let written = lz4_flex::block::decompress_into(&stored, &mut raw)
+                .map_err(|error| IndexError::malformed(what, error.to_string()))?;
+            if written == raw_len {
+                return Ok(raw);
+            }
+        }
+        Codec::Deflate => {
+            use flate2::{Decompress, FlushDecompress, Status};
+
+            let mut decoder = Decompress::new(false);
+            let status = decoder
+                .decompress(&stored, &mut raw, FlushDecompress::Finish)
+                .map_err(|error| IndexError::malformed(what, error.to_string()))?;
+            if status == Status::StreamEnd
+                && decoder.total_in() == stored.len() as u64
+                && decoder.total_out() == raw_len as u64
+            {
+                return Ok(raw);
+            }
+        }
+        Codec::Raw => unreachable!(),
+    }
+    Err(IndexError::malformed(
+        what,
+        "compressed data has the wrong length",
+    ))
 }
 
-/// Compress when it saves space; returns `(stored bytes, raw length)`.
-pub(crate) fn deflate(raw: &[u8], compress: bool) -> Vec<u8> {
-    if compress {
-        let compressed = lz4_flex::block::compress(raw);
-        if compressed.len() < raw.len() {
-            return compressed;
+/// Compress when the result is smaller and meets the reader's size bounds.
+pub(crate) fn compress(raw: Vec<u8>, codec: Codec) -> Result<Vec<u8>, IndexError> {
+    Ok(try_compress(&raw, codec)?.unwrap_or(raw))
+}
+
+pub(crate) fn try_compress(raw: &[u8], codec: Codec) -> Result<Option<Vec<u8>>, IndexError> {
+    let compressed = match codec {
+        Codec::Raw => return Ok(None),
+        Codec::Lz4 => lz4_flex::block::compress(raw),
+        Codec::Deflate => {
+            use std::io::Write;
+
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(raw)?;
+            encoder.finish()?
         }
-    }
-    raw.to_vec()
+    };
+    Ok(codec
+        .valid_lengths(compressed.len() as u64, raw.len() as u64)
+        .then_some(compressed))
 }

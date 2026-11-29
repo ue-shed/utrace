@@ -9,7 +9,7 @@ use serde::Serialize;
 use utrace_parser::utrace::{CpuTimerStatsQuery, TimerGrouping};
 use utrace_parser::utrace_digest::render_findings_text;
 use utrace_parser::utrace_index::{
-    AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery,
+    AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery, Codec,
     CountingSource, CycleRange, DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord,
     FrameType, GpuQuery, IndexError, InstanceQuery, IntervalQuery, LocateOptions, Manifest,
     OverviewSource, ReadProfile, ReadStats, ScopeSelector, SectionKind, SourceCheck,
@@ -73,7 +73,10 @@ Options:
   --limit <n>                          Rows returned (default 20; results say when truncated).
   --index <path>                       Use this index for a trace target.
   --source-check sampled|full|none     Staleness check (default: sampled, about 68 KiB read).
-  --no-compress, --no-digest, --page-merge <n>, --row-cap <n>   Build options.
+  --codec deflate|lz4|none            Compression (default: deflate).
+  --no-compress                       Alias for --codec none.
+  --no-dashboard | --slim-dashboard   Omit the dashboard or its CPU summary rows.
+  --no-digest, --page-merge <n>, --row-cap <n>   Build options (default row cap: 0).
   --format text|json                   Output format (default: text).
 
 Every query reports the range requests, bytes and time it needed. Exit code
@@ -273,7 +276,21 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "--format" => options.format = parse_format(take(&mut index)?.as_ref())?,
             "--index" => options.index = Some(PathBuf::from(take(&mut index)?)),
             "-o" | "--output" => options.output = Some(PathBuf::from(take(&mut index)?)),
-            "--no-compress" => options.build.compress = false,
+            "--codec" => {
+                options.build.codec = match take(&mut index)?.as_str() {
+                    "deflate" => Codec::Deflate,
+                    "lz4" => Codec::Lz4,
+                    "none" => Codec::Raw,
+                    value => {
+                        return Err(format!(
+                            "unknown index codec {value:?}; expected deflate, lz4 or none"
+                        ));
+                    }
+                };
+            }
+            "--no-compress" => options.build.codec = Codec::Raw,
+            "--no-dashboard" => options.build.embed_dashboard = false,
+            "--slim-dashboard" => options.build.slim_dashboard = true,
             "--no-digest" => options.build.embed_digest = false,
             "--page-merge" => {
                 options.build.page_merge = number::<usize>(&take(&mut index)?, flag)?.clamp(1, 16);

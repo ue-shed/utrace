@@ -17,7 +17,7 @@ use std::collections::BinaryHeap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::IndexError;
-use super::build::{InstanceFacts, Longest, TOP_INSTANCES, unzigzag};
+use super::build::{InstanceFacts, Longest, SCOPE_BLOCK_SIZE, TOP_INSTANCES, unzigzag};
 use super::format::{BLOB_REF_LEN, BlobRef, Cursor, SectionKind, ThreadEntry};
 use super::model::{
     ButterflyQuery, ButterflyResult, CallTreeNode, CallTreeQuery, CallTreeResult, CycleRange,
@@ -42,7 +42,6 @@ pub(crate) struct ScopeEntry {
     pub(crate) spec_id: u32,
     pub(crate) has_rows: bool,
     pub(crate) count: u64,
-    pub(crate) blob: BlobRef,
 }
 
 /// One block of the scope directory.
@@ -79,10 +78,13 @@ pub(crate) struct ScopeBlob {
 /// Spec ids a selector names and how each is stored.
 pub(crate) struct ResolvedScope {
     pub(crate) matched: ScopeMatch,
-    pub(crate) entries: Vec<ScopeEntry>,
+    blobs: Vec<ScopeBlob>,
 }
 
-fn decode_instances(cursor: &mut Cursor<'_>, count: u64) -> Result<Vec<InstanceFacts>, IndexError> {
+pub(super) fn decode_instances(
+    cursor: &mut Cursor<'_>,
+    count: u64,
+) -> Result<Vec<InstanceFacts>, IndexError> {
     let capacity = cursor.capacity::<InstanceFacts>(count, 7, "Scope.Instances")?;
     let mut rows = Vec::with_capacity(capacity);
     let mut previous = 0;
@@ -93,7 +95,7 @@ fn decode_instances(cursor: &mut Cursor<'_>, count: u64) -> Result<Vec<InstanceF
         previous = begin;
         let duration = cursor.varint("Instance.Duration")?;
         let depth = cursor.varint_u32("Instance.Depth")?;
-        let parent = optional_spec(cursor.varint("Instance.Parent")?, "Instance.Parent")?;
+        let parent = optional_id(cursor.varint("Instance.Parent")?, "Instance.Parent")?;
         let children = cursor.varint("Instance.Children")?;
         let flags = cursor.varint("Instance.Flags")?;
         rows.push(InstanceFacts {
@@ -112,31 +114,50 @@ fn decode_instances(cursor: &mut Cursor<'_>, count: u64) -> Result<Vec<InstanceF
     Ok(rows)
 }
 
-fn optional_spec(value: u64, what: &'static str) -> Result<Option<u32>, IndexError> {
+pub(crate) fn optional_id(value: u64, what: &'static str) -> Result<Option<u32>, IndexError> {
     match value {
         0 => Ok(None),
         value => u32::try_from(value - 1)
             .map(Some)
-            .map_err(|_| IndexError::malformed(what, "spec exceeds u32")),
+            .map_err(|_| IndexError::malformed(what, "id exceeds u32")),
     }
+}
+
+fn decode_scope_header(spec_id: u32, cursor: &mut Cursor<'_>) -> Result<ScopeEntry, IndexError> {
+    let count = cursor.varint("Scope.Count")?;
+    let flags = cursor.u8("Scope.Flags")?;
+    if count == 0 || flags > 1 {
+        return Err(IndexError::malformed(
+            "Scope",
+            "invalid instance count or flags",
+        ));
+    }
+    Ok(ScopeEntry {
+        spec_id,
+        has_rows: flags != 0,
+        count,
+    })
 }
 
 fn decode_scope_blob(spec_id: u32, bytes: &[u8]) -> Result<ScopeBlob, IndexError> {
     let mut cursor = Cursor::new(bytes);
-    let count = cursor.varint("Scope.Count")?;
+    let ScopeEntry {
+        count, has_rows, ..
+    } = decode_scope_header(spec_id, &mut cursor)?;
     let total = cursor.varint("Scope.Total")?;
     let children = cursor.varint("Scope.Children")?;
-    let top_count = cursor.varint("Scope.TopCount")?;
-    if top_count > TOP_INSTANCES as u64 {
-        return Err(IndexError::malformed("Scope.TopCount", "too many rows"));
-    }
-    let top = decode_instances(&mut cursor, top_count)?;
+    let derive_top = has_rows && count <= TOP_INSTANCES as u64;
+    let mut top = if derive_top {
+        Vec::new()
+    } else {
+        decode_instances(&mut cursor, count.min(TOP_INSTANCES as u64))?
+    };
     let caller_count = cursor.varint("Scope.CallerCount")?;
     let capacity = cursor.capacity::<(Option<u32>, u64, u64)>(caller_count, 3, "Scope.Callers")?;
     let mut callers = Vec::with_capacity(capacity);
     for _ in 0..caller_count {
         callers.push((
-            optional_spec(cursor.varint("Caller.Spec")?, "Caller.Spec")?,
+            optional_id(cursor.varint("Caller.Spec")?, "Caller.Spec")?,
             cursor.varint("Caller.Count")?,
             cursor.varint("Caller.Time")?,
         ));
@@ -151,15 +172,13 @@ fn decode_scope_blob(spec_id: u32, bytes: &[u8]) -> Result<ScopeBlob, IndexError
             cursor.varint("Callee.Time")?,
         ));
     }
-    let rows = if cursor.u8("Scope.HasRows")? != 0 {
-        let row_count = cursor.varint("Scope.RowCount")?;
-        if row_count != count {
-            return Err(IndexError::malformed(
-                "Scope.RowCount",
-                "row count disagrees with the instance count",
-            ));
+    let rows = if has_rows {
+        let rows = decode_instances(&mut cursor, count)?;
+        if derive_top {
+            top = rows.clone();
+            top.sort_unstable_by_key(|row| Longest(*row));
         }
-        Some(decode_instances(&mut cursor, row_count)?)
+        Some(rows)
     } else {
         None
     };
@@ -277,9 +296,15 @@ impl<S: RangeSource> TraceIndex<S> {
                 first_spec: cursor.u32("ScopeBlock.FirstSpec")?,
                 last_spec: cursor.u32("ScopeBlock.LastSpec")?,
                 rows: cursor.u32("ScopeBlock.Rows")?,
-                blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
+                blob: BlobRef::decode(
+                    &mut cursor.reader,
+                    self.file_len(),
+                    self.manifest().blob_codec,
+                )?,
             };
             if block.first_spec > block.last_spec
+                || block.rows == 0
+                || block.rows as usize > SCOPE_BLOCK_SIZE
                 || blocks
                     .last()
                     .is_some_and(|last| last.last_spec >= block.first_spec)
@@ -295,8 +320,8 @@ impl<S: RangeSource> TraceIndex<S> {
         Ok(self.scope_index.get().expect("scope index loaded"))
     }
 
-    /// Directory entries of the given sorted specs, reading only their blocks.
-    pub(crate) fn scope_entries(&self, spec_ids: &[u32]) -> Result<Vec<ScopeEntry>, IndexError> {
+    /// Read only the blocks that can contain the requested specs.
+    fn selected_scope_blobs(&self, spec_ids: &[u32]) -> Result<Vec<ScopeBlob>, IndexError> {
         let blocks = self.scope_index()?;
         let mut wanted = spec_ids
             .iter()
@@ -305,86 +330,78 @@ impl<S: RangeSource> TraceIndex<S> {
                 blocks
                     .get(index)
                     .filter(|block| block.first_spec <= *id)
-                    .map(|_| index)
+                    .map(|block| (index, *block))
             })
             .collect::<Vec<_>>();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let entries = self.decode_scope_blocks(&wanted)?;
-        Ok(entries
+        wanted.dedup_by_key(|(index, _)| *index);
+        let wanted = wanted
             .into_iter()
-            .filter(|entry| spec_ids.binary_search(&entry.spec_id).is_ok())
-            .collect())
+            .map(|(_, block)| block)
+            .collect::<Vec<_>>();
+        self.decode_scope_blocks(
+            &wanted,
+            |id| spec_ids.binary_search(&id).is_ok(),
+            decode_scope_blob,
+        )
     }
 
-    /// Every directory entry (verification).
+    /// Every scope's header for verification, without decoding the row lists.
     pub(crate) fn all_scope_entries(&self) -> Result<Vec<ScopeEntry>, IndexError> {
-        let count = self.scope_index()?.len();
-        self.decode_scope_blocks(&(0..count).collect::<Vec<_>>())
-    }
-
-    fn decode_scope_blocks(&self, wanted: &[usize]) -> Result<Vec<ScopeEntry>, IndexError> {
-        let blocks = self.scope_index()?;
-        let raw = self.fetch_blobs(
-            &wanted
-                .iter()
-                .map(|index| blocks[*index].blob)
-                .collect::<Vec<_>>(),
-            "scope directory block",
-        )?;
-        let mut entries: Vec<ScopeEntry> = Vec::new();
-        for (index, bytes) in wanted.iter().zip(raw) {
-            let block = blocks[*index];
-            if fixed_count(&bytes, 16 + BLOB_REF_LEN, "ScopeBlock")? != block.rows as usize {
-                return Err(IndexError::malformed(
-                    "ScopeBlock",
-                    "row count disagrees with the index",
-                ));
-            }
-            let mut cursor = Cursor::new(&bytes);
-            for _ in 0..block.rows {
-                let spec_id = cursor.u32("Scope.Spec")?;
-                let flags = cursor.u32("Scope.Flags")?;
-                let entry = ScopeEntry {
-                    spec_id,
-                    has_rows: flags & 1 != 0,
-                    count: cursor.u64("Scope.Count")?,
-                    blob: BlobRef::decode(&mut cursor.reader, self.file_len())?,
-                };
-                if spec_id < block.first_spec
-                    || spec_id > block.last_spec
-                    || entries.last().is_some_and(|last| last.spec_id >= spec_id)
-                {
-                    return Err(IndexError::malformed(
-                        "ScopeBlock",
-                        "spec ids are not sorted",
-                    ));
-                }
-                entries.push(entry);
-            }
+        let mut entries = Vec::new();
+        for blocks in self.scope_index()?.chunks(32) {
+            let batch = self.decode_scope_blocks(
+                blocks,
+                |_| true,
+                |spec, bytes| decode_scope_header(spec, &mut Cursor::new(bytes)),
+            )?;
+            entries.extend(batch);
         }
         Ok(entries)
     }
 
-    pub(crate) fn scope_blobs(&self, entries: &[ScopeEntry]) -> Result<Vec<ScopeBlob>, IndexError> {
+    fn decode_scope_blocks<T>(
+        &self,
+        blocks: &[ScopeBlock],
+        select: impl Fn(u32) -> bool,
+        decode: impl Fn(u32, &[u8]) -> Result<T, IndexError>,
+    ) -> Result<Vec<T>, IndexError> {
         let raw = self.fetch_blobs(
-            &entries.iter().map(|entry| entry.blob).collect::<Vec<_>>(),
-            "scope blob",
+            &blocks.iter().map(|block| block.blob).collect::<Vec<_>>(),
+            "scope block",
         )?;
-        entries
-            .iter()
-            .zip(raw)
-            .map(|(entry, bytes)| {
-                let blob = decode_scope_blob(entry.spec_id, &bytes)?;
-                if blob.count != entry.count || blob.rows.is_some() != entry.has_rows {
+        let mut entries = Vec::new();
+        for (block, bytes) in blocks.iter().zip(raw) {
+            let mut cursor = Cursor::new(&bytes);
+            let mut spec = block.first_spec;
+            for row in 0..block.rows {
+                let delta = cursor.varint_u32("Scope.SpecDelta")?;
+                if (row == 0) != (delta == 0) {
                     return Err(IndexError::malformed(
-                        "ScopeBlob",
-                        "blob disagrees with the scope directory",
+                        "ScopeBlock",
+                        "spec ids are not strictly sorted",
                     ));
                 }
-                Ok(blob)
-            })
-            .collect()
+                spec = spec
+                    .checked_add(delta)
+                    .filter(|spec| *spec <= block.last_spec)
+                    .ok_or_else(|| {
+                        IndexError::malformed("ScopeBlock", "spec id is outside the block")
+                    })?;
+                let len = cursor.varint_u32("Scope.Length")? as usize;
+                let payload = cursor.reader.read_bytes(len, "Scope.Payload")?;
+                if select(spec) {
+                    entries.push(decode(spec, payload)?);
+                }
+            }
+            if spec != block.last_spec {
+                return Err(IndexError::malformed(
+                    "ScopeBlock",
+                    "last spec disagrees with the index",
+                ));
+            }
+            cursor.finish("ScopeBlock")?;
+        }
+        Ok(entries)
     }
 
     pub(crate) fn resolve_scope(
@@ -421,16 +438,19 @@ impl<S: RangeSource> TraceIndex<S> {
                 spec_ids.len()
             )));
         }
-        let entries = self.scope_entries(&spec_ids)?;
+        let blobs = self.selected_scope_blobs(&spec_ids)?;
         Ok(ResolvedScope {
             matched: ScopeMatch {
                 names: spec_ids.iter().map(|id| catalog.spec_name(*id)).collect(),
-                trace_instance_count: entries.iter().map(|entry| entry.count).sum(),
-                specs_with_instance_rows: entries.iter().filter(|entry| entry.has_rows).count()
+                trace_instance_count: blobs
+                    .iter()
+                    .map(|blob| blob.count)
+                    .fold(0, u64::saturating_add),
+                specs_with_instance_rows: blobs.iter().filter(|blob| blob.rows.is_some()).count()
                     as u64,
                 spec_ids,
             },
-            entries,
+            blobs,
         })
     }
 
@@ -572,7 +592,7 @@ impl<S: RangeSource> TraceIndex<S> {
         }
         let scope = self.resolve_scope(&query.scope)?;
         let catalog = self.catalog()?;
-        let blobs = self.scope_blobs(&scope.entries)?;
+        let blobs = scope.blobs;
         let unfiltered = query.range.is_none() && query.thread_id.is_none();
         let mut count = 0_u64;
         let mut total = 0_u64;
@@ -580,7 +600,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut frequent = Vec::new();
         for blob in &blobs {
             if unfiltered && limit <= TOP_INSTANCES {
-                count += blob.count;
+                count = count.saturating_add(blob.count);
                 total = total.saturating_add(blob.total);
                 for facts in &blob.top {
                     keep(&mut heap, limit, Candidate::new(*facts, blob.spec_id));
@@ -607,7 +627,7 @@ impl<S: RangeSource> TraceIndex<S> {
         if !frequent.is_empty() {
             let walked =
                 self.walk_frequent_instances(query, &frequent, limit, query.max_ancestors)?;
-            count += walked.count;
+            count = count.saturating_add(walked.count);
             total = total.saturating_add(walked.total);
             for candidate in walked.heap {
                 keep(&mut heap, limit, candidate);
@@ -808,7 +828,7 @@ impl<S: RangeSource> TraceIndex<S> {
             ));
         }
         let scope = self.resolve_scope(&query.scope)?;
-        let blobs = self.scope_blobs(&scope.entries)?;
+        let blobs = scope.blobs;
         let mut count = 0_u64;
         let mut inclusive = 0_u64;
         let mut callers = EdgeMap::default();
@@ -820,7 +840,7 @@ impl<S: RangeSource> TraceIndex<S> {
             // Whole trace: every answer is in the scope blobs.
             let mut children = 0_u64;
             for blob in &blobs {
-                count += blob.count;
+                count = count.saturating_add(blob.count);
                 inclusive = inclusive.saturating_add(blob.total);
                 children = children.saturating_add(blob.children);
                 for (parent, edge_count, time) in &blob.callers {

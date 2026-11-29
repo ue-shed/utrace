@@ -18,7 +18,8 @@ use crate::utrace_monotonic_timeline::persist::test_support::{
     index_from_events, index_from_events_with_metadata, page_entries,
 };
 use crate::utrace_monotonic_timeline::persist::{
-    NextPage, RunEnd, ScopeVisitor, WalkFrame, for_each_interval_in_memory, walk_pages,
+    NextPage, PAGE_FORMAT_VERSION, RunEnd, ScopeVisitor, WalkFrame, for_each_interval_in_memory,
+    walk_pages,
 };
 use crate::utrace_monotonic_timeline::{CpuMonotonicTimelineIndex, CpuTimerRef};
 use crate::utrace_timeline::SinkAppetite;
@@ -103,11 +104,11 @@ fn write_with(
     bytes
 }
 
-fn write(timeline: &CpuMonotonicTimelineIndex, compress: bool) -> Vec<u8> {
+fn write(timeline: &CpuMonotonicTimelineIndex, codec: Codec) -> Vec<u8> {
     write_with(
         timeline,
         BuildOptions {
-            compress,
+            codec,
             ..BuildOptions::default()
         },
         None,
@@ -314,8 +315,8 @@ fn committed_tiny_traces_round_trip_through_verify() {
 #[test]
 fn ranges_starting_inside_a_long_scope_match_memory() {
     let timeline = long_scope_timeline();
-    for compress in [true, false] {
-        let bytes = write(&timeline, compress);
+    for codec in [Codec::Deflate, Codec::Lz4, Codec::Raw] {
+        let bytes = write(&timeline, codec);
         let index = open(&bytes);
         assert!(index.manifest().page_count > 4);
         assert_eq!(disk_intervals(&index), memory_intervals(&timeline));
@@ -395,16 +396,15 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
 #[test]
 fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
     let timeline = long_scope_timeline();
-    let rows = write(&timeline, true);
-    // A row cap of one forces every scope onto the page path.
-    let paged = write_with(
+    let rows = write_with(
         &timeline,
         BuildOptions {
-            scope_row_cap: 1,
+            scope_row_cap: 50_000,
             ..BuildOptions::default()
         },
         None,
     );
+    let paged = write(&timeline, Codec::Deflate);
     let rows = open(&rows);
     let paged = open(&paged);
     for scope in ["outer", "child", "load", "open"] {
@@ -445,26 +445,26 @@ fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
             }
         }
     }
-    // Scope rows answer whole-trace questions without reading any page.
+    // Once the directories are loaded, whole-trace caller totals for one
+    // scope require exactly one block read.
     let before = rows.source().stats();
-    rows.instances(&InstanceQuery {
-        scope: ScopeSelector::Name("child".into()),
-        range: Some(CycleRange::new(0, 1_000)),
-        thread_id: None,
-        limit: 0,
-        max_ancestors: 0,
-    })
-    .unwrap();
-    // Catalog and directory, the scope block index and one block, one blob,
-    // then only the page or two holding the shown instance's ancestors.
+    let result = rows
+        .butterfly(&ButterflyQuery {
+            scope: ScopeSelector::Name("child".into()),
+            range: None,
+            thread_id: None,
+            limit: 1,
+        })
+        .unwrap();
+    assert!(result.instance_count > 0);
     let read = rows.source().stats().since(before);
-    assert!(read.requests <= 7, "{read:?}");
+    assert_eq!(read.requests, 1, "{read:?}");
 }
 
 #[test]
 fn rendered_names_load_only_for_shown_rows_and_searches() {
     let timeline = long_scope_timeline();
-    let bytes = write(&timeline, true);
+    let bytes = write(&timeline, Codec::Deflate);
     let index = open(&bytes);
     let query = CpuTimelineQuery {
         start_cycle: Some(4_000),
@@ -532,7 +532,7 @@ fn overview_levels_answer_wide_ranges_exactly_and_cheaply() {
         }
     }
     let timeline = index_from_events(&[(1, "frame"), (2, "leaf")], &events, b"levels");
-    let bytes = write(&timeline, true);
+    let bytes = write(&timeline, Codec::Deflate);
     let index = open(&bytes);
     assert!(!index.manifest().levels.is_empty());
     let pages = index
@@ -666,7 +666,7 @@ fn deep_stack_across_page_boundaries_matches_memory() {
 #[test]
 fn empty_and_reversed_ranges_are_handled_like_memory() {
     let timeline = long_scope_timeline();
-    let bytes = write(&timeline, true);
+    let bytes = write(&timeline, Codec::Deflate);
     let index = open(&bytes);
     assert_queries_match(
         &timeline,
@@ -790,7 +790,7 @@ fn gpu_intervals_match_the_in_memory_gpu_index() {
 #[test]
 fn plan_supply_session_matches_the_direct_reader_in_small_steps() {
     let timeline = long_scope_timeline();
-    let bytes = write(&timeline, true);
+    let bytes = write(&timeline, Codec::Deflate);
     let index = open(&bytes);
     let requests = [
         IndexRequest::Manifest,
@@ -952,10 +952,17 @@ fn version_one_index() -> Vec<u8> {
 }
 
 #[test]
-fn version_one_indexes_are_rejected_cleanly() {
+fn old_indexes_are_rejected_cleanly() {
     assert!(matches!(
         TraceIndex::open(MemorySource(version_one_index())),
         Err(IndexError::UnsupportedVersion(1))
+    ));
+    let mut v2 = version_one_index();
+    let version = v2.len() - 16;
+    v2[version..version + 4].copy_from_slice(&2_u32.to_le_bytes());
+    assert!(matches!(
+        TraceIndex::open(MemorySource(v2)),
+        Err(IndexError::UnsupportedVersion(2))
     ));
 }
 
@@ -1047,8 +1054,8 @@ fn truncated_and_corrupted_indexes_fail_without_panicking() {
         &events,
         b"small",
     );
-    for compress in [true, false] {
-        let bytes = write(&timeline, compress);
+    for codec in [Codec::Deflate, Codec::Lz4, Codec::Raw] {
+        let bytes = write(&timeline, codec);
         for cut in [
             0,
             1,
@@ -1109,10 +1116,37 @@ fn checksums_catch_every_single_word_change() {
 }
 
 #[test]
+fn deflate_requires_exact_input_and_output_lengths() {
+    use super::format::{inflate, try_compress};
+
+    let raw = vec![b'a'; 24 * 1024];
+    let stored = try_compress(&raw, Codec::Deflate).unwrap().unwrap();
+    assert_eq!(
+        inflate(Codec::Deflate, stored.clone(), raw.len(), "test").unwrap(),
+        raw
+    );
+    assert!(inflate(Codec::Deflate, stored.clone(), raw.len() - 1, "test").is_err());
+    assert!(inflate(Codec::Deflate, stored.clone(), raw.len() + 1, "test").is_err());
+    assert!(
+        inflate(
+            Codec::Deflate,
+            stored[..stored.len() - 1].to_vec(),
+            raw.len(),
+            "test"
+        )
+        .is_err()
+    );
+    let mut trailing = stored;
+    trailing.push(0);
+    assert!(inflate(Codec::Deflate, trailing, raw.len(), "test").is_err());
+}
+
+#[test]
 fn file_provided_counts_are_bounded_before_allocation() {
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
-        page_version: 2,
+        page_version: u32::from(PAGE_FORMAT_VERSION),
+        blob_codec: Codec::Deflate,
         builder: "test".into(),
         source: SourceRecord {
             name: "x".into(),
@@ -1166,7 +1200,7 @@ fn file_provided_counts_are_bounded_before_allocation() {
         entry.extend_from_slice(&value.to_le_bytes());
     }
     let mut cursor = super::format::Cursor::new(&entry);
-    assert!(decode_directory_entry(&mut cursor, 1_000).is_err());
+    assert!(decode_directory_entry(&mut cursor, 1_000, Codec::Deflate).is_err());
 }
 
 /// Records every range a reader asks for.
@@ -1189,7 +1223,7 @@ impl RangeSource for Recording<'_> {
 #[test]
 fn byte_range_accounting_matches_what_queries_need() {
     let timeline = long_scope_timeline();
-    let bytes = write(&timeline, true);
+    let bytes = write(&timeline, Codec::Deflate);
     let index = open(&bytes);
     let opened = index.source().stats();
     let manifest_len = u32::from_le_bytes(

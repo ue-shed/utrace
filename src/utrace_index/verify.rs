@@ -20,8 +20,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
 use super::IndexError;
-use super::build::{BuildOptions, Decoded, decode_trace, write_index};
-use super::format::SectionKind;
+use super::build::{BuildOptions, Decoded, dashboard_bytes, decode_trace, write_index};
+use super::format::{Codec, SectionKind};
 use super::model::{
     ButterflyQuery, CallTreeQuery, CycleRange, FrameType, GpuQuery, InstanceQuery, IntervalQuery,
     OverviewSource, ScopeSelector,
@@ -85,15 +85,15 @@ type MemoryIndex<'a> = TraceIndex<CountingSource<MemorySource<&'a [u8]>>>;
 
 pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport, IndexError> {
     let started = Instant::now();
-    let decoded = decode_trace(path, true)?;
     let build = options.build.unwrap_or_default();
+    let decoded = decode_trace(path, build.embed_digest)?;
     let mut bytes = Vec::new();
     write_index(&decoded.write_input(), build, &mut bytes)?;
     let mut raw_bytes = Vec::new();
     write_index(
         &decoded.write_input(),
         BuildOptions {
-            compress: false,
+            codec: Codec::Raw,
             ..build
         },
         &mut raw_bytes,
@@ -120,7 +120,7 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
     overviews(&decoded, &index, &ranges, &mut checks)?;
     scope_queries(path, &decoded, &index, &ranges, options, &mut checks)?;
     gpu_checks(&decoded, &index, &mut checks)?;
-    embedded_sections(path, &decoded, &index, &mut checks)?;
+    embedded_sections(path, &decoded, &index, build, &mut checks)?;
     session_checks(&bytes, &index, &ranges, options, &mut checks)?;
 
     let passed = checks.0.iter().all(|check| check.mismatches == 0);
@@ -1011,14 +1011,18 @@ fn embedded_sections(
     path: &Path,
     decoded: &Decoded,
     index: &MemoryIndex<'_>,
+    build: BuildOptions,
     checks: &mut Checks,
 ) -> Result<(), IndexError> {
     let embedded = index.json_section(SectionKind::Digest)?;
-    let bytes = std::fs::read(path)?;
-    let expected =
+    let expected = if build.embed_digest {
+        let bytes = std::fs::read(path)?;
         crate::utrace_digest::digest(&bytes, &crate::utrace_digest::DigestOptions::default())
             .ok()
-            .map(|digest| serde_json::to_string(&digest).unwrap_or_default());
+            .map(|digest| serde_json::to_string(&digest).unwrap_or_default())
+    } else {
+        None
+    };
     checks.record(
         "embedded digest = `utrace digest` output",
         1,
@@ -1038,8 +1042,15 @@ fn embedded_sections(
         .and_then(|value| value["cpu"]["batches"]["intervals"].as_u64());
     let inventory_matches =
         inventory.is_some() && inventory == serde_json::to_string(&decoded.inventory).ok();
-    let dashboard_matches = intervals == Some(decoded.dashboard.cpu.batches.intervals)
-        && dashboard == serde_json::to_string(&decoded.dashboard).ok();
+    let dashboard_matches = if build.embed_dashboard {
+        let expected = dashboard_bytes(&decoded.dashboard, build.slim_dashboard)?;
+        intervals == Some(decoded.dashboard.cpu.batches.intervals)
+            && dashboard
+                .as_deref()
+                .is_some_and(|json| json.as_bytes() == expected)
+    } else {
+        dashboard.is_none()
+    };
     checks.record(
         "embedded dashboard and inventory parse and match the build",
         2,
