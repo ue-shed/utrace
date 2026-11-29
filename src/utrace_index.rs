@@ -36,11 +36,12 @@ mod verify;
 mod tests;
 
 pub use build::{
-    BuildOptions, BuildReport, SectionSize, WindowSelection, build_index, default_index_path,
+    BuildOptions, BuildReport, DetailReduction, SectionSize, WindowSelection, build_index,
+    default_index_path,
 };
 pub use format::{
-    Codec, FORMAT_VERSION, LevelEntry, Manifest, SectionEntry, SectionKind, SourceRecord,
-    ThreadEntry,
+    Codec, FORMAT_VERSION, LevelEntry, Manifest, ScopeElision, SectionEntry, SectionKind,
+    SourceRecord, ThreadEntry,
 };
 pub use locate::{
     AutoBuild, BuildReason, LocateOptions, OpenedIndex, default_cache_dir, index_locations,

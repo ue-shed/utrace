@@ -277,6 +277,121 @@ fn build_options_control_codec_rows_and_dashboard() {
 }
 
 #[test]
+fn lossy_build_flags_elide_short_scopes_and_verify() {
+    let directory = scratch("lossy");
+    let trace = directory.join("work.utrace");
+    std::fs::write(&trace, fixture_bytes(COMPARISON_WORK)).unwrap();
+    let index = directory.join("work.utidx");
+    // The trace clock is 1 MHz and each `Work` call lasts 100 ms.
+    let built = json(&[
+        "utrace",
+        "index",
+        "build",
+        path(&trace),
+        "-o",
+        path(&index),
+        "--min-scope-us=150000",
+        "--time-resolution-us",
+        "2.4",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(built["result"]["elided_scope_count"], 3);
+    let info = json(&["utrace", "index", "info", path(&index), "--format", "json"]);
+    assert_eq!(info["result"]["cycle_quantum"], 2);
+    assert_eq!(info["result"]["scope_elision"]["min_cycles"], 150_000);
+    assert_eq!(info["result"]["scope_elision"]["elided_scope_count"], 3);
+    let (code, stdout, stderr) = uasset(&["utrace", "index", "info", path(&index)]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("lossy detail: scopes under 150000 us elided (3 scopes)"),
+        "{stdout}"
+    );
+    let instances = json(&[
+        "utrace",
+        "index",
+        "instances",
+        path(&index),
+        "--scope",
+        "Work",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(instances["result"]["instance_count"], 0);
+    assert_eq!(instances["result"]["scope"]["elided_instance_count"], 3);
+    assert_eq!(
+        instances["result"]["scope"]["elided_duration_cycles"],
+        300_000
+    );
+    let (code, stdout, stderr) = uasset(&[
+        "utrace",
+        "index",
+        "callers",
+        path(&index),
+        "--scope",
+        "Work",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("3 more under the minimum elided"),
+        "{stdout}"
+    );
+    // An exact build of the same trace records no reduction.
+    let exact = directory.join("exact.utidx");
+    let _ = json(&[
+        "utrace",
+        "index",
+        "build",
+        path(&trace),
+        "-o",
+        path(&exact),
+        "--format",
+        "json",
+    ]);
+    let info = json(&["utrace", "index", "info", path(&exact), "--format", "json"]);
+    assert!(info["result"].get("cycle_quantum").is_none());
+    assert!(info["result"].get("scope_elision").is_none());
+    let (code, stdout, stderr) = uasset(&[
+        "utrace",
+        "index",
+        "verify",
+        path(&trace),
+        "--min-scope-us",
+        "150000",
+        "--time-resolution-us",
+        "2",
+        "--scope",
+        "Work",
+    ]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("PASSED"), "{stdout}");
+    assert!(stdout.contains("elided scope counts"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn rejects_invalid_lossy_build_flags() {
+    for value in ["0", "-1", "nan", "inf", "abc", "0.0000001"] {
+        for flag in ["--min-scope-us", "--time-resolution-us"] {
+            let (code, _, stderr) = uasset(&["utrace", "index", "build", "x.utrace", flag, value]);
+            assert_eq!(code, 64, "{flag} {value}");
+            assert!(stderr.contains(flag), "{flag} {value}: {stderr}");
+        }
+    }
+    let (code, _, stderr) = uasset(&[
+        "utrace",
+        "index",
+        "timers",
+        "x.utrace",
+        "--longest-frame",
+        "--min-scope-us",
+        "5",
+    ]);
+    assert_eq!(code, 64);
+    assert!(stderr.contains("unknown utrace index option"), "{stderr}");
+}
+
+#[test]
 fn rejects_incomplete_index_commands() {
     for (arguments, message) in [
         (vec!["utrace", "index"], "requires a command"),

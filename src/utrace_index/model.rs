@@ -184,6 +184,14 @@ pub struct ScopeMatch {
     /// Matched specs whose every instance is stored in the index; the rest
     /// are frequent and answered from their listed pages.
     pub specs_with_instance_rows: u64,
+    /// Lossy builds (`--min-scope-us`): instances of the matched specs too
+    /// short to store. They are not in `trace_instance_count` and no query
+    /// lists them; their time shows as their parents' self time.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub elided_instance_count: u64,
+    /// Total duration of the elided instances, in exact cycles.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub elided_duration_cycles: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

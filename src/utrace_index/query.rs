@@ -28,7 +28,7 @@ use super::model::{
 use super::reader::{TraceIndex, fixed_count};
 use super::source::RangeSource;
 use crate::utrace_monotonic_timeline::persist::{
-    LoadedCatalog, NextPage, Resolver, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
+    ElidedScopes, LoadedCatalog, NextPage, Resolver, RunEnd, ScopeVisitor, WalkFrame, walk_pages,
 };
 
 /// Hard cap on call tree nodes kept while aggregating one range.
@@ -43,7 +43,10 @@ const MAX_CONTINUATION_PAGES: usize = 128;
 pub(crate) struct ScopeEntry {
     pub(crate) spec_id: u32,
     pub(crate) has_rows: bool,
+    /// Stored instances.
     pub(crate) count: u64,
+    /// Instances dropped by a lossy build; zero when none were.
+    pub(crate) elided: ElidedScopes,
 }
 
 /// One block of the scope directory.
@@ -117,6 +120,7 @@ pub(crate) struct PostingsEntry {
 pub(crate) struct ScopeBlob {
     pub(crate) spec_id: u32,
     pub(crate) count: u64,
+    pub(crate) elided: ElidedScopes,
     pub(crate) total: u64,
     pub(crate) children: u64,
     pub(crate) top: Vec<InstanceFacts>,
@@ -182,10 +186,28 @@ pub(crate) fn optional_id(value: u64, what: &'static str) -> Result<Option<u32>,
     }
 }
 
-fn decode_scope_header(spec_id: u32, cursor: &mut Cursor<'_>) -> Result<ScopeEntry, IndexError> {
+/// `elision`: the manifest records a minimum scope duration, so records
+/// carry elided totals and may describe a spec with no stored instance.
+fn decode_scope_header(
+    spec_id: u32,
+    cursor: &mut Cursor<'_>,
+    elision: bool,
+) -> Result<ScopeEntry, IndexError> {
     let count = cursor.varint("Scope.Count")?;
     let flags = cursor.u8("Scope.Flags")?;
-    if count == 0 || flags > 1 {
+    let elided = if elision {
+        ElidedScopes {
+            count: cursor.varint("Scope.ElidedCount")?,
+            total_cycles: cursor.varint("Scope.ElidedCycles")?,
+        }
+    } else {
+        ElidedScopes::default()
+    };
+    let has_rows = flags != 0;
+    if flags > 1
+        || (count == 0 && (elided.count == 0 || has_rows))
+        || (elided.count == 0 && elided.total_cycles != 0)
+    {
         return Err(IndexError::malformed(
             "Scope",
             "invalid instance count or flags",
@@ -193,16 +215,20 @@ fn decode_scope_header(spec_id: u32, cursor: &mut Cursor<'_>) -> Result<ScopeEnt
     }
     Ok(ScopeEntry {
         spec_id,
-        has_rows: flags != 0,
+        has_rows,
         count,
+        elided,
     })
 }
 
-fn decode_scope_blob(spec_id: u32, bytes: &[u8]) -> Result<ScopeBlob, IndexError> {
+fn decode_scope_blob(spec_id: u32, bytes: &[u8], elision: bool) -> Result<ScopeBlob, IndexError> {
     let mut cursor = Cursor::new(bytes);
     let ScopeEntry {
-        count, has_rows, ..
-    } = decode_scope_header(spec_id, &mut cursor)?;
+        count,
+        has_rows,
+        elided,
+        ..
+    } = decode_scope_header(spec_id, &mut cursor, elision)?;
     let total = cursor.varint("Scope.Total")?;
     let children = cursor.varint("Scope.Children")?;
     let derive_top = has_rows && count <= TOP_INSTANCES as u64;
@@ -245,6 +271,7 @@ fn decode_scope_blob(spec_id: u32, bytes: &[u8]) -> Result<ScopeBlob, IndexError
     Ok(ScopeBlob {
         spec_id,
         count,
+        elided,
         total,
         children,
         top,
@@ -393,6 +420,7 @@ impl<S: RangeSource> TraceIndex<S> {
             })
             .collect::<Vec<_>>();
         wanted.dedup();
+        let elision = self.manifest().scope_elision.is_some();
         self.decode_scope_blocks(
             &wanted,
             |id| spec_ids.binary_search(&id).is_ok(),
@@ -401,7 +429,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 if let Some(blob) = cache.get(spec) {
                     return Ok(blob);
                 }
-                let blob = Arc::new(decode_scope_blob(spec, bytes)?);
+                let blob = Arc::new(decode_scope_blob(spec, bytes, elision)?);
                 cache.insert(spec, Arc::clone(&blob), blob.heap_bytes());
                 Ok(blob)
             },
@@ -411,11 +439,12 @@ impl<S: RangeSource> TraceIndex<S> {
     /// Every scope's header for verification, without decoding the row lists.
     pub(crate) fn all_scope_entries(&self) -> Result<Vec<ScopeEntry>, IndexError> {
         let mut entries = Vec::new();
+        let elision = self.manifest().scope_elision.is_some();
         for blocks in self.scope_index()?.chunks(32) {
             let batch = self.decode_scope_blocks(
                 blocks,
                 |_| true,
-                |spec, bytes| decode_scope_header(spec, &mut Cursor::new(bytes)),
+                |spec, bytes| decode_scope_header(spec, &mut Cursor::new(bytes), elision),
             )?;
             entries.extend(batch);
         }
@@ -498,6 +527,14 @@ impl<S: RangeSource> TraceIndex<S> {
                 trace_instance_count: blobs
                     .iter()
                     .map(|blob| blob.count)
+                    .fold(0, u64::saturating_add),
+                elided_instance_count: blobs
+                    .iter()
+                    .map(|blob| blob.elided.count)
+                    .fold(0, u64::saturating_add),
+                elided_duration_cycles: blobs
+                    .iter()
+                    .map(|blob| blob.elided.total_cycles)
                     .fold(0, u64::saturating_add),
                 specs_with_instance_rows: blobs.iter().filter(|blob| blob.rows.is_some()).count()
                     as u64,
@@ -651,7 +688,8 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut total = 0_u64;
         let mut heap = BinaryHeap::<Candidate>::new();
         let mut frequent = Vec::new();
-        for blob in &blobs {
+        // Specs whose every instance was elided have nothing stored to list.
+        for blob in blobs.iter().filter(|blob| blob.count > 0) {
             if unfiltered && limit <= TOP_INSTANCES {
                 count = count.saturating_add(blob.count);
                 total = total.saturating_add(blob.total);
@@ -938,7 +976,7 @@ impl<S: RangeSource> TraceIndex<S> {
         // frequent specs.
         let frequent = blobs
             .iter()
-            .filter(|blob| blob.rows.is_none())
+            .filter(|blob| blob.rows.is_none() && blob.count > 0)
             .map(|blob| blob.spec_id)
             .collect::<FxHashSet<_>>();
         let all = scope

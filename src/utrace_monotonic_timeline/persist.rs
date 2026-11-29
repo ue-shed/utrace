@@ -8,6 +8,7 @@
 //! memory over only the pages they loaded, without the metadata catalog.
 
 use std::borrow::{Borrow, Cow};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -207,6 +208,198 @@ pub(crate) fn prepare_pages<'a>(
     result
 }
 
+/// Lossy detail reduction applied to every thread before paging.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Reduction {
+    /// Terminated scopes shorter than this (original cycles) are dropped.
+    pub(crate) min_cycles: Option<NonZeroU64>,
+    /// Every kept cycle is floored to a multiple of this; 1 keeps cycles exact.
+    pub(crate) quantum: NonZeroU64,
+}
+
+impl Reduction {
+    pub(crate) fn is_exact(self) -> bool {
+        self.min_cycles.is_none() && self.quantum.get() == 1
+    }
+
+    pub(crate) fn quantize(self, cycle: u64) -> u64 {
+        cycle - cycle % self.quantum
+    }
+}
+
+/// Count and summed original duration of dropped scopes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ElidedScopes {
+    pub(crate) count: u64,
+    pub(crate) total_cycles: u64,
+}
+
+impl ElidedScopes {
+    pub(crate) fn add(&mut self, count: u64, total_cycles: u64) {
+        self.count = self.count.saturating_add(count);
+        self.total_cycles = self.total_cycles.saturating_add(total_cycles);
+    }
+}
+
+/// One thread after [`reduce_pages`].
+pub(crate) struct ReducedThread {
+    /// Encoded pages holding only the kept entries, at reduced resolution.
+    pub(crate) pages: Vec<Page>,
+    /// Scopes still open after the last entry, at reduced resolution.
+    open: Vec<OpenScope>,
+    pub(crate) begin_count: u64,
+    pub(crate) completed_scope_count: u64,
+    /// Dropped scopes per timer. With kept windows, only dropped scopes that
+    /// overlap a window (on original cycles) are counted.
+    pub(crate) elided: FxHashMap<CpuTimerRef, ElidedScopes>,
+}
+
+/// Rebuild one thread's pages without the scopes `reduction` drops and with
+/// every kept cycle quantized. A scope is dropped iff it ended and lasted
+/// less than the minimum on its original cycles; both its entries go, so the
+/// remaining stream stays balanced. Stream order is unchanged; new pages
+/// follow the normal page-size rule with quantized stack checkpoints.
+pub(crate) fn reduce_pages(
+    pages: &[Page],
+    reduction: Reduction,
+    windows: &[CycleRange],
+) -> ReducedThread {
+    let mut elided = FxHashMap::<CpuTimerRef, ElidedScopes>::default();
+    let dropped = reduction.min_cycles.map(|min| {
+        #[derive(Clone, Copy)]
+        struct Begin {
+            page: usize,
+            entry: usize,
+            cycle: u64,
+            timer: CpuTimerRef,
+        }
+        let mut dropped = pages
+            .iter()
+            .map(|page| vec![0_u64; page.entry_count().div_ceil(64)])
+            .collect::<Vec<_>>();
+        let mut stack: Vec<Begin> = Vec::new();
+        for (index, page) in pages.iter().enumerate() {
+            page.for_each_entry(|entry, cycle, timer| {
+                if let Some(timer) = timer {
+                    stack.push(Begin {
+                        page: index,
+                        entry,
+                        cycle,
+                        timer,
+                    });
+                } else if let Some(begin) = stack.pop() {
+                    let duration = cycle.saturating_sub(begin.cycle);
+                    if duration < min.get() {
+                        dropped[begin.page][begin.entry / 64] |= 1 << (begin.entry % 64);
+                        dropped[index][entry / 64] |= 1 << (entry % 64);
+                        if windows.is_empty()
+                            || CycleRange::any_overlap(windows, begin.cycle, cycle)
+                        {
+                            elided.entry(begin.timer).or_default().add(1, duration);
+                        }
+                    }
+                }
+                true
+            });
+        }
+        dropped
+    });
+    let quantize = |open: &OpenScope| OpenScope {
+        start_cycle: reduction.quantize(open.start_cycle),
+        timer: open.timer,
+    };
+    let mut stack = pages
+        .first()
+        .map(|page| page.initial_stack.iter().map(quantize).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let mut result: Vec<Page> = Vec::new();
+    let mut begin_count = 0_u64;
+    let mut completed_scope_count = 0_u64;
+    for (index, page) in pages.iter().enumerate() {
+        let dropped = dropped.as_ref().map(|flags| &flags[index]);
+        page.for_each_entry(|entry, cycle, timer| {
+            if dropped.is_some_and(|bits| bits[entry / 64] & (1 << (entry % 64)) != 0) {
+                return true;
+            }
+            let cycle = reduction.quantize(cycle);
+            if result.last().is_none_or(Page::is_full) {
+                if let Some(last) = result.last_mut() {
+                    last.encode();
+                }
+                result.push(Page::new(cycle, &stack));
+            }
+            let page = result.last_mut().expect("reduced page was appended");
+            match timer {
+                Some(timer) => {
+                    page.append_begin(cycle, timer);
+                    stack.push(OpenScope {
+                        start_cycle: cycle,
+                        timer,
+                    });
+                    begin_count += 1;
+                }
+                None => {
+                    page.append_end(cycle);
+                    if stack.pop().is_some() {
+                        completed_scope_count += 1;
+                    }
+                }
+            }
+            true
+        });
+    }
+    if let Some(last) = result.last_mut() {
+        last.encode();
+    }
+    ReducedThread {
+        pages: result,
+        open: stack,
+        begin_count,
+        completed_scope_count,
+        elided,
+    }
+}
+
+impl CpuMonotonicTimelineIndex {
+    /// The same timeline after [`reduce_pages`] on every thread, for
+    /// comparing a lossy index with in-memory queries. `info` keeps
+    /// describing the source (as the index manifest does), except that its
+    /// begin cycle is quantized like every stored cycle; `stats` describe
+    /// what is kept.
+    pub(crate) fn reduced(&self, reduction: Reduction) -> Self {
+        let mut threads = FxHashMap::default();
+        let mut begin_count = 0_u64;
+        for (&thread_id, timeline) in &self.threads {
+            let reduced = reduce_pages(&timeline.pages, reduction, &[]);
+            begin_count += reduced.begin_count;
+            threads.insert(
+                thread_id,
+                ThreadTimeline {
+                    pages: reduced.pages,
+                    stack: reduced.open,
+                    completed_scope_count: reduced.completed_scope_count,
+                },
+            );
+        }
+        let mut info = self.info.clone();
+        info.begin_cycle = info.begin_cycle.map(|cycle| reduction.quantize(cycle));
+        let stats = super::timeline_stats(
+            &threads,
+            begin_count,
+            self.stats.event_count,
+            self.stats.catalog_allocated_bytes,
+        );
+        Self {
+            info,
+            stats,
+            specs: self.specs.clone(),
+            metadata: self.metadata.clone(),
+            strings: self.strings.clone(),
+            threads,
+        }
+    }
+}
+
 fn finish_page(page: &mut Option<Page>, result: &mut Vec<Cow<'_, Page>>) {
     if let Some(mut page) = page.take() {
         page.encode();
@@ -345,11 +538,16 @@ fn begin_count(page: &Page) -> u32 {
 /// Serialize a page body (layout version [`PAGE_FORMAT_VERSION`]). Begin
 /// and end cycles live in the directory. Every metadata timer on the page,
 /// open at its start or begun in it, is stored with the spec it resolves to.
+///
+/// With `quantum > 1` every cycle on the page is a multiple of it and the
+/// cycle column stores deltas divided by it. A quantum of 1 stores the
+/// in-memory column unchanged.
 pub(crate) fn encode_page_body(
     page: &Page,
+    quantum: NonZeroU64,
     resolve: impl Fn(CpuTimerRef) -> u32,
     out: &mut Vec<u8>,
-) {
+) -> Result<(), PageDecodeError> {
     let encoded;
     let page = if matches!(page.columns, PageColumns::Encoded { .. }) {
         page
@@ -367,6 +565,13 @@ pub(crate) fn encode_page_body(
     } = &page.columns
     else {
         unreachable!("page columns were encoded above");
+    };
+    let scaled;
+    let cycles = if quantum.get() == 1 {
+        cycles.as_slice()
+    } else {
+        scaled = scale_cycles(page, *unsigned_cycles, quantum)?;
+        scaled.as_slice()
     };
     let mut dictionary = FxHashMap::default();
     let mut palette = Vec::new();
@@ -439,6 +644,50 @@ pub(crate) fn encode_page_body(
             append_varint(out, index as u64);
         }
     }
+    Ok(())
+}
+
+/// The cycle column with every delta divided by `quantum`: unsigned pages
+/// store `(cycle - previous) / q`, others the zigzag delta of `cycle / q`.
+fn scale_cycles(
+    page: &Page,
+    unsigned_cycles: bool,
+    quantum: NonZeroU64,
+) -> Result<Vec<u8>, PageDecodeError> {
+    let quantum = quantum.get();
+    if !page.begin_cycle.is_multiple_of(quantum) {
+        return Err(PageDecodeError(
+            "page begin cycle is not a multiple of the cycle quantum".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(page.entry_count());
+    let mut previous = page.begin_cycle;
+    let mut aligned = true;
+    page.for_each_entry(|entry, cycle, _| {
+        if entry == 0 {
+            return true;
+        }
+        if !cycle.is_multiple_of(quantum) {
+            aligned = false;
+            return false;
+        }
+        append_varint(
+            &mut out,
+            if unsigned_cycles {
+                (cycle - previous) / quantum
+            } else {
+                zigzag_delta(cycle / quantum, previous / quantum)
+            },
+        );
+        previous = cycle;
+        true
+    });
+    if !aligned {
+        return Err(PageDecodeError(
+            "page cycle is not a multiple of the cycle quantum".into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// A page read back from disk with the metadata it resolves.
@@ -473,12 +722,21 @@ const UNSIGNED_CYCLES: u8 = 1;
 const HAS_METADATA: u8 = 2;
 
 /// Decode a page body. Every count is validated against the format limits
-/// and the remaining body bytes before allocating.
+/// and the remaining body bytes before allocating. `quantum` is the
+/// manifest's cycle quantum (1 when cycles are exact); the decoded page holds
+/// absolute cycle deltas either way.
 pub(crate) fn decode_page_body(
     body: &[u8],
     begin_cycle: u64,
     end_cycle: u64,
+    quantum: NonZeroU64,
 ) -> Result<DiskPage, PageDecodeError> {
+    let quantum = quantum.get();
+    if !begin_cycle.is_multiple_of(quantum) {
+        return Err(PageDecodeError(
+            "page begin cycle is not a multiple of the cycle quantum".into(),
+        ));
+    }
     let limits = ArchiveLimits {
         max_array_elements: MAX_PAGE_ENTRIES as usize,
         max_string_code_units: 0,
@@ -575,10 +833,34 @@ pub(crate) fn decode_page_body(
     let mut cycle = begin_cycle;
     let mut max_cycle = begin_cycle;
     let mut cursor = 0;
+    // Quantized pages store scaled deltas; the in-memory column always holds
+    // absolute deltas. It starts at the validated stored length and grows to
+    // at most one u64 varint per already-bounded entry.
+    let mut absolute = (quantum != 1).then(|| Vec::with_capacity(cycles.len()));
     for _ in 1..entry_count {
-        cycle = read_varint(cycles, &mut cursor)
-            .and_then(|delta| apply_cycle_delta(cycle, delta, unsigned_cycles))
+        let delta = read_varint(cycles, &mut cursor)
             .ok_or_else(|| PageDecodeError("invalid page cycle delta".into()))?;
+        let next = if quantum == 1 {
+            apply_cycle_delta(cycle, delta, unsigned_cycles)
+        } else if unsigned_cycles {
+            delta
+                .checked_mul(quantum)
+                .and_then(|delta| cycle.checked_add(delta))
+        } else {
+            apply_zigzag_delta(cycle / quantum, delta).checked_mul(quantum)
+        }
+        .ok_or_else(|| PageDecodeError("page cycle delta overflows".into()))?;
+        if let Some(absolute) = &mut absolute {
+            append_varint(
+                absolute,
+                if unsigned_cycles {
+                    next - cycle
+                } else {
+                    zigzag_delta(next, cycle)
+                },
+            );
+        }
+        cycle = next;
         max_cycle = max_cycle.max(cycle);
     }
     if cursor != cycles.len() || max_cycle != end_cycle {
@@ -586,6 +868,7 @@ pub(crate) fn decode_page_body(
             "page cycles disagree with the directory or length".into(),
         ));
     }
+    let cycles = absolute.unwrap_or_else(|| cycles.to_vec());
     let capacity = reader.checked_vec_capacity::<u32>(palette_count as usize, 1, "Page.Palette")?;
     let mut palette = Vec::with_capacity(capacity);
     for _ in 0..palette_count {
@@ -630,7 +913,7 @@ pub(crate) fn decode_page_body(
             columns: PageColumns::Encoded {
                 entry_count: entry_count as usize,
                 unsigned_cycles,
-                cycles: cycles.to_vec(),
+                cycles,
                 timer_ids,
             },
         }),
@@ -1109,6 +1392,8 @@ mod tests {
     use super::test_support::index_from_events_with_metadata;
     use super::*;
 
+    const EXACT: NonZeroU64 = NonZeroU64::MIN;
+
     fn entries(page: &Page) -> Vec<(u64, Option<CpuTimerRef>)> {
         let mut out = Vec::new();
         page.for_each_entry(|_, cycle, timer| {
@@ -1128,17 +1413,17 @@ mod tests {
         page.append_end(u64::MAX);
         page.append_end(4);
         let mut body = Vec::new();
-        encode_page_body(&page, |_| unreachable!(), &mut body);
+        encode_page_body(&page, EXACT, |_| unreachable!(), &mut body).unwrap();
         assert_eq!(body[25], 0);
-        let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle).unwrap();
+        let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle, EXACT).unwrap();
         assert_eq!(entries(&decoded.page), entries(&page));
         assert!(decoded.page.metadata_bits.is_empty());
-        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle - 1).is_err());
+        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle - 1, EXACT).is_err());
 
         // Damage the last two-byte palette index, retaining its encoded width.
         let len = body.len();
         body[len - 2..].copy_from_slice(&[0xff, 0x7f]);
-        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle).is_err());
+        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle, EXACT).is_err());
     }
 
     #[test]
@@ -1147,11 +1432,11 @@ mod tests {
         page.append_begin(u64::MAX - 4, CpuTimerRef::Spec(1));
         page.append_end(u64::MAX);
         let mut body = Vec::new();
-        encode_page_body(&page, |_| unreachable!(), &mut body);
+        encode_page_body(&page, EXACT, |_| unreachable!(), &mut body).unwrap();
         assert_eq!(body[25], UNSIGNED_CYCLES);
         assert_eq!(&body[13..17], &1_u32.to_le_bytes());
         assert_eq!(body.len(), PAGE_HEADER_BYTES + 8 + 1 + 1 + 1);
-        let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle).unwrap();
+        let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle, EXACT).unwrap();
         assert_eq!(entries(&decoded.page), entries(&page));
     }
 
@@ -1181,25 +1466,25 @@ mod tests {
         assert!(threads[0].pages.len() > 2);
         for page in threads[0].pages {
             let mut body = Vec::new();
-            encode_page_body(page, |timer| export.resolve_spec(timer), &mut body);
-            let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle).unwrap();
+            encode_page_body(page, EXACT, |timer| export.resolve_spec(timer), &mut body).unwrap();
+            let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle, EXACT).unwrap();
             assert_eq!(decoded.page.initial_stack.len(), page.initial_stack.len());
             assert_eq!(entries(page), entries(&decoded.page));
             // Unregistered metadata ids resolve to the unresolved spec.
             assert!(decoded.metadata.contains(&(7, 1)));
             assert!(decoded.metadata.contains(&(10, UNRESOLVED_SPEC)));
             for cut in [0, 1, 7, body.len() / 2, body.len() - 1] {
-                assert!(decode_page_body(&body[..cut], 0, 0).is_err());
+                assert!(decode_page_body(&body[..cut], 0, 0, EXACT).is_err());
             }
             let mut version = body.clone();
             version[0] = 1;
-            assert!(decode_page_body(&version, 0, 0).is_err());
+            assert!(decode_page_body(&version, 0, 0, EXACT).is_err());
             let mut huge = body.clone();
             huge[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
-            assert!(decode_page_body(&huge, 0, 0).is_err());
+            assert!(decode_page_body(&huge, 0, 0, EXACT).is_err());
             let mut deep = body.clone();
             deep[9..13].copy_from_slice(&(MAX_PAGE_STACK_DEPTH - 1).to_le_bytes());
-            assert!(decode_page_body(&deep, 0, 0).is_err());
+            assert!(decode_page_body(&deep, 0, 0, EXACT).is_err());
         }
         // Merged pages hold the same entries.
         let merged = prepare_pages(threads[0].pages, 2, &[], None);
@@ -1214,5 +1499,278 @@ mod tests {
             .flat_map(|page| entries(page))
             .collect::<Vec<_>>();
         assert_eq!(original, combined);
+    }
+
+    fn q(value: u64) -> NonZeroU64 {
+        NonZeroU64::new(value).unwrap()
+    }
+
+    fn all_entries(pages: &[Page]) -> Vec<(u64, Option<CpuTimerRef>)> {
+        pages.iter().flat_map(entries).collect()
+    }
+
+    #[test]
+    fn reduction_drops_short_subtrees_keeps_open_scopes_and_quantizes() {
+        use CpuTimerRef::Spec;
+        let events = [
+            (2, 1, Some(Spec(1))),
+            (2, 10, Some(Spec(2))),
+            (2, 10, Some(Spec(3))),
+            (2, 11, None),
+            (2, 12, None),
+            (2, 21, Some(Spec(4))),
+            (2, 30, Some(Spec(3))),
+            (2, 31, None),
+            (2, 63, None),
+            (2, 101, None),
+            (2, 202, Some(Spec(5))),
+            (2, 203, Some(Spec(3))),
+            (2, 204, None),
+        ];
+        let index = test_support::index_from_events(
+            &[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "f")],
+            &events,
+            b"x",
+        );
+        let reduction = Reduction {
+            min_cycles: Some(q(5)),
+            quantum: q(4),
+        };
+        let pages = &index.threads[&2].pages;
+        let reduced = reduce_pages(pages, reduction, &[]);
+        assert_eq!(
+            all_entries(&reduced.pages),
+            vec![
+                (0, Some(Spec(1))),
+                (20, Some(Spec(4))),
+                (60, None),
+                (100, None),
+                (200, Some(Spec(5))),
+            ]
+        );
+        assert_eq!((reduced.begin_count, reduced.completed_scope_count), (3, 2));
+        assert_eq!(reduced.open.len(), 1);
+        assert_eq!(reduced.open[0].start_cycle, 200);
+        let mut elided = reduced.elided.into_iter().collect::<Vec<_>>();
+        elided.sort_unstable_by_key(|(timer, _)| *timer);
+        assert_eq!(
+            elided,
+            vec![
+                (
+                    Spec(2),
+                    ElidedScopes {
+                        count: 1,
+                        total_cycles: 2
+                    }
+                ),
+                (
+                    Spec(3),
+                    ElidedScopes {
+                        count: 3,
+                        total_cycles: 3
+                    }
+                ),
+            ]
+        );
+        // With kept windows only dropped scopes overlapping one are counted.
+        let windowed = reduce_pages(pages, reduction, &[CycleRange::new(150, 300)]);
+        assert_eq!(windowed.elided.len(), 1);
+        assert_eq!(windowed.elided[&Spec(3)].count, 1);
+        // Quantization alone keeps every entry; a minimum alone keeps cycles.
+        let quantized = reduce_pages(
+            pages,
+            Reduction {
+                min_cycles: None,
+                quantum: q(4),
+            },
+            &[],
+        );
+        assert_eq!(quantized.begin_count, 7);
+        assert!(quantized.elided.is_empty());
+        assert!(
+            all_entries(&quantized.pages)
+                .iter()
+                .all(|(cycle, _)| cycle % 4 == 0)
+        );
+        let filtered = reduce_pages(
+            pages,
+            Reduction {
+                min_cycles: Some(q(5)),
+                quantum: q(1),
+            },
+            &[],
+        );
+        assert_eq!(all_entries(&filtered.pages)[1], (21, Some(Spec(4))));
+
+        let memory = index.reduced(reduction);
+        assert_eq!(memory.info().begin_cycle, Some(0));
+        assert_eq!(memory.info().total_interval_count, 7);
+        assert_eq!(memory.stats().begin_count, 3);
+        assert_eq!(memory.stats().completed_scope_count, 2);
+        let mut intervals = Vec::new();
+        for_each_interval_in_memory(&memory, |_, timer, begin, end, terminated| {
+            intervals.push((timer, begin, end, terminated));
+        });
+        assert_eq!(
+            intervals,
+            vec![
+                (Spec(4), 20, 60, true),
+                (Spec(1), 0, 100, true),
+                (Spec(5), 200, 204, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn reduction_checkpoints_quantized_stacks_across_page_boundaries() {
+        use CpuTimerRef::Spec;
+        let mut events = vec![(2_u16, 3_u64, Some(Spec(1)))];
+        let mut expected = vec![(0_u64, Some(Spec(1)))];
+        for index in 0..6_000_u64 {
+            let base = 10 + index * 20;
+            events.push((2, base, Some(Spec(2))));
+            events.push((2, base + 1, None));
+            events.push((2, base + 5, Some(Spec(3))));
+            events.push((2, base + 17, None));
+            expected.push(((base + 5) / 4 * 4, Some(Spec(3))));
+            expected.push(((base + 17) / 4 * 4, None));
+        }
+        let index = test_support::index_from_events(&[(1, "a"), (2, "b"), (3, "c")], &events, b"x");
+        assert!(index.threads[&2].pages.len() > 2);
+        let reduction = Reduction {
+            min_cycles: Some(q(5)),
+            quantum: q(4),
+        };
+        let reduced = reduce_pages(&index.threads[&2].pages, reduction, &[]);
+        assert_eq!(reduced.pages.len(), 2);
+        assert_eq!(reduced.pages[0].entry_count(), test_support::page_entries());
+        assert_eq!(all_entries(&reduced.pages), expected);
+        assert!(reduced.pages[0].initial_stack.is_empty());
+        // The first page ends just after a kept scope began inside the
+        // still-open outer scope; both are on the next checkpoint.
+        assert_eq!(expected[8_191].1, Some(Spec(3)));
+        let checkpoint = reduced.pages[1]
+            .initial_stack
+            .iter()
+            .map(|open| (open.start_cycle, open.timer))
+            .collect::<Vec<_>>();
+        assert_eq!(checkpoint, vec![(0, Spec(1)), (expected[8_191].0, Spec(3))]);
+        assert_eq!(reduced.pages[1].begin_cycle, expected[8_192].0);
+        for page in &reduced.pages {
+            let mut body = Vec::new();
+            encode_page_body(page, q(4), spec_of, &mut body).unwrap();
+            let decoded = decode_page_body(&body, page.begin_cycle, page.end_cycle, q(4)).unwrap();
+            assert_eq!(entries(&decoded.page), entries(page));
+            assert_eq!(decoded.page.initial_stack.len(), page.initial_stack.len());
+        }
+    }
+
+    fn spec_of(timer: CpuTimerRef) -> u32 {
+        match timer {
+            CpuTimerRef::Spec(id) | CpuTimerRef::Metadata(id) => id,
+        }
+    }
+
+    #[test]
+    fn quantized_unsigned_pages_round_trip_and_reject_damage() {
+        let quantum = 1_000;
+        let mut page = Page::new(5 * quantum, &[]);
+        page.append_begin(5 * quantum, CpuTimerRef::Spec(1));
+        page.append_begin(7 * quantum, CpuTimerRef::Spec(2));
+        page.append_end(7 * quantum);
+        page.append_end(12 * quantum);
+        page.append_begin(1_000_000 * quantum, CpuTimerRef::Spec(1));
+        page.append_end(1_000_001 * quantum);
+        page.encode();
+        let mut exact = Vec::new();
+        encode_page_body(&page, EXACT, spec_of, &mut exact).unwrap();
+        let mut body = Vec::new();
+        encode_page_body(&page, q(quantum), spec_of, &mut body).unwrap();
+        assert_eq!(body[25], UNSIGNED_CYCLES);
+        assert!(body.len() < exact.len());
+        let decoded =
+            decode_page_body(&body, page.begin_cycle, page.end_cycle, q(quantum)).unwrap();
+        assert_eq!(entries(&decoded.page), entries(&page));
+        // The decoded column is the in-memory (absolute) encoding.
+        let (
+            PageColumns::Encoded { cycles, .. },
+            PageColumns::Encoded {
+                cycles: original, ..
+            },
+        ) = (&decoded.page.columns, &page.columns)
+        else {
+            unreachable!("both pages are encoded")
+        };
+        assert_eq!(cycles, original);
+        for (begin, end, quantum) in [
+            // Begin not a multiple of the quantum.
+            (page.begin_cycle + 1, page.end_cycle + 1, q(quantum)),
+            (page.begin_cycle, page.end_cycle, q(quantum - 1)),
+            // Deltas that overflow once scaled back.
+            (u64::MAX / quantum * quantum, u64::MAX, q(quantum)),
+            // Read as exact, the stored deltas disagree with the directory.
+            (page.begin_cycle, page.end_cycle, EXACT),
+        ] {
+            assert!(decode_page_body(&body, begin, end, quantum).is_err());
+        }
+        for cut in [0, 1, 25, body.len() / 2, body.len() - 1] {
+            assert!(
+                decode_page_body(&body[..cut], page.begin_cycle, page.end_cycle, q(quantum))
+                    .is_err()
+            );
+        }
+        // Cycles that are not multiples of the quantum are not encoded.
+        assert!(encode_page_body(&page, q(3_000), spec_of, &mut Vec::new()).is_err());
+        let mut unaligned = Page::new(10, &[]);
+        unaligned.append_begin(10, CpuTimerRef::Spec(1));
+        unaligned.append_end(15);
+        assert!(encode_page_body(&unaligned, q(5), spec_of, &mut Vec::new()).is_ok());
+        assert!(encode_page_body(&unaligned, q(10), spec_of, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn quantized_backward_cycle_pages_round_trip_and_reject_overflow() {
+        let quantum = 8;
+        let top = u64::MAX / quantum * quantum;
+        let mut page = Page::new(800, &[]);
+        page.append_begin(800, CpuTimerRef::Spec(1));
+        page.append_begin(880, CpuTimerRef::Spec(2));
+        page.append_end(16);
+        page.append_end(top);
+        page.append_end(40);
+        let mut body = Vec::new();
+        encode_page_body(&page, q(quantum), spec_of, &mut body).unwrap();
+        assert_eq!(body[25], 0);
+        let decoded =
+            decode_page_body(&body, page.begin_cycle, page.end_cycle, q(quantum)).unwrap();
+        assert_eq!(entries(&decoded.page), entries(&page));
+        assert!(decode_page_body(&body, top, u64::MAX, q(quantum)).is_err());
+        assert!(decode_page_body(&body, page.begin_cycle, page.end_cycle - 8, q(quantum)).is_err());
+        for cut in [3, body.len() / 2, body.len() - 1] {
+            assert!(
+                decode_page_body(&body[..cut], page.begin_cycle, page.end_cycle, q(quantum))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_page_bodies_keep_the_existing_layout() {
+        let mut page = Page::new(7, &[]);
+        page.append_begin(7, CpuTimerRef::Spec(3));
+        page.append_end(12);
+        page.append_begin(20, CpuTimerRef::Spec(3));
+        page.append_end(21);
+        let mut body = Vec::new();
+        encode_page_body(&page, EXACT, spec_of, &mut body).unwrap();
+        let mut expected = vec![PAGE_FORMAT_VERSION];
+        for count in [4_u32, 2, 0, 3, 1, 0] {
+            expected.extend_from_slice(&count.to_le_bytes());
+        }
+        expected.push(UNSIGNED_CYCLES);
+        expected.extend_from_slice(&0b101_u64.to_le_bytes());
+        expected.extend_from_slice(&[5, 8, 1]);
+        expected.extend_from_slice(&[3, 0, 0]);
+        assert_eq!(body, expected);
     }
 }

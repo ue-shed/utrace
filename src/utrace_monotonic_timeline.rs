@@ -944,46 +944,6 @@ impl CpuMonotonicTimelineBuilder {
                 page.encode();
             }
         }
-        let entry_count = self
-            .threads
-            .values()
-            .flat_map(|timeline| &timeline.pages)
-            .map(|page| page.entry_count() as u64)
-            .sum::<u64>();
-        let completed_scope_count = self
-            .threads
-            .values()
-            .map(|timeline| timeline.completed_scope_count)
-            .sum::<u64>();
-        let page_count = self
-            .threads
-            .values()
-            .map(|timeline| timeline.pages.len() as u64)
-            .sum::<u64>();
-        let payload_bytes = self.threads.values().map(thread_payload_bytes).sum::<u64>();
-        let uncompressed_payload_bytes = entry_count
-            .saturating_mul(8)
-            .saturating_add(self.begin_count.saturating_mul(4))
-            .saturating_add(
-                self.threads
-                    .values()
-                    .flat_map(|timeline| &timeline.pages)
-                    .map(|page| {
-                        ((page.begin_bits.len() + page.metadata_bits.len()) * size_of::<u64>())
-                            as u64
-                    })
-                    .sum::<u64>(),
-            );
-        let column_allocated_bytes = self
-            .threads
-            .values()
-            .map(thread_column_allocated_bytes)
-            .sum::<u64>();
-        let page_allocated_bytes = self
-            .threads
-            .values()
-            .map(thread_page_allocated_bytes)
-            .sum::<u64>();
         let mut specs = self.specs.into_values().collect::<Vec<_>>();
         specs.sort_unstable_by_key(|spec| spec.id);
         specs.shrink_to_fit();
@@ -994,34 +954,19 @@ impl CpuMonotonicTimelineBuilder {
         let catalog_allocated_bytes = (specs.capacity() * size_of::<SpecCatalogRecord>()
             + metadata.capacity() * size_of::<MetadataCatalogRecord>()
             + self.strings.capacity()) as u64;
-        let allocated_bytes = column_allocated_bytes
-            .saturating_add(page_allocated_bytes)
-            .saturating_add(catalog_allocated_bytes);
-        let stats = CpuMonotonicTimelineStats {
-            thread_count: self.threads.len() as u64,
-            page_count,
-            entry_count,
-            begin_count: self.begin_count,
-            completed_scope_count,
-            event_count: specs.len().saturating_add(metadata.len()) as u64,
-            payload_bytes,
-            uncompressed_payload_bytes,
-            allocated_bytes,
-            column_allocated_bytes,
-            page_allocated_bytes,
+        let stats = timeline_stats(
+            &self.threads,
+            self.begin_count,
+            specs.len().saturating_add(metadata.len()) as u64,
             catalog_allocated_bytes,
-            bytes_per_begin: payload_bytes
-                .saturating_add(self.begin_count.saturating_sub(1))
-                .checked_div(self.begin_count)
-                .unwrap_or(0),
-        };
+        );
         CpuMonotonicTimelineIndex {
             info: CpuTimelineIndexInfo {
                 source_bytes: source.source_bytes,
                 source_fingerprint: source.fingerprint,
                 cycle_frequency,
                 total_interval_count: self.begin_count,
-                indexed_interval_count: completed_scope_count,
+                indexed_interval_count: stats.completed_scope_count,
                 truncated: false,
                 begin_cycle: self.begin_cycle,
                 end_cycle: self.end_cycle,
@@ -1079,6 +1024,70 @@ impl CpuMonotonicTimelineSink for CpuMonotonicTimelineBuilder {
     fn append_end(&mut self, thread_id: u16, cycle: u64) {
         self.threads.entry(thread_id).or_default().append_end(cycle);
         self.end_cycle = Some(self.end_cycle.map_or(cycle, |end| end.max(cycle)));
+    }
+}
+
+/// Storage facts of finished (encoded) threads.
+fn timeline_stats(
+    threads: &FxHashMap<u16, ThreadTimeline>,
+    begin_count: u64,
+    event_count: u64,
+    catalog_allocated_bytes: u64,
+) -> CpuMonotonicTimelineStats {
+    let entry_count = threads
+        .values()
+        .flat_map(|timeline| &timeline.pages)
+        .map(|page| page.entry_count() as u64)
+        .sum::<u64>();
+    let completed_scope_count = threads
+        .values()
+        .map(|timeline| timeline.completed_scope_count)
+        .sum::<u64>();
+    let page_count = threads
+        .values()
+        .map(|timeline| timeline.pages.len() as u64)
+        .sum::<u64>();
+    let payload_bytes = threads.values().map(thread_payload_bytes).sum::<u64>();
+    let uncompressed_payload_bytes = entry_count
+        .saturating_mul(8)
+        .saturating_add(begin_count.saturating_mul(4))
+        .saturating_add(
+            threads
+                .values()
+                .flat_map(|timeline| &timeline.pages)
+                .map(|page| {
+                    ((page.begin_bits.len() + page.metadata_bits.len()) * size_of::<u64>()) as u64
+                })
+                .sum::<u64>(),
+        );
+    let column_allocated_bytes = threads
+        .values()
+        .map(thread_column_allocated_bytes)
+        .sum::<u64>();
+    let page_allocated_bytes = threads
+        .values()
+        .map(thread_page_allocated_bytes)
+        .sum::<u64>();
+    let allocated_bytes = column_allocated_bytes
+        .saturating_add(page_allocated_bytes)
+        .saturating_add(catalog_allocated_bytes);
+    CpuMonotonicTimelineStats {
+        thread_count: threads.len() as u64,
+        page_count,
+        entry_count,
+        begin_count,
+        completed_scope_count,
+        event_count,
+        payload_bytes,
+        uncompressed_payload_bytes,
+        allocated_bytes,
+        column_allocated_bytes,
+        page_allocated_bytes,
+        catalog_allocated_bytes,
+        bytes_per_begin: payload_bytes
+            .saturating_add(begin_count.saturating_sub(1))
+            .checked_div(begin_count)
+            .unwrap_or(0),
     }
 }
 

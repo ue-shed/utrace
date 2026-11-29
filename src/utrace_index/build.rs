@@ -4,6 +4,7 @@
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,10 +14,10 @@ use serde::Serialize;
 use super::IndexError;
 use super::format::{
     BlobRef, Codec, DirectoryEntry, FORMAT_VERSION, LevelEntry, MAX_BLOB_RAW_BYTES,
-    MAX_KEPT_WINDOWS, MAX_MANIFEST_BYTES, MAX_SECTION_RAW_BYTES, Manifest, PutLe,
-    SAMPLE_WINDOW_BYTES, SAMPLE_WINDOWS, SectionEntry, SectionKind, SourceRecord, ThreadEntry,
-    checksum, compress, encode_directory_entry, encode_header, encode_manifest_region,
-    encode_trailer, try_compress,
+    MAX_CYCLE_QUANTUM, MAX_KEPT_WINDOWS, MAX_MANIFEST_BYTES, MAX_SECTION_RAW_BYTES, Manifest,
+    PutLe, SAMPLE_WINDOW_BYTES, SAMPLE_WINDOWS, ScopeElision, SectionEntry, SectionKind,
+    SourceRecord, ThreadEntry, checksum, compress, encode_directory_entry, encode_header,
+    encode_manifest_region, encode_trailer, try_compress,
 };
 use super::gpu::{GPU_PAGE_ROWS, encode_gpu_page};
 use super::model::CycleRange;
@@ -30,11 +31,12 @@ use crate::utrace_digest::{
     DigestOptions, DigestTransport, TimestampedAnnotations, TraceDigest, digest_from_parts,
     timestamped_annotations,
 };
-use crate::utrace_monotonic_timeline::CpuTimerRef;
 use crate::utrace_monotonic_timeline::persist::{
-    PAGE_FORMAT_VERSION, Resolver, ScopeVisitor, WalkFrame, encode_page_body, for_each_page_timer,
-    page_facts, prepare_pages, timer_tag, walk_thread,
+    ElidedScopes, PAGE_FORMAT_VERSION, Reduction, Resolver, ScopeVisitor, WalkFrame,
+    encode_page_body, for_each_page_timer, page_facts, prepare_pages, reduce_pages, timer_tag,
+    walk_thread,
 };
+use crate::utrace_monotonic_timeline::{CpuTimerRef, Page};
 pub(crate) use crate::utrace_monotonic_timeline::{
     apply_zigzag_delta as unzigzag, zigzag_delta as zigzag,
 };
@@ -68,6 +70,56 @@ pub enum WindowSelection {
     AutoDigest,
 }
 
+/// Opt-in lossy reduction of stored CPU scope detail. Durations are in
+/// nanoseconds and converted to cycles with the trace's cycle frequency.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DetailReduction {
+    /// Drop scopes that ended and lasted less than this (`--min-scope-us`).
+    pub min_scope_ns: Option<NonZeroU64>,
+    /// Store CPU cycles at this resolution (`--time-resolution-us`).
+    pub time_resolution_ns: Option<NonZeroU64>,
+}
+
+impl DetailReduction {
+    #[must_use]
+    pub fn is_exact(&self) -> bool {
+        self.min_scope_ns.is_none() && self.time_resolution_ns.is_none()
+    }
+
+    /// Cycles for a cycle frequency, rounded to nearest. A resolution of at
+    /// most one cycle is exact; a minimum of zero cycles drops nothing.
+    pub(crate) fn reduction(
+        &self,
+        cycle_frequency: Option<u64>,
+    ) -> Result<Option<Reduction>, IndexError> {
+        if self.is_exact() {
+            return Ok(None);
+        }
+        let frequency = cycle_frequency.filter(|&frequency| frequency > 0).ok_or_else(|| {
+            IndexError::InvalidQuery(
+                "--min-scope-us and --time-resolution-us need a trace that records its cycle frequency"
+                    .into(),
+            )
+        })?;
+        let cycles = |ns: NonZeroU64| {
+            let cycles =
+                (u128::from(ns.get()) * u128::from(frequency) + 500_000_000) / 1_000_000_000;
+            u64::try_from(cycles).unwrap_or(u64::MAX)
+        };
+        let quantum = self.time_resolution_ns.map_or(1, cycles).max(1);
+        if quantum > MAX_CYCLE_QUANTUM {
+            return Err(IndexError::InvalidQuery(format!(
+                "--time-resolution-us is {quantum} cycles at this trace's clock; the limit is {MAX_CYCLE_QUANTUM}"
+            )));
+        }
+        let reduction = Reduction {
+            min_cycles: self.min_scope_ns.map(cycles).and_then(NonZeroU64::new),
+            quantum: NonZeroU64::new(quantum).unwrap_or(NonZeroU64::MIN),
+        };
+        Ok((!reduction.is_exact()).then_some(reduction))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildOptions {
     /// Codec for pages and sections when compression makes them smaller.
@@ -86,6 +138,8 @@ pub struct BuildOptions {
     pub windows: WindowSelection,
     /// Store the tables used by scope instance and butterfly queries.
     pub embed_scopes: bool,
+    /// Lossy reduction of CPU scope detail; exact by default.
+    pub detail: DetailReduction,
 }
 
 impl Default for BuildOptions {
@@ -99,6 +153,7 @@ impl Default for BuildOptions {
             slim_dashboard: false,
             windows: WindowSelection::All,
             embed_scopes: true,
+            detail: DetailReduction::default(),
         }
     }
 }
@@ -134,6 +189,9 @@ pub struct BuildReport {
     /// Annotations beyond the collector's retention caps.
     pub bookmarks_dropped: u64,
     pub log_messages_dropped: u64,
+    /// Lossy builds with a minimum scope duration: scopes not stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elided_scope_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_error: Option<String>,
     pub sizes: Vec<SectionSize>,
@@ -563,10 +621,14 @@ struct EncodedScopeBlock {
 type CallerEdges = FxHashMap<u32, Vec<(Option<u32>, u64, u64)>>;
 type CalleeEdges = FxHashMap<u32, Vec<(u32, u64, u64)>>;
 
+/// Elided scopes per spec; `Some` exactly when a minimum duration applied.
+type ElidedBySpec = Option<FxHashMap<u32, ElidedScopes>>;
+
 fn encode_scope_blocks(
     scopes: &[(u32, SpecStats)],
     callers: &CallerEdges,
     callees: &CalleeEdges,
+    elided: &ElidedBySpec,
     codec: Codec,
 ) -> Result<Vec<EncodedScopeBlock>, IndexError> {
     let mut blocks = Vec::new();
@@ -592,8 +654,11 @@ fn encode_scope_blocks(
         encode_scope(
             &mut payload,
             stats,
-            &callers[spec],
+            callers.get(spec).map_or(&[], Vec::as_slice),
             callees.get(spec).map_or(&[], Vec::as_slice),
+            elided
+                .as_ref()
+                .map(|elided| elided.get(spec).copied().unwrap_or_default()),
         );
         // Spec delta and length each use at most five bytes at these bounds.
         let record_len = payload.len().saturating_add(10);
@@ -622,15 +687,24 @@ fn encode_scope_blocks(
     Ok(blocks)
 }
 
+/// `count, has rows, [elided count, elided cycles], total, children, top
+/// instances (unless derivable from rows), callers, callees, rows`. The
+/// elided pair is present only when the manifest records a minimum scope
+/// duration; `count` and everything after it describe stored instances.
 fn encode_scope(
     out: &mut Vec<u8>,
     stats: &SpecStats,
     callers: &[(Option<u32>, u64, u64)],
     callees: &[(u32, u64, u64)],
+    elided: Option<ElidedScopes>,
 ) {
     let has_rows = !stats.rows.is_empty();
     out.put_varint(stats.count);
     out.put_u8(u8::from(has_rows));
+    if let Some(elided) = elided {
+        out.put_varint(elided.count);
+        out.put_varint(elided.total_cycles);
+    }
     out.put_varint(stats.total);
     out.put_varint(stats.children);
     if !has_rows || stats.rows.len() > TOP_INSTANCES {
@@ -801,16 +875,46 @@ pub(crate) fn write_index<W: Write>(
     let kept_windows = kept_windows(&options, input.digest)?;
     let end_cycle = info.end_cycle.unwrap_or(0);
     let codec = options.codec;
+    let reduction = options.detail.reduction(info.cycle_frequency)?;
+    let quantum = reduction.map_or(NonZeroU64::MIN, |reduction| reduction.quantum);
     let resolver = Resolver::from_pairs(export.metadata().map(|(id, spec, _)| (id, spec)));
     let threads = export.threads();
-    let thread_pages = parallel::map(&threads, workers, |thread| {
+    // Lossy builds rebuild each thread's pages first; everything after this
+    // runs unchanged over whichever pages are stored.
+    let reduced = reduction.map(|reduction| {
+        parallel::map(&threads, workers, |thread| {
+            reduce_pages(thread.pages, reduction, &kept_windows)
+        })
+    });
+    let source_pages: Vec<&[Page]> = match &reduced {
+        Some(reduced) => reduced
+            .iter()
+            .map(|thread| thread.pages.as_slice())
+            .collect(),
+        None => threads.iter().map(|thread| thread.pages).collect(),
+    };
+    let thread_pages = parallel::map(&source_pages, workers, |pages| {
         prepare_pages(
-            thread.pages,
+            pages,
             options.page_merge,
             &kept_windows,
             info.cycle_frequency,
         )
     });
+    let elided: ElidedBySpec = reduction
+        .and_then(|reduction| reduction.min_cycles)
+        .map(|_| {
+            let mut by_spec = FxHashMap::<u32, ElidedScopes>::default();
+            for thread in reduced.iter().flatten() {
+                for (timer, elided) in &thread.elided {
+                    by_spec
+                        .entry(resolver.resolve(*timer))
+                        .or_default()
+                        .add(elided.count, elided.total_cycles);
+                }
+            }
+            by_spec
+        });
     let thread_indices = (0..threads.len()).collect::<Vec<_>>();
 
     // Collect begin counts and each page's distinct specs in one timer-column pass.
@@ -888,6 +992,18 @@ pub(crate) fn write_index<W: Write>(
             *total += count;
         }
     }
+    // A spec whose every instance was elided still gets a scope record and
+    // keeps its name, so it stays queryable with its elided totals.
+    if options.embed_scopes
+        && let Some(elided) = &elided
+    {
+        for (spec, elided) in elided {
+            if elided.count > 0 {
+                stats.entry(*spec).or_default();
+                used_specs.insert(*spec);
+            }
+        }
+    }
 
     // Overview level thresholds from the duration histogram.
     let total_terminated = histogram.iter().sum::<u64>();
@@ -957,7 +1073,7 @@ pub(crate) fn write_index<W: Write>(
             let encoded = parallel::map(batch, workers, |page| {
                 let facts = page_facts(page)?;
                 let mut body = Vec::new();
-                encode_page_body(page, |timer| resolver.resolve(timer), &mut body);
+                encode_page_body(page, quantum, |timer| resolver.resolve(timer), &mut body)?;
                 let raw_len = body.len();
                 let stored = compress(body, codec)?;
                 Ok::<_, IndexError>((facts, raw_len, stored))
@@ -1126,7 +1242,7 @@ pub(crate) fn write_index<W: Write>(
     let groups = scopes.chunks(SCOPE_BLOCK_SIZE).collect::<Vec<_>>();
     for batch in groups.chunks(workers * 2) {
         let blocks = parallel::map(batch, workers, |group| {
-            encode_scope_blocks(group, &callers, &callees, codec)
+            encode_scope_blocks(group, &callers, &callees, &elided, codec)
         });
         for group in blocks {
             for block in group? {
@@ -1562,7 +1678,11 @@ pub(crate) fn write_index<W: Write>(
         builder: format!("utrace-parser {}", env!("CARGO_PKG_VERSION")),
         source: input.source.clone(),
         cycle_frequency: info.cycle_frequency,
-        begin_cycle: info.begin_cycle,
+        // Stored cycles are quantized; so is the trace start every range
+        // defaults to.
+        begin_cycle: info
+            .begin_cycle
+            .map(|cycle| reduction.map_or(cycle, |reduction| reduction.quantize(cycle))),
         end_cycle: info.end_cycle,
         begin_count: info.total_interval_count,
         completed_scope_count: info.indexed_interval_count,
@@ -1576,6 +1696,17 @@ pub(crate) fn write_index<W: Write>(
         threads: manifest_threads,
         levels,
         kept_windows,
+        cycle_quantum: (quantum.get() > 1).then_some(quantum),
+        scope_elision: reduction
+            .and_then(|reduction| reduction.min_cycles)
+            .map(|min_cycles| ScopeElision {
+                min_cycles,
+                elided_scope_count: elided
+                    .iter()
+                    .flat_map(FxHashMap::values)
+                    .map(|elided| elided.count)
+                    .fold(0, u64::saturating_add),
+            }),
     };
     let manifest_offset = out.position;
     let manifest_region = encode_manifest_region(&manifest);
@@ -1613,6 +1744,9 @@ pub(crate) fn write_index<W: Write>(
         instance_rows,
         bookmarks_dropped: annotations.bookmarks_dropped,
         log_messages_dropped: annotations.log_messages_dropped,
+        elided_scope_count: manifest
+            .scope_elision
+            .map(|elision| elision.elided_scope_count),
         digest_error,
         sizes,
         decode_ms: 0.0,

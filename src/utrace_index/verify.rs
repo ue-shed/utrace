@@ -12,6 +12,13 @@
 //! - `utrace digest` output for the embedded digest;
 //! - the direct reader for every request driven through the plan/supply
 //!   session in small steps.
+//!
+//! Lossy builds (`--min-scope-us`, `--time-resolution-us`) are compared with
+//! the in-memory timeline after the same reduction, and checked
+//! independently of that reduction: the stored interval streams against the
+//! exact timeline filtered and quantized directly, the elided totals of every
+//! scope against the exact timeline, and scope queries against the second
+//! decode with the same filter.
 
 use std::path::Path;
 use std::time::Instant;
@@ -33,10 +40,11 @@ use crate::utrace::{
     CpuTimelineQuery, DashboardOptions, read_event_registry, stream_cpu_scope_events,
 };
 use crate::utrace_monotonic_timeline::persist::{
-    NextPage, RunEnd, ScopeVisitor, WalkFrame, for_each_interval_in_memory, walk_pages,
+    ElidedScopes, NextPage, Reduction, RunEnd, ScopeVisitor, WalkFrame,
+    for_each_interval_in_memory, walk_pages,
 };
 use crate::utrace_monotonic_timeline::{
-    CpuMonotonicTimelineSink, CpuTimelineCatalogSink, CpuTimerRef,
+    CpuMonotonicTimelineIndex, CpuMonotonicTimelineSink, CpuTimelineCatalogSink, CpuTimerRef,
 };
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, TimerGrouping};
 
@@ -105,32 +113,45 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
     let manifest = index.manifest();
     let dashboard_intervals = decoded.dashboard.cpu.batches.intervals;
     let windowed = !manifest.kept_windows.is_empty();
+    let reduction = manifest.reduction();
+    // Windowed and lossy indexes store a subset of the completed scopes.
+    let stored_completed = manifest
+        .threads
+        .iter()
+        .map(|thread| thread.completed_scope_count)
+        .sum::<u64>();
+    let subset = windowed || reduction.is_some();
     checks.record(
-        if windowed {
-            "windowed interval count <= dashboard cpu.batches.intervals"
+        if subset {
+            "stored interval count <= dashboard cpu.batches.intervals"
         } else {
             "total interval count = dashboard cpu.batches.intervals"
         },
         1,
-        u64::from(if windowed {
-            manifest.completed_scope_count > dashboard_intervals
+        u64::from(if subset {
+            stored_completed > dashboard_intervals
         } else {
             manifest.completed_scope_count != dashboard_intervals
         }),
         format!(
-            "index {} completed of {} begun; dashboard {}",
+            "index {} completed of {} begun ({stored_completed} stored); dashboard {}",
             manifest.completed_scope_count, manifest.begin_count, dashboard_intervals
         ),
     );
 
+    // Range queries compare with the in-memory timeline after the build's
+    // reduction; the walk and elided checks do not use the reduction.
+    let reduced = reduction.map(|reduction| decoded.timeline.reduced(reduction));
+    let memory = reduced.as_ref().unwrap_or(&decoded.timeline);
     let longest = exhaustive_walk(&decoded, &index, &raw_index, &mut checks)?;
+    elided_totals(&decoded, &index, &mut checks)?;
     let ranges = if windowed {
         windowed_ranges(&manifest.kept_windows)
     } else {
         special_ranges(&decoded, longest)
     };
-    range_queries(&decoded, &index, &ranges, options, &mut checks)?;
-    overviews(&decoded, &index, &ranges, &mut checks)?;
+    range_queries(memory, &index, &ranges, options, &mut checks)?;
+    overviews(memory, &index, &ranges, &mut checks)?;
     scope_queries(
         path,
         &decoded,
@@ -180,12 +201,27 @@ fn exhaustive_walk(
     raw_index: &MemoryIndex<'_>,
     checks: &mut Checks,
 ) -> Result<(u64, u64), IndexError> {
-    let kept_windows = &index.manifest().kept_windows;
+    let manifest = index.manifest();
+    let kept_windows = &manifest.kept_windows;
+    let min_cycles = manifest
+        .scope_elision
+        .map_or(0, |elision| elision.min_cycles.get());
+    let quantum = manifest.page_quantum().get();
     let mut memory = FxHashMap::<u16, StreamHash>::default();
     let mut longest = (0_u64, 0_u64);
     for_each_interval_in_memory(
         &decoded.timeline,
         |thread, timer, begin, end, terminated| {
+            if terminated && end - begin > longest.1 - longest.0 {
+                longest = (begin, end);
+            }
+            // Lossy builds keep unterminated scopes and those at least the
+            // minimum long, with stored cycles floored to the quantum.
+            if terminated && end.saturating_sub(begin) < min_cycles {
+                return;
+            }
+            let begin = begin - begin % quantum;
+            let end = if terminated { end - end % quantum } else { end };
             if !kept_windows.is_empty() && !CycleRange::any_overlap(kept_windows, begin, end) {
                 return;
             }
@@ -193,9 +229,6 @@ fn exhaustive_walk(
                 .entry(thread)
                 .or_default()
                 .add(timer, begin, end, terminated);
-            if terminated && end - begin > longest.1 - longest.0 {
-                longest = (begin, end);
-            }
         },
     );
     struct Hasher<'a>(&'a mut StreamHash);
@@ -235,7 +268,11 @@ fn exhaustive_walk(
         mismatches += 1;
     }
     checks.record(
-        "every interval of every thread (memory vs LZ4 and raw index)",
+        if min_cycles > 0 || quantum > 1 {
+            "every kept interval of every thread (exact memory filtered and quantized vs compressed and raw index)"
+        } else {
+            "every interval of every thread (memory vs compressed and raw index)"
+        },
         intervals,
         mismatches,
         format!(
@@ -245,6 +282,99 @@ fn exhaustive_walk(
         ),
     );
     Ok(longest)
+}
+
+/// Lossy builds with a minimum scope duration: every spec's elided count and
+/// time against the exact timeline, and every elided spec still queryable.
+fn elided_totals(
+    decoded: &Decoded,
+    index: &MemoryIndex<'_>,
+    checks: &mut Checks,
+) -> Result<(), IndexError> {
+    let manifest = index.manifest();
+    let Some(elision) = manifest.scope_elision else {
+        return Ok(());
+    };
+    let min_cycles = elision.min_cycles.get();
+    let kept_windows = &manifest.kept_windows;
+    let specs = decoded
+        .timeline
+        .export()
+        .metadata()
+        .map(|(id, spec, _)| (id, spec))
+        .collect::<FxHashMap<_, _>>();
+    let mut expected = FxHashMap::<u32, ElidedScopes>::default();
+    for_each_interval_in_memory(&decoded.timeline, |_, timer, begin, end, terminated| {
+        let duration = end.saturating_sub(begin);
+        if !terminated
+            || duration >= min_cycles
+            || (!kept_windows.is_empty() && !CycleRange::any_overlap(kept_windows, begin, end))
+        {
+            return;
+        }
+        let spec = match timer {
+            CpuTimerRef::Spec(id) => id,
+            CpuTimerRef::Metadata(id) => specs.get(&id).copied().unwrap_or(u32::MAX),
+        };
+        expected.entry(spec).or_default().add(1, duration);
+    });
+    let total = expected.values().map(|elided| elided.count).sum::<u64>();
+    let mut mismatches = u64::from(total != elision.elided_scope_count);
+    let mut detail = format!(
+        "{total} scopes under {min_cycles} cycles elided over {} specs",
+        expected.len()
+    );
+    if manifest.section(SectionKind::ScopeDirectory).is_some() {
+        let mut actual = FxHashMap::<u32, ElidedScopes>::default();
+        for entry in index.all_scope_entries()? {
+            if entry.elided.count > 0 {
+                actual.insert(entry.spec_id, entry.elided);
+            }
+        }
+        if actual != expected {
+            mismatches += 1;
+            let differing = expected
+                .iter()
+                .find(|(spec, elided)| actual.get(spec) != Some(elided))
+                .map(|(spec, _)| *spec)
+                .or_else(|| {
+                    actual
+                        .keys()
+                        .find(|spec| !expected.contains_key(spec))
+                        .copied()
+                });
+            detail.push_str(&format!("; first differing spec {differing:?}"));
+        }
+        // Elided specs stay named and queryable, stored or not.
+        let catalog = index.catalog()?;
+        let mut elided_specs = expected
+            .iter()
+            .filter(|(spec, _)| **spec != u32::MAX)
+            .collect::<Vec<_>>();
+        elided_specs.sort_unstable_by_key(|(spec, _)| **spec);
+        for (&spec, elided) in elided_specs.into_iter().take(64) {
+            let result = index.instances(&InstanceQuery {
+                scope: ScopeSelector::SpecId(spec),
+                range: None,
+                thread_id: None,
+                limit: 1,
+                max_ancestors: 0,
+            })?;
+            if !catalog.has_spec(spec)
+                || result.scope.elided_instance_count != elided.count
+                || result.scope.elided_duration_cycles != elided.total_cycles
+            {
+                mismatches += 1;
+            }
+        }
+    }
+    checks.record(
+        "elided scope counts and time per spec = exact timeline",
+        expected.len() as u64 + 1,
+        mismatches,
+        detail,
+    );
+    Ok(())
 }
 
 struct Ranges {
@@ -346,13 +476,12 @@ fn timeline_query(range: CycleRange, thread_id: Option<u16>, limit: usize) -> Cp
 }
 
 fn range_queries(
-    decoded: &Decoded,
+    memory: &CpuMonotonicTimelineIndex,
     index: &MemoryIndex<'_>,
     ranges: &Ranges,
     options: &VerifyOptions,
     checks: &mut Checks,
 ) -> Result<(), IndexError> {
-    let memory = &decoded.timeline;
     let frame_count = options
         .max_frames
         .unwrap_or(usize::MAX)
@@ -511,12 +640,11 @@ fn range_queries(
 }
 
 fn overviews(
-    decoded: &Decoded,
+    memory: &CpuMonotonicTimelineIndex,
     index: &MemoryIndex<'_>,
     ranges: &Ranges,
     checks: &mut Checks,
 ) -> Result<(), IndexError> {
-    let memory = &decoded.timeline;
     let mut compared = 0;
     let mut mismatches = Vec::new();
     let mut from_levels = 0;
@@ -596,6 +724,8 @@ struct ScopeOracle {
 /// CPU event stream (the digest's path), not from index pages.
 struct StreamOracle {
     catalog: FxHashMap<u32, u32>,
+    /// The lossy build's filter and quantum, applied as scopes close.
+    reduction: Option<Reduction>,
     ranges: Vec<CycleRange>,
     max_ancestors: usize,
     end_cycle: u64,
@@ -677,6 +807,9 @@ impl StreamOracle {
         stacks.sort_by_key(|(thread, _)| *thread);
         for (thread, mut stack) in stacks {
             while let Some((spec, begin, children)) = stack.pop() {
+                let begin = self
+                    .reduction
+                    .map_or(begin, |reduction| reduction.quantize(begin));
                 let ancestors = stack.iter().map(|(spec, ..)| *spec).collect::<Vec<_>>();
                 for (index, range) in self.ranges.iter().enumerate() {
                     if let Some(parent) = stack.last_mut() {
@@ -719,6 +852,19 @@ impl CpuMonotonicTimelineSink for StreamOracle {
         };
         let Some((spec, begin, children)) = stack.pop() else {
             return;
+        };
+        let (begin, cycle) = match self.reduction {
+            None => (begin, cycle),
+            // Too short to store: neither listed nor counted in the time of
+            // the enclosing scope's children.
+            Some(reduction)
+                if reduction
+                    .min_cycles
+                    .is_some_and(|min| cycle.saturating_sub(begin) < min.get()) =>
+            {
+                return;
+            }
+            Some(reduction) => (reduction.quantize(begin), reduction.quantize(cycle)),
         };
         for (index, range) in self.ranges.iter().enumerate() {
             if let Some(parent) = stack.last_mut() {
@@ -825,7 +971,7 @@ fn scope_queries(
     if let Some(frequent) = index
         .all_scope_entries()?
         .iter()
-        .filter(|entry| !entry.has_rows && catalog.has_spec(entry.spec_id))
+        .filter(|entry| !entry.has_rows && entry.count > 0 && catalog.has_spec(entry.spec_id))
         .min_by_key(|entry| entry.count)
     {
         scopes.push((
@@ -892,6 +1038,7 @@ fn scope_queries(
             .metadata()
             .map(|(id, spec, _)| (id, spec))
             .collect(),
+        reduction: index.manifest().reduction(),
         ranges: check_ranges.clone(),
         max_ancestors: 64,
         end_cycle: info.end_cycle.unwrap_or(0),

@@ -6,7 +6,8 @@
 //!                 scope blobs, overview chunks, GPU pages)
 //! sections ...    catalogs and directories, each read whole
 //! manifest ...    checksum u64, then source identity, timeline facts,
-//!                 section, thread and overview level tables
+//!                 section, thread and overview level tables, kept
+//!                 windows, and (lossy builds only) the detail reduction
 //! trailer  32 B   manifest offset u64, length u32, flags u32,
 //!                 format version u32, page layout version u32, "UTRCIDXE"
 //! ```
@@ -16,6 +17,15 @@
 //! format version at the same distance from the end, so they are recognised
 //! and rejected (or rebuilt) without being parsed. All integers are little
 //! endian. Unknown section kinds are skipped.
+//!
+//! Lossy builds (`--min-scope-us`, `--time-resolution-us`) end the manifest
+//! with the cycle quantum, the minimum scope duration in cycles and the
+//! number of elided scopes. With a quantum `q > 1` every stored CPU cycle is
+//! a multiple of `q` and page cycle columns store deltas divided by `q`; with
+//! a minimum, scope records carry the count and total time of elided
+//! instances. Exact builds write neither, so their bytes are unchanged.
+
+use std::num::NonZeroU64;
 
 use serde::Serialize;
 use uasset_parser::{ArchiveLimits, Reader};
@@ -23,7 +33,7 @@ use uasset_parser::{ArchiveLimits, Reader};
 use super::IndexError;
 use super::model::CycleRange;
 use crate::utrace_monotonic_timeline::persist::{
-    MAX_PAGE_ENTRIES, MAX_PAGE_STACK_DEPTH, PAGE_FORMAT_VERSION,
+    MAX_PAGE_ENTRIES, MAX_PAGE_STACK_DEPTH, PAGE_FORMAT_VERSION, Reduction,
 };
 
 pub(crate) const HEAD_MAGIC: [u8; 8] = *b"UTRCIDX\0";
@@ -40,6 +50,8 @@ pub(crate) const MAX_SECTIONS: u32 = 1_024;
 pub(crate) const MAX_LEVELS: u32 = 16;
 pub(crate) const MAX_KEPT_WINDOWS: u32 = 4_096;
 pub(crate) const MAX_TEXT_BYTES: u32 = 64 * 1024;
+/// Largest stored cycle quantum (about six minutes at 3 GHz).
+pub(crate) const MAX_CYCLE_QUANTUM: u64 = 1 << 40;
 
 pub(crate) const DIRECTORY_ENTRY_LEN: usize = 56;
 pub(crate) const BLOB_REF_LEN: usize = 24;
@@ -283,11 +295,42 @@ pub struct Manifest {
     pub levels: Vec<LevelEntry>,
     /// Sorted, disjoint half-open detail windows. Empty means full capture.
     pub kept_windows: Vec<CycleRange>,
+    /// Lossy builds only: every stored CPU cycle is floored to a multiple of
+    /// this (always at least 2). Absent means cycles are exact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_quantum: Option<NonZeroU64>,
+    /// Lossy builds only: scopes shorter than a minimum were dropped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_elision: Option<ScopeElision>,
+}
+
+/// Terminated CPU scopes shorter than `min_cycles` (measured on exact
+/// cycles) are not stored; scope records keep their count and total time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ScopeElision {
+    pub min_cycles: NonZeroU64,
+    /// Elided scopes counted in the scope records: every one, or with kept
+    /// windows those that overlap a window.
+    pub elided_scope_count: u64,
 }
 
 impl Manifest {
     pub(crate) fn section(&self, kind: SectionKind) -> Option<&SectionEntry> {
         self.sections.iter().find(|section| section.kind == kind)
+    }
+
+    /// Quantum of stored CPU cycles, 1 when they are exact.
+    pub(crate) fn page_quantum(&self) -> NonZeroU64 {
+        self.cycle_quantum.unwrap_or(NonZeroU64::MIN)
+    }
+
+    /// The reduction the stored CPU pages went through, if any.
+    pub(crate) fn reduction(&self) -> Option<Reduction> {
+        let reduction = Reduction {
+            min_cycles: self.scope_elision.map(|elision| elision.min_cycles),
+            quantum: self.page_quantum(),
+        };
+        (!reduction.is_exact()).then_some(reduction)
     }
 }
 
@@ -647,6 +690,20 @@ pub(crate) fn encode_manifest(manifest: &Manifest) -> Vec<u8> {
         out.put_u64(window.start_cycle);
         out.put_u64(window.end_cycle);
     }
+    // Exact builds end here, as every earlier v3 manifest does.
+    if manifest.cycle_quantum.is_some() || manifest.scope_elision.is_some() {
+        out.put_u64(manifest.page_quantum().get());
+        out.put_u64(
+            manifest
+                .scope_elision
+                .map_or(0, |elision| elision.min_cycles.get()),
+        );
+        out.put_u64(
+            manifest
+                .scope_elision
+                .map_or(0, |elision| elision.elided_scope_count),
+        );
+    }
     out
 }
 
@@ -822,6 +879,34 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
             kept_windows.push(CycleRange::new(start, end));
         }
     }
+    // Earlier and exact v3 indexes end with the kept windows.
+    let mut cycle_quantum = None;
+    let mut scope_elision = None;
+    if cursor.reader.remaining() != 0 {
+        let quantum = cursor.u64("Manifest.CycleQuantum")?;
+        if !(1..=MAX_CYCLE_QUANTUM).contains(&quantum) {
+            return Err(IndexError::malformed(
+                "Manifest.CycleQuantum",
+                "cycle quantum is outside the supported range",
+            ));
+        }
+        cycle_quantum = NonZeroU64::new(quantum).filter(|quantum| quantum.get() > 1);
+        let min_cycles = cursor.u64("Manifest.MinScopeCycles")?;
+        let elided_scope_count = cursor.u64("Manifest.ElidedScopeCount")?;
+        scope_elision = match NonZeroU64::new(min_cycles) {
+            Some(min_cycles) => Some(ScopeElision {
+                min_cycles,
+                elided_scope_count,
+            }),
+            None if elided_scope_count != 0 => {
+                return Err(IndexError::malformed(
+                    "Manifest.ElidedScopeCount",
+                    "scopes were elided without a minimum duration",
+                ));
+            }
+            None => None,
+        };
+    }
     cursor.finish("Manifest")?;
     Ok(Manifest {
         format_version,
@@ -843,6 +928,8 @@ pub(crate) fn decode_manifest(bytes: &[u8], file_len: u64) -> Result<Manifest, I
         threads,
         levels,
         kept_windows,
+        cycle_quantum,
+        scope_elision,
     })
 }
 

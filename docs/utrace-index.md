@@ -30,7 +30,9 @@ uasset utrace index build      <trace> [-o <index>] [--codec deflate|lz4|none]
                               [--no-dashboard|--slim-dashboard] [--no-digest]
                               [--window <start>:<end> ... | --auto-windows]
                               [--no-scopes] [--page-merge <n>] [--row-cap <n>]
+                              [--min-scope-us <x>] [--time-resolution-us <x>]
 uasset utrace index verify     <trace> [--scope <name>]... [--max-frames <n>]
+                              [--min-scope-us <x>] [--time-resolution-us <x>]
 ```
 
 RANGE is `--frame <n>`, `--longest-frame`, `--start-cycle/--end-cycle`,
@@ -102,6 +104,63 @@ stored page and level layout.
 return `not_found` with a message identifying the missing scope tables.
 Timeline queries, including timer stats and call trees, still use CPU pages.
 
+### Lossy indexes
+
+Two opt-in build flags shrink the CPU pages, which are most of an index
+(41.6 of 49.6 MB on the Hex 30 s benchmark). Both take microseconds, with
+decimals (`0.5`), and need a trace that records its cycle frequency; they are
+converted to cycles (rounded to nearest) with it. Without them the build is
+exact and byte-for-byte the same as before they existed, as is a build whose
+values round to one cycle of resolution or to a zero minimum.
+
+- `--min-scope-us <x>` drops every CPU scope that ended and lasted less than
+  `x` (measured on exact cycles). A child is never longer than its parent, so
+  whole short subtrees go and nesting stays balanced; scopes that never ended
+  are always kept.
+- `--time-resolution-us <x>` stores every CPU timestamp rounded down to a
+  multiple of `x`. Page cycle columns then store deltas in units of `x`.
+
+They combine with each other and with windows (`--window`, `--auto-windows`)
+and `--no-scopes`. `uasset utrace index verify` accepts both flags and checks
+a lossy index against the in-memory timeline after the same reduction, and,
+independently of that code, the stored intervals against the exact timeline
+filtered and rounded directly and every scope's elided totals against the
+exact timeline.
+
+What stays exact: frames, bookmarks, logs, GPU intervals, the embedded
+digest, dashboard and inventory (all computed before the reduction), and the
+manifest's source counts (`begin_count`, `completed_scope_count`).
+
+What changes: CPU range queries (`intervals`, `overview`, `timers`, `tree`)
+and the timeline's deep zoom no longer see elided scopes, so their time shows
+as their parent's self time, and every CPU cycle they return is rounded
+down. Scope tables (`instances`, `callers`) list stored instances only, but
+keep, per timer, the count and total exact duration of its elided instances
+(`elided_instance_count`, `elided_duration_cycles` on the result's `scope`,
+omitted when zero; text output adds "N more under the minimum elided"). A
+timer whose every instance was elided keeps its name and its record, so it
+is still found by name with `instance_count` 0. With kept windows, only
+elided scopes overlapping a window are counted. The manifest (`index info`)
+tells a viewer what was reduced:
+
+- `cycle_quantum`: stored cycles are multiples of this (at least 2); absent
+  when exact. The manifest's `begin_cycle` is rounded down like every stored
+  cycle.
+- `scope_elision.min_cycles`: scopes shorter than this many cycles were
+  dropped ("scopes under N us elided", with `cycle_frequency`), and
+  `scope_elision.elided_scope_count` how many.
+
+Measured on the Hex 30 s benchmark (10 MHz clock, 23,976,131 CPU scopes,
+DEFLATE):
+
+| Build | Index | Pages | Scopes stored |
+| --- | --- | --- | --- |
+| exact | 49.57 MB | 41.57 MB | 23,976,131 |
+| `--min-scope-us 5` | 25.83 MB | 19.45 MB | 8,329,732 |
+| `--time-resolution-us 1` | 36.18 MB | 28.39 MB | 23,976,131 |
+| both | 19.93 MB | 13.63 MB | 8,329,732 |
+| both, `--auto-windows --slim-dashboard` | 3.79 MB | 1.98 MB | 1,124,158 |
+
 ## Layout
 
 ```text
@@ -109,7 +168,8 @@ header    16 B   "UTRCIDX\0", format version u32 (3), flags u32
 regions   ...    CPU pages; metadata blocks; scope blocks; overview chunks; GPU pages
 sections  ...    catalogs, directories and tables, each read whole
 manifest  ...    checksum u64, then source identity, timeline facts, section
-                 table, thread table, overview levels, kept windows
+                 table, thread table, overview levels, kept windows, and for
+                 lossy builds only the detail reduction
 trailer   32 B   manifest offset u64, region length u32, flags u32,
                  format version u32, page layout version u32, "UTRCIDXE"
 ```
@@ -123,6 +183,11 @@ The optional trailing manifest table starts with a u32 window count followed
 by pairs of u64 start and end cycles. The reader accepts up to 4,096 sorted,
 disjoint, nonempty ranges. Earlier v3 indexes without the table decode with
 an empty `kept_windows` array.
+
+Lossy builds append three u64 fields after the window table: the cycle
+quantum (1 to 2^40, 1 meaning exact), the minimum scope duration in cycles (0
+meaning none) and the number of elided scopes (0 without a minimum). Exact
+builds end at the window table, so a manifest without these fields is exact.
 
 A 24-byte blob reference contains a u64 offset, u32 stored length, u32 raw
 length, and u64 checksum. Equal lengths indicate raw storage. A shorter
@@ -148,7 +213,13 @@ and the metadata bitmap when flag bit 1 is set.
 The first cycle comes from the directory. Later cycles are varint deltas
 from the previous cycle. Flag bit 0 selects unsigned deltas for monotonic
 pages. Other pages use signed zigzag deltas. Signed deltas use the
-two's-complement difference, allowing the full u64 timestamp range.
+two's-complement difference, allowing the full u64 timestamp range. When the
+manifest has a cycle quantum `q > 1`, every cycle on the page and its
+directory begin cycle are multiples of `q`, and the column stores each delta
+divided by `q` (`(cycle - previous) / q` for unsigned pages, the zigzag delta
+of `cycle / q` from `previous / q` otherwise); the open stack keeps absolute
+cycles. Readers reject a begin cycle that is not a multiple and deltas that
+overflow when scaled back.
 After the cycle column, the page stores timer IDs as varints in a local
 palette. Begin entries store one-byte palette indices for up to 256 IDs,
 or varint indices for larger palettes. The metadata bitmap is omitted on
@@ -177,7 +248,10 @@ order, so a time range maps to pages without scanning.
   length, and scope payload.
 - Each scope payload holds its instance count, total and direct-children
   time, up to 32 longest instances, and its callers and callees (count and
-  time per edge) over the stored CPU scopes.
+  time per edge) over the stored CPU scopes. When the manifest records a
+  minimum scope duration, the count and flags byte are followed by the
+  elided instance count and their total cycles; such a payload may have an
+  instance count of 0 when its elided count is not.
 - A nonzero `--row-cap` stores every instance for scopes up to the cap.
   Instance rows store thread, begin, duration, depth, caller, children time,
   and flags, ordered by begin cycle, thread, and depth. When there are at

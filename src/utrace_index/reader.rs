@@ -600,7 +600,12 @@ impl<S: RangeSource> TraceIndex<S> {
             },
             |ordinal, body| {
                 let entry = &directory[ordinal];
-                let page = decode_page_body(&body, entry.begin_cycle, entry.end_cycle)?;
+                let page = decode_page_body(
+                    &body,
+                    entry.begin_cycle,
+                    entry.end_cycle,
+                    self.manifest.page_quantum(),
+                )?;
                 let heap_bytes = page.heap_bytes();
                 Ok((page, heap_bytes))
             },

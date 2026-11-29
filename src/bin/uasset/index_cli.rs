@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,7 +13,7 @@ use utrace_parser::utrace_index::{
     AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery, Codec,
     CountingSource, CycleRange, DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord,
     FrameType, GpuQuery, IndexError, InstanceQuery, IntervalQuery, LocateOptions, Manifest,
-    OverviewSource, ReadProfile, ReadStats, ScopeSelector, SectionKind, SourceCheck,
+    OverviewSource, ReadProfile, ReadStats, ScopeMatch, ScopeSelector, SectionKind, SourceCheck,
     SourceCheckMode, TraceIndex, VerifyOptions, WindowSelection, build_index, default_index_path,
     open_for_trace, verify_trace,
 };
@@ -80,6 +81,11 @@ Options:
   --auto-windows                       On build, keep detail in the digest's selected windows.
   --no-scopes                          On build, omit scope instance and butterfly tables.
   --no-digest, --page-merge <n>, --row-cap <n>   Build options (default row cap: 0).
+  --min-scope-us <x>                   On build or verify, lossy: drop CPU scopes that
+                                       ended and lasted less than x us (decimals allowed).
+                                       Scope tables keep each timer's elided count and time.
+  --time-resolution-us <x>             On build or verify, lossy: store CPU timestamps
+                                       rounded down to multiples of x us.
   --format text|json                   Output format (default: text).
 
 Every query reports the range requests, bytes and time it needed. Exit code
@@ -219,6 +225,24 @@ fn number<T: std::str::FromStr>(text: &str, flag: &str) -> Result<T, String> {
         .map_err(|_| format!("{flag} requires a number, got {text:?}"))
 }
 
+/// A positive duration in microseconds, to the nearest nanosecond.
+fn microseconds(text: &str, flag: &str) -> Result<NonZeroU64, String> {
+    let value = number::<f64>(text, flag)?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "{flag} requires a positive number of microseconds, got {text:?}"
+        ));
+    }
+    let nanoseconds = (value * 1_000.0).round();
+    if !(1.0..=1e15).contains(&nanoseconds) {
+        return Err(format!(
+            "{flag} must be between 0.001 and 1e12 microseconds, got {text:?}"
+        ));
+    }
+    NonZeroU64::new(nanoseconds as u64)
+        .ok_or_else(|| format!("{flag} must be at least 0.001 microseconds"))
+}
+
 pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
     let Some(first) = arguments.first() else {
         return Err("utrace index requires a command; see `uasset utrace index --help`".into());
@@ -303,6 +327,15 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
                 options.build.page_merge = number::<usize>(&take(&mut index)?, flag)?.clamp(1, 16);
             }
             "--row-cap" => options.build.scope_row_cap = number(&take(&mut index)?, flag)?,
+            "--min-scope-us" if matches!(subcommand, Subcommand::Build | Subcommand::Verify) => {
+                options.build.detail.min_scope_ns = Some(microseconds(&take(&mut index)?, flag)?);
+            }
+            "--time-resolution-us"
+                if matches!(subcommand, Subcommand::Build | Subcommand::Verify) =>
+            {
+                options.build.detail.time_resolution_ns =
+                    Some(microseconds(&take(&mut index)?, flag)?);
+            }
             "--source-check" => {
                 options.source_check = Some(match take(&mut index)?.as_str() {
                     "sampled" => SourceCheckMode::Sampled,
@@ -775,7 +808,7 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
             render(&result, &|out| {
                 let _ = writeln!(
                     out,
-                    "{} instances of {} ({} ms total){}",
+                    "{} instances of {} ({} ms total){}{}",
                     result.instance_count,
                     result.scope.names.join(", "),
                     ms_text(result.total_duration_ms),
@@ -783,7 +816,8 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
                         format!(", longest {} listed", result.instances.len())
                     } else {
                         String::new()
-                    }
+                    },
+                    elided_text(&result.scope, index.manifest().cycle_frequency)
                 );
                 for instance in &result.instances {
                     let _ = writeln!(
@@ -825,13 +859,14 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
             render(&result, &|out| {
                 let _ = writeln!(
                     out,
-                    "{}: {} instances, {} ms inclusive, {} ms self (cycles {}..{})",
+                    "{}: {} instances, {} ms inclusive, {} ms self (cycles {}..{}){}",
                     result.scope.names.join(", "),
                     result.instance_count,
                     ms_text(result.inclusive_ms),
                     ms_text(result.self_ms),
                     result.range.start_cycle,
-                    result.range.end_cycle
+                    result.range.end_cycle,
+                    elided_text(&result.scope, index.manifest().cycle_frequency)
                 );
                 for (label, total, truncated, rows) in [
                     (
@@ -1286,6 +1321,9 @@ fn text_info(out: &mut String, manifest: &Manifest) {
         manifest.entry_count,
         manifest.threads.len()
     );
+    if manifest.cycle_quantum.is_some() || manifest.scope_elision.is_some() {
+        let _ = writeln!(out, "lossy detail: {}", detail_text(manifest));
+    }
     if !manifest.kept_windows.is_empty() {
         let _ = writeln!(out, "kept_windows (cycles):");
         for window in &manifest.kept_windows {
@@ -1322,6 +1360,48 @@ fn text_info(out: &mut String, manifest: &Manifest) {
             thread.thread_id, thread.name, thread.completed_scope_count, thread.page_count
         );
     }
+}
+
+/// "scopes under 5 us elided (8 scopes); timestamps at 1 us" style summary.
+fn detail_text(manifest: &Manifest) -> String {
+    let duration = |cycles: u64| {
+        manifest.cycle_frequency.map_or_else(
+            || format!("{cycles} cycles"),
+            |frequency| format!("{} us", cycles as f64 * 1e6 / frequency as f64),
+        )
+    };
+    let mut parts = Vec::new();
+    if let Some(elision) = manifest.scope_elision {
+        parts.push(format!(
+            "scopes under {} elided ({} scopes)",
+            duration(elision.min_cycles.get()),
+            elision.elided_scope_count
+        ));
+    }
+    if let Some(quantum) = manifest.cycle_quantum {
+        parts.push(format!(
+            "timestamps at {} ({} cycles)",
+            duration(quantum.get()),
+            quantum
+        ));
+    }
+    parts.join("; ")
+}
+
+/// " (+N elided, X ms)" when a lossy build dropped instances of the scope.
+fn elided_text(scope: &ScopeMatch, frequency: Option<u64>) -> String {
+    if scope.elided_instance_count == 0 {
+        return String::new();
+    }
+    format!(
+        "; {} more under the minimum elided ({} ms)",
+        scope.elided_instance_count,
+        ms_text(
+            frequency.map(|frequency| {
+                scope.elided_duration_cycles as f64 * 1_000.0 / frequency as f64
+            })
+        )
+    )
 }
 
 fn text_tree(out: &mut String, nodes: &[CallTreeNode], depth: usize) {
@@ -1415,6 +1495,12 @@ fn build(options: &IndexOptions) -> Result<String, Failure> {
             );
             if let Some(error) = &report.digest_error {
                 let _ = writeln!(out, "no digest embedded: {error}");
+            }
+            if let Some(elided) = report.elided_scope_count {
+                let _ = writeln!(
+                    out,
+                    "{elided} short scopes elided (counted in scope tables, not stored)"
+                );
             }
             for size in &report.sizes {
                 let _ = writeln!(

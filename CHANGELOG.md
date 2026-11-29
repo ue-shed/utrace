@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `uasset utrace index build --min-scope-us <x> --time-resolution-us <x>`:
+  opt-in lossy indexes. The first drops CPU scopes that ended and lasted less
+  than `x` microseconds, keeping each timer's elided count and total time in
+  the scope tables (`elided_instance_count`, `elided_duration_cycles`); the
+  second stores CPU timestamps rounded down to multiples of `x` microseconds.
+  Frames, the digest, dashboard, bookmarks, logs and GPU intervals stay
+  exact; the manifest records `cycle_quantum` and `scope_elision`. Exact
+  builds are unchanged byte for byte. `index verify` accepts both flags.
+
 ## 0.4.0 - 2026-11-29
 
 This release makes a `.utrace` file usable as the daily source for a

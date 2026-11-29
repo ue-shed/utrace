@@ -1481,8 +1481,15 @@ fn truncated_and_corrupted_indexes_fail_without_panicking() {
         &events,
         b"small",
     );
-    for codec in [Codec::Deflate, Codec::Lz4, Codec::Raw] {
-        let bytes = write(&timeline, codec);
+    let lossy = BuildOptions {
+        codec: Codec::Raw,
+        ..lossy_options()
+    };
+    let variants = [Codec::Deflate, Codec::Lz4, Codec::Raw]
+        .into_iter()
+        .map(|codec| write(&timeline, codec))
+        .chain([write_with(&timeline, lossy, None)]);
+    for bytes in variants {
         for cut in [
             0,
             1,
@@ -1595,10 +1602,13 @@ fn file_provided_counts_are_bounded_before_allocation() {
         threads: Vec::new(),
         levels: Vec::new(),
         kept_windows: Vec::new(),
+        cycle_quantum: None,
+        scope_elision: None,
     };
     let bytes = encode_manifest(&manifest);
     assert_eq!(decode_manifest(&bytes, 1_000).unwrap(), manifest);
     let len = bytes.len();
+    lossy_manifest_tail_round_trips(&manifest);
     assert_eq!(decode_manifest(&bytes[..len - 4], 1_000).unwrap(), manifest);
     let mut windowed = manifest.clone();
     windowed.kept_windows = vec![CycleRange::new(10, 20), CycleRange::new(20, 30)];
@@ -1647,6 +1657,60 @@ fn file_provided_counts_are_bounded_before_allocation() {
     }
     let mut cursor = super::format::Cursor::new(&entry);
     assert!(decode_directory_entry(&mut cursor, 1_000, Codec::Deflate).is_err());
+}
+
+/// The lossy tail follows the kept windows: exact manifests end before it,
+/// and older v3 manifests (ending at levels or windows) still decode.
+fn lossy_manifest_tail_round_trips(exact: &Manifest) {
+    use std::num::NonZeroU64;
+    let exact_bytes = encode_manifest(exact);
+    for (quantum, elision) in [
+        (Some(250), None),
+        (None, Some((50, 0))),
+        (Some(10), Some((50, 1_234))),
+    ] {
+        let mut lossy = exact.clone();
+        lossy.kept_windows = vec![CycleRange::new(10, 20)];
+        lossy.cycle_quantum = quantum.and_then(NonZeroU64::new);
+        lossy.scope_elision = elision.map(|(min, count)| ScopeElision {
+            min_cycles: NonZeroU64::new(min).unwrap(),
+            elided_scope_count: count,
+        });
+        let bytes = encode_manifest(&lossy);
+        assert_eq!(decode_manifest(&bytes, 1_000).unwrap(), lossy);
+        assert_eq!(lossy.page_quantum().get(), quantum.unwrap_or(1));
+        let reduction = lossy.reduction().unwrap();
+        assert_eq!(reduction.quantum.get(), quantum.unwrap_or(1));
+        // Without the 24-byte tail it is the windowed exact manifest.
+        let mut windowed = lossy.clone();
+        windowed.cycle_quantum = None;
+        windowed.scope_elision = None;
+        assert_eq!(
+            decode_manifest(&bytes[..bytes.len() - 24], 1_000).unwrap(),
+            windowed
+        );
+        assert!(windowed.reduction().is_none());
+        // A partial tail is damage.
+        assert!(decode_manifest(&bytes[..bytes.len() - 8], 1_000).is_err());
+        let json = serde_json::to_value(&lossy).unwrap();
+        assert_eq!(json.get("cycle_quantum").is_some(), quantum.is_some());
+        assert_eq!(json.get("scope_elision").is_some(), elision.is_some());
+    }
+    let json = serde_json::to_value(exact).unwrap();
+    assert!(json.get("cycle_quantum").is_none() && json.get("scope_elision").is_none());
+    // Quantum 0 or beyond the limit, and elided scopes without a minimum.
+    let tail = |quantum: u64, min: u64, elided: u64| {
+        let mut bytes = exact_bytes.clone();
+        for value in [quantum, min, elided] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    };
+    assert!(decode_manifest(&tail(0, 5, 0), 1_000).is_err());
+    assert!(decode_manifest(&tail((1 << 40) + 1, 5, 0), 1_000).is_err());
+    assert!(decode_manifest(&tail(1, 0, 3), 1_000).is_err());
+    // A tail that reduces nothing decodes as exact.
+    assert_eq!(decode_manifest(&tail(1, 0, 0), 1_000).unwrap(), *exact);
 }
 
 /// Records every range a reader asks for.
@@ -2495,4 +2559,535 @@ fn verify_trace_handles_windowed_and_no_scopes_builds() {
             .iter()
             .any(|check| check.name.contains("skipped (--no-scopes)"))
     );
+}
+
+/// Thread 2 (GameThread, cycles at 1 kHz so one cycle is 1 ms):
+/// `Outer [1, 101)` holding `Short [10, 12) > Leaf [10, 11)`,
+/// `Long [21, 63) > Leaf [30, 31)` and `Tiny [70, 72)`, `Tiny [80, 81)`;
+/// then `Open [202, ...)` never ends, holding `Leaf [203, 204)`.
+/// Thread 3: metadata timers of `Meta`, `[5, 6)` and `[10, 40)`.
+fn lossy_timeline() -> CpuMonotonicTimelineIndex {
+    use CpuTimerRef::{Metadata, Spec};
+    let events = [
+        (2, 1, Some(Spec(1))),
+        (2, 10, Some(Spec(2))),
+        (2, 10, Some(Spec(3))),
+        (2, 11, None),
+        (2, 12, None),
+        (2, 21, Some(Spec(4))),
+        (2, 30, Some(Spec(3))),
+        (2, 31, None),
+        (2, 63, None),
+        (2, 70, Some(Spec(6))),
+        (2, 72, None),
+        (2, 80, Some(Spec(6))),
+        (2, 81, None),
+        (2, 101, None),
+        (2, 202, Some(Spec(5))),
+        (2, 203, Some(Spec(3))),
+        (2, 204, None),
+        (3, 5, Some(Metadata(9))),
+        (3, 6, None),
+        (3, 10, Some(Metadata(9))),
+        (3, 40, None),
+    ];
+    index_from_events_with_metadata(
+        &[
+            (1, "Outer"),
+            (2, "Short"),
+            (3, "Leaf"),
+            (4, "Long"),
+            (5, "Open"),
+            (6, "Tiny"),
+            (7, "Meta"),
+        ],
+        &[(9, 7, Some("Meta 9"))],
+        &events,
+        b"lossy",
+    )
+}
+
+/// `--min-scope-us 5000 --time-resolution-us 4000` at 1 kHz: 5 and 4 cycles.
+fn lossy_detail() -> DetailReduction {
+    DetailReduction {
+        min_scope_ns: std::num::NonZeroU64::new(5_000_000),
+        time_resolution_ns: std::num::NonZeroU64::new(4_000_000),
+    }
+}
+
+fn lossy_options() -> BuildOptions {
+    BuildOptions {
+        detail: lossy_detail(),
+        ..BuildOptions::default()
+    }
+}
+
+fn instances_of(index: &Index<'_>, name: &str) -> InstancesResult {
+    index
+        .instances(&InstanceQuery {
+            scope: ScopeSelector::Name(name.into()),
+            range: None,
+            thread_id: None,
+            limit: 100,
+            max_ancestors: 8,
+        })
+        .unwrap()
+}
+
+#[test]
+fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
+    let timeline = lossy_timeline();
+    let bytes = write_with(&timeline, lossy_options(), None);
+    let index = open(&bytes);
+    let manifest = index.manifest();
+    assert_eq!(manifest.cycle_quantum.map(|q| q.get()), Some(4));
+    let elision = manifest.scope_elision.unwrap();
+    assert_eq!(
+        (elision.min_cycles.get(), elision.elided_scope_count),
+        (5, 7)
+    );
+    // The manifest still describes the source; the trace start is quantized.
+    assert_eq!(manifest.begin_count, 11);
+    assert_eq!(manifest.begin_cycle, Some(0));
+    assert_eq!(manifest.end_cycle, Some(204));
+    assert_eq!(
+        manifest
+            .threads
+            .iter()
+            .map(|thread| (
+                thread.thread_id,
+                thread.begin_count,
+                thread.completed_scope_count
+            ))
+            .collect::<Vec<_>>(),
+        vec![(2, 3, 2), (3, 1, 1)]
+    );
+
+    let all = index
+        .intervals(&IntervalQuery {
+            limit: 100,
+            ..IntervalQuery::default()
+        })
+        .unwrap();
+    assert_eq!(
+        all.intervals
+            .iter()
+            .map(|row| (
+                row.thread_id,
+                row.name.as_str(),
+                row.start_cycle,
+                row.end_cycle
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, "Outer", 0, 100),
+            (3, "Meta", 8, 40),
+            (2, "Long", 20, 60),
+            (2, "Open", 200, 205),
+        ]
+    );
+    assert_eq!(all.intervals[1].rendered_name.as_deref(), Some("Meta 9"));
+    // The same answers as the in-memory timeline after the same reduction.
+    let memory = timeline.reduced(manifest.reduction().unwrap());
+    let query = CpuTimelineQuery {
+        start_cycle: Some(0),
+        end_cycle: Some(205),
+        limit: Some(100),
+        ..CpuTimelineQuery::default()
+    };
+    assert_eq!(memory.query_half_open(&query, false).unwrap(), all);
+    // Elided time is the parent's self time.
+    let timers = index
+        .timer_stats(&CpuTimerStatsQuery {
+            group_by: TimerGrouping::Timer,
+            ..CpuTimerStatsQuery::default()
+        })
+        .unwrap();
+    let outer = timers
+        .timers
+        .iter()
+        .find(|row| row.name == "Outer")
+        .unwrap();
+    assert_eq!(
+        (outer.clipped_inclusive_cycles, outer.clipped_self_cycles),
+        (100, 60)
+    );
+    assert!(timers.timers.iter().all(|row| row.name != "Tiny"));
+
+    // Scope tables: stored instances plus elided totals, per spec.
+    for (name, stored, elided, elided_cycles) in [
+        ("Outer", 1, 0, 0),
+        ("Short", 0, 1, 2),
+        ("Leaf", 0, 3, 3),
+        ("Tiny", 0, 2, 3),
+        ("Meta", 1, 1, 1),
+        ("Open", 1, 0, 0),
+    ] {
+        let result = instances_of(&index, name);
+        assert_eq!(result.instance_count, stored, "{name}");
+        assert_eq!(result.instances.len() as u64, stored, "{name}");
+        assert_eq!(result.scope.trace_instance_count, stored, "{name}");
+        assert_eq!(result.scope.elided_instance_count, elided, "{name}");
+        assert_eq!(result.scope.elided_duration_cycles, elided_cycles, "{name}");
+        let json = serde_json::to_value(&result.scope).unwrap();
+        assert_eq!(json.get("elided_instance_count").is_some(), elided > 0);
+        for range in [None, Some(CycleRange::new(0, 300))] {
+            let butterfly = index
+                .butterfly(&ButterflyQuery {
+                    scope: ScopeSelector::Name(name.into()),
+                    range,
+                    thread_id: None,
+                    limit: 10,
+                })
+                .unwrap();
+            assert_eq!(butterfly.instance_count, stored, "{name} {range:?}");
+            assert_eq!(butterfly.scope.elided_instance_count, elided);
+            let ranged = index
+                .instances(&InstanceQuery {
+                    scope: ScopeSelector::Name(name.into()),
+                    range: range.or(Some(CycleRange::new(0, 1_000))),
+                    thread_id: Some(2),
+                    limit: 5,
+                    max_ancestors: 4,
+                })
+                .unwrap();
+            assert!(ranged.instance_count <= stored, "{name}");
+        }
+    }
+    let meta = instances_of(&index, "Meta");
+    assert_eq!(
+        (
+            meta.instances[0].begin_cycle,
+            meta.instances[0].duration_cycles
+        ),
+        (8, 32)
+    );
+    let long = instances_of(&index, "Long");
+    assert_eq!(long.instances[0].ancestors, vec!["Outer".to_owned()]);
+    assert_eq!(
+        index
+            .butterfly(&ButterflyQuery {
+                scope: ScopeSelector::Name("Outer".into()),
+                range: None,
+                thread_id: None,
+                limit: 10,
+            })
+            .unwrap()
+            .callees
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Long"]
+    );
+    // An all-elided spec is listed by substring too, and on a call tree it
+    // contributes nothing.
+    let tree = index
+        .call_tree(&CallTreeQuery {
+            range: CycleRange::new(0, 300),
+            thread_id: 2,
+            max_depth: 8,
+            max_children: 8,
+            max_nodes: 100,
+        })
+        .unwrap();
+    assert_eq!(tree.node_count, 3);
+    let contains = index
+        .instances(&InstanceQuery {
+            scope: ScopeSelector::Contains("tin".into()),
+            range: None,
+            thread_id: None,
+            limit: 10,
+            max_ancestors: 0,
+        })
+        .unwrap();
+    assert_eq!(contains.scope.names, vec!["Tiny".to_owned()]);
+    assert_eq!(contains.scope.elided_instance_count, 2);
+}
+
+#[test]
+fn lossy_builds_combine_with_windows_and_no_scopes() {
+    let timeline = lossy_timeline();
+    let windowed = write_with(
+        &timeline,
+        BuildOptions {
+            windows: WindowSelection::Explicit(vec![CycleRange::new(15, 50)]),
+            ..lossy_options()
+        },
+        None,
+    );
+    let windowed = open(&windowed);
+    // Only elided scopes overlapping the window (on exact cycles) count:
+    // `Leaf [30, 31)`. `Open` begins after the window and is not stored.
+    assert_eq!(
+        windowed
+            .manifest()
+            .scope_elision
+            .unwrap()
+            .elided_scope_count,
+        1
+    );
+    assert_eq!(
+        instances_of(&windowed, "Leaf").scope.elided_instance_count,
+        1
+    );
+    assert!(matches!(
+        windowed.instances(&InstanceQuery {
+            scope: ScopeSelector::Name("Tiny".into()),
+            range: None,
+            thread_id: None,
+            limit: 1,
+            max_ancestors: 0,
+        }),
+        Err(IndexError::NotFound(_))
+    ));
+    let names = windowed
+        .intervals(&IntervalQuery {
+            range: Some(CycleRange::new(15, 50)),
+            limit: 100,
+            ..IntervalQuery::default()
+        })
+        .unwrap()
+        .intervals
+        .into_iter()
+        .map(|row| (row.name, row.start_cycle, row.end_cycle))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        // Scopes still open at the range end are reported up to it.
+        vec![
+            ("Outer".to_owned(), 0, 50),
+            ("Meta".to_owned(), 8, 40),
+            ("Long".to_owned(), 20, 50),
+        ]
+    );
+
+    let no_scopes = write_with(
+        &timeline,
+        BuildOptions {
+            embed_scopes: false,
+            ..lossy_options()
+        },
+        None,
+    );
+    let no_scopes = open(&no_scopes);
+    assert_eq!(
+        no_scopes
+            .manifest()
+            .scope_elision
+            .unwrap()
+            .elided_scope_count,
+        7
+    );
+    assert!(
+        no_scopes
+            .manifest()
+            .section(SectionKind::ScopeDirectory)
+            .is_none()
+    );
+    assert!(matches!(
+        no_scopes.instances(&InstanceQuery {
+            scope: ScopeSelector::Name("Outer".into()),
+            range: None,
+            thread_id: None,
+            limit: 1,
+            max_ancestors: 0,
+        }),
+        Err(IndexError::NotFound(_))
+    ));
+    assert_eq!(
+        no_scopes
+            .intervals(&IntervalQuery {
+                limit: 100,
+                ..IntervalQuery::default()
+            })
+            .unwrap()
+            .interval_count,
+        4
+    );
+
+    // Quantization alone stores every scope and records no elision.
+    let quantized = write_with(
+        &timeline,
+        BuildOptions {
+            detail: DetailReduction {
+                min_scope_ns: None,
+                ..lossy_detail()
+            },
+            ..BuildOptions::default()
+        },
+        None,
+    );
+    let quantized = open(&quantized);
+    assert!(quantized.manifest().scope_elision.is_none());
+    assert_eq!(quantized.manifest().cycle_quantum.map(|q| q.get()), Some(4));
+    assert_eq!(instances_of(&quantized, "Tiny").instance_count, 2);
+    // A frequency-less trace cannot be reduced.
+    use crate::utrace_monotonic_timeline::{
+        CpuMonotonicTimelineBuilder, CpuMonotonicTimelineSink, CpuTimelineCatalogSink,
+    };
+    let mut builder = CpuMonotonicTimelineBuilder::new();
+    builder.register_spec(1, "a");
+    builder.append_begin(2, 1, CpuTimerRef::Spec(1));
+    builder.append_end(2, 2);
+    let unclocked = builder.finish(
+        crate::utrace_timeline::SourceIdentity::from_bytes(b"x"),
+        None,
+    );
+    let source = SourceRecord {
+        name: "x".into(),
+        bytes: 1,
+        fingerprint: 0,
+        sample_hash: 0,
+    };
+    let annotations = annotations();
+    let result = write_index(
+        &WriteInput {
+            source: &source,
+            timeline: &unclocked,
+            thread_names: Default::default(),
+            frames: &[],
+            annotations: &annotations,
+            dashboard_interval_count: 1,
+            gpu: None,
+            digest: None,
+            dashboard: None,
+            inventory: None,
+        },
+        lossy_options(),
+        io::sink(),
+    );
+    assert!(
+        matches!(result, Err(IndexError::InvalidQuery(message)) if message.contains("cycle frequency"))
+    );
+}
+
+#[test]
+fn exact_and_rounding_to_exact_options_write_identical_bytes() {
+    let timeline = long_scope_timeline();
+    let exact = write_with(&timeline, BuildOptions::default(), None);
+    // At 1 kHz, 400 us rounds to 0 cycles and 1,400 us to one cycle: both
+    // reduce nothing, so the exact writer runs unchanged.
+    let rounded = write_with(
+        &timeline,
+        BuildOptions {
+            detail: DetailReduction {
+                min_scope_ns: std::num::NonZeroU64::new(400_000),
+                time_resolution_ns: std::num::NonZeroU64::new(1_400_000),
+            },
+            ..BuildOptions::default()
+        },
+        None,
+    );
+    assert_eq!(exact, rounded);
+    let index = open(&exact);
+    assert!(index.manifest().cycle_quantum.is_none());
+    assert!(index.manifest().scope_elision.is_none());
+    // Exact manifests end with the kept window count, as before lossy
+    // builds; the manifest is followed only by the 32-byte trailer.
+    let manifest_end = exact.len() - 32;
+    assert_eq!(&exact[manifest_end - 4..manifest_end], &0_u32.to_le_bytes());
+    // A lossy build of the same timeline differs and is smaller.
+    let lossy = write_with(&timeline, lossy_options(), None);
+    assert!(lossy.len() < exact.len());
+    let lossy = open(&lossy);
+    assert_eq!(instances_of(&lossy, "outer").instance_count, 2);
+    assert_eq!(instances_of(&lossy, "child").instance_count, 1);
+}
+
+#[test]
+fn verify_trace_handles_lossy_builds() {
+    let dir = temp_dir("verify-lossy");
+    let trace_path = dir.join("synthetic.utrace");
+    std::fs::write(&trace_path, synthetic_run_trace()).unwrap();
+    // 10 MHz: 20 us is 200 cycles, which splits the `Child` calls; 1 us is
+    // 10 cycles.
+    let detail = DetailReduction {
+        min_scope_ns: std::num::NonZeroU64::new(20_000),
+        time_resolution_ns: std::num::NonZeroU64::new(1_000),
+    };
+    let full = build_index(
+        &trace_path,
+        &dir.join("lossy.utidx"),
+        BuildOptions {
+            detail,
+            ..BuildOptions::default()
+        },
+    )
+    .unwrap();
+    let elided = full.elided_scope_count.unwrap();
+    assert!(elided > 0 && elided < full.completed_scope_count);
+    let opened = TraceIndex::open(FileSource::open(&dir.join("lossy.utidx")).unwrap()).unwrap();
+    let child = opened
+        .instances(&InstanceQuery {
+            scope: ScopeSelector::Name("Child".into()),
+            range: None,
+            thread_id: None,
+            limit: 1,
+            max_ancestors: 0,
+        })
+        .unwrap();
+    assert!(child.instance_count > 0 && child.scope.elided_instance_count > 0);
+    let frames = opened.frames().unwrap();
+    let window = CycleRange::new(frames[10].begin_cycle, frames[12].end_cycle);
+    for build in [
+        BuildOptions {
+            detail,
+            ..BuildOptions::default()
+        },
+        BuildOptions {
+            detail: DetailReduction {
+                min_scope_ns: None,
+                ..detail
+            },
+            codec: Codec::Lz4,
+            ..BuildOptions::default()
+        },
+        BuildOptions {
+            detail,
+            windows: WindowSelection::Explicit(vec![window]),
+            ..BuildOptions::default()
+        },
+        BuildOptions {
+            detail,
+            embed_scopes: false,
+            ..BuildOptions::default()
+        },
+    ] {
+        let report = super::verify::verify_trace(
+            &trace_path,
+            &super::verify::VerifyOptions {
+                build: Some(build.clone()),
+                scopes: vec!["Child".to_owned(), "Outer".to_owned()],
+                max_frames: Some(20),
+            },
+        )
+        .unwrap();
+        assert!(report.passed, "{build:?}: {report:#?}");
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.name.contains("every kept interval")),
+            "{report:#?}"
+        );
+        if build.detail.min_scope_ns.is_some() {
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|check| check.name.contains("elided scope counts") && check.compared > 1),
+                "{report:#?}"
+            );
+        }
+        if build.embed_scopes && build.windows == WindowSelection::All {
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|check| check.name.contains("instances of Name(\"Child\")")),
+                "{report:#?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

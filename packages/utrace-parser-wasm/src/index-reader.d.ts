@@ -103,6 +103,16 @@ export type IndexManifest = {
   end_cycle?: number;
   /** Half-open detail windows. An empty array means full capture. */
   kept_windows: CycleRange[];
+  /**
+   * Lossy builds (`--time-resolution-us`): every stored CPU cycle is a
+   * multiple of this (at least 2). Absent when cycles are exact.
+   */
+  cycle_quantum?: number;
+  /**
+   * Lossy builds (`--min-scope-us`): CPU scopes shorter than `min_cycles`
+   * were not stored; scope results report them as elided.
+   */
+  scope_elision?: { min_cycles: number; elided_scope_count: number };
   begin_count: number;
   completed_scope_count: number;
   dashboard_interval_count: number;
@@ -186,6 +196,10 @@ export type ScopeMatch = {
   names: string[];
   trace_instance_count: number;
   specs_with_instance_rows: number;
+  /** Lossy builds: instances too short to store, not in `trace_instance_count`. */
+  elided_instance_count?: number;
+  /** Their total duration in exact cycles. */
+  elided_duration_cycles?: number;
 };
 export type ScopeInstance = {
   thread_id: number;
