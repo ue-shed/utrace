@@ -92,6 +92,7 @@ export function indexProvider(handle: IndexHandle): TimingDataProvider {
     query.start_cycle != null && query.end_cycle != null
       ? { start_cycle: query.start_cycle, end_cycle: query.end_cycle }
       : {};
+  const hasScopes = handle.manifest.sections.some((section) => section.kind === "scope_directory");
   return {
     kind: "index",
     key,
@@ -108,21 +109,25 @@ export function indexProvider(handle: IndexHandle): TimingDataProvider {
       const answer = await handle.request({ kind: "gpu_frame", frame_number: frameNumber, limit }, options);
       return { ...envelope, timeline: answer.data };
     },
-    scopes: {
-      async instances(query, options) {
-        const answer = await handle.request(
-          { kind: "instances", scope: query.scope, thread: query.thread, limit: query.limit, ...rangeFields(query) },
-          options,
-        );
-        return answer.data;
-      },
-      async butterfly(query, options) {
-        const answer = await handle.request(
-          { kind: "butterfly", scope: query.scope, thread: query.thread, limit: query.limit, ...rangeFields(query) },
-          options,
-        );
-        return answer.data;
-      },
-    },
+    ...(hasScopes
+      ? {
+          scopes: {
+            async instances(query, options) {
+              const answer = await handle.request(
+                { kind: "instances", scope: query.scope, thread: query.thread, limit: query.limit, ...rangeFields(query) },
+                options,
+              );
+              return answer.data;
+            },
+            async butterfly(query, options) {
+              const answer = await handle.request(
+                { kind: "butterfly", scope: query.scope, thread: query.thread, limit: query.limit, ...rangeFields(query) },
+                options,
+              );
+              return answer.data;
+            },
+          },
+        }
+      : {}),
   };
 }

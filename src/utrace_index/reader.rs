@@ -525,18 +525,36 @@ impl<S: RangeSource> TraceIndex<S> {
             let pages = entries.get(self.thread_pages(thread)).ok_or_else(|| {
                 IndexError::malformed("PageDirectory", "thread pages are outside the directory")
             })?;
-            let page_begins = pages
-                .iter()
-                .try_fold(0_u64, |sum, page| {
-                    sum.checked_add(u64::from(page.begin_count))
-                })
-                .ok_or_else(|| {
+            let mut page_begins = 0_u64;
+            let mut running_depth = 0_u64;
+            for page in pages {
+                if u64::from(page.stack_depth) != running_depth {
+                    return Err(IndexError::malformed(
+                        "PageDirectory",
+                        "page stack depth disagrees with preceding pages",
+                    ));
+                }
+                let begins = u64::from(page.begin_count);
+                let closes = u64::from(page.entry_count - page.begin_count);
+                page_begins = page_begins.checked_add(begins).ok_or_else(|| {
                     IndexError::malformed("PageDirectory", "thread begin count overflows")
                 })?;
-            if page_begins != thread.begin_count {
+                running_depth = running_depth
+                    .checked_add(begins)
+                    .and_then(|depth| depth.checked_sub(closes))
+                    .ok_or_else(|| {
+                        IndexError::malformed(
+                            "PageDirectory",
+                            "page closes exceed open stack depth",
+                        )
+                    })?;
+            }
+            if page_begins != thread.begin_count
+                || running_depth != thread.begin_count - thread.completed_scope_count
+            {
                 return Err(IndexError::malformed(
                     "PageDirectory",
-                    "thread begin count disagrees with its pages",
+                    "thread counts disagree with its pages",
                 ));
             }
         }

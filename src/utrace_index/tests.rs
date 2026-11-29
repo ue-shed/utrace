@@ -246,8 +246,8 @@ fn explicit_windows_prune_catalogs_and_keep_balanced_queries() {
     let mut builder = GpuTimelineIndexBuilder::new(1_000_000).capturing_all(true);
     for (name, start, frame, spec_id) in [
         ("drop", 30_000, Some(8), Some(5)),
-        ("timestamp overlap", 15, None, Some(4)),
-        ("frame overlap", 100_000, Some(7), None),
+        ("timestamp overlap", 15, Some(7), Some(4)),
+        ("same gpu frame", 100_000, Some(7), None),
     ] {
         builder.record(
             GpuTimelineIntervalView {
@@ -357,9 +357,9 @@ fn explicit_windows_prune_catalogs_and_keep_balanced_queries() {
             .iter()
             .map(|row| row.name.as_str())
             .collect::<Vec<_>>(),
-        ["timestamp overlap", "frame overlap"]
+        ["timestamp overlap", "same gpu frame"]
     );
-    assert_eq!(windowed.gpu_frame(7, 10).unwrap().interval_count, 1);
+    assert_eq!(windowed.gpu_frame(7, 10).unwrap().interval_count, 2);
     assert_eq!(windowed.gpu_frame(8, 10).unwrap().interval_count, 0);
     assert_eq!(windowed.frames().unwrap(), full.frames().unwrap());
     assert_eq!(
@@ -2313,5 +2313,186 @@ fn gpu_frame_keeps_backward_timestamp_breadcrumbs() {
             .intervals
             .iter()
             .any(|row| row.name == "BackwardCrumb" && row.start_timestamp == back_start)
+    );
+}
+
+#[test]
+fn gap_splitting_amortizes_deep_nested_stacks() {
+    let depth = 500_u64;
+    let mut events = Vec::with_capacity((depth * 2) as usize);
+    for i in 0..depth {
+        events.push((2, 10 + i, Some(CpuTimerRef::Spec(1))));
+    }
+    // Close each scope with a huge gap (> 1.5s at 1000 Hz = 1500 cycles).
+    for i in 0..depth {
+        events.push((2, 10_000 + i * 5_000, None));
+    }
+    let timeline = index_from_events(&[(1, "nested")], &events, b"deep-gap");
+    let bytes = write(&timeline, Codec::Deflate);
+    let index = open(&bytes);
+    let dir = index.directory().unwrap();
+    let total_checkpoint_entries: u64 = dir.iter().map(|page| u64::from(page.stack_depth)).sum();
+    // Amortized checkpoint cost must stay linear in total entries, not O(depth^2).
+    assert!(
+        total_checkpoint_entries <= depth * 2,
+        "checkpoint entries {total_checkpoint_entries} grew quadratically across {} pages",
+        dir.len()
+    );
+}
+
+#[test]
+fn windowed_gpu_filter_keeps_unrelated_clock_and_uses_reader_overlap_for_backward_crumbs() {
+    // 1) Unrelated GPU clock (timestamps 10..20 while CPU is 10_000..20_000): keep GPU rows.
+    let timeline = index_from_events(
+        &[(1, "work")],
+        &[(2, 10_000, Some(CpuTimerRef::Spec(1))), (2, 20_000, None)],
+        b"unrelated-gpu-clock",
+    );
+    let mut unrelated_gpu = GpuTimelineIndexBuilder::new(1_000).capturing_all(true);
+    if unrelated_gpu.note(Some(500), 10, 20) == SinkAppetite::WantsRecord {
+        unrelated_gpu.record(
+            GpuTimelineIntervalView {
+                queue_id: 0,
+                kind: GpuTimelineIntervalKind::Work,
+                spec_id: Some(1),
+                name: "UnrelatedClockWork",
+                start_timestamp: 10,
+                end_timestamp: 20,
+                duration: 10,
+            },
+            Some(500),
+        );
+    }
+    let unrelated_gpu = unrelated_gpu.finish();
+    let opts = BuildOptions {
+        windows: WindowSelection::Explicit(vec![CycleRange::new(12_000, 14_000)]),
+        ..BuildOptions::default()
+    };
+    let bytes = write_with(&timeline, opts, Some(&unrelated_gpu));
+    let index = open(&bytes);
+    assert_eq!(index.gpu_frame(500, 10).unwrap().interval_count, 1);
+
+    // 2) CPU-calibrated GPU clock with a backward breadcrumb (start=200, end=100)
+    //    against window [150, 160): reader overlap treats it as [200, 200), so it is excluded.
+    let timeline2 = index_from_events(
+        &[(1, "work")],
+        &[(2, 50, Some(CpuTimerRef::Spec(1))), (2, 300, None)],
+        b"calibrated-gpu-backward",
+    );
+    let mut calibrated_gpu = GpuTimelineIndexBuilder::new(1_000).capturing_all(true);
+    for (start, end, name) in [(152, 158, "InWindow"), (200, 100, "BackwardOutside")] {
+        if calibrated_gpu.note(None, start, end) == SinkAppetite::WantsRecord {
+            calibrated_gpu.record(
+                GpuTimelineIntervalView {
+                    queue_id: 0,
+                    kind: GpuTimelineIntervalKind::Breadcrumb,
+                    spec_id: Some(1),
+                    name,
+                    start_timestamp: start,
+                    end_timestamp: end,
+                    duration: end.saturating_sub(start),
+                },
+                None,
+            );
+        }
+    }
+    let calibrated_gpu = calibrated_gpu.finish();
+    let opts2 = BuildOptions {
+        windows: WindowSelection::Explicit(vec![CycleRange::new(150, 160)]),
+        ..BuildOptions::default()
+    };
+    let bytes2 = write_with(&timeline2, opts2, Some(&calibrated_gpu));
+    let index2 = open(&bytes2);
+    let gpu_all = index2
+        .gpu_intervals(&GpuQuery {
+            range: None,
+            queue_id: None,
+            limit: 100,
+        })
+        .unwrap();
+    assert_eq!(gpu_all.interval_count, 1);
+    assert_eq!(gpu_all.intervals[0].name, "InWindow");
+}
+
+#[test]
+fn directory_rejects_inconsistent_stack_depth() {
+    let timeline = long_scope_timeline();
+    // Build raw so we can tamper with PageDirectory directly and recompute its checksum.
+    let mut bytes = write(&timeline, Codec::Raw);
+    let index = open(&bytes);
+    let manifest = index.manifest().clone();
+    let dir_section = manifest.section(SectionKind::PageDirectory).unwrap();
+    let dir_entries = index.directory().unwrap();
+    // Find a page whose stack_depth > 0 and corrupt it to 0.
+    let target = dir_entries
+        .iter()
+        .position(|entry| entry.stack_depth > 0)
+        .expect("long_scope_timeline has an open scope across page boundary");
+    let offset = dir_section.offset as usize + target * 56 + 48;
+    bytes[offset..offset + 4].copy_from_slice(&0_u32.to_le_bytes());
+    let new_sum = super::format::checksum(
+        &bytes[dir_section.offset as usize..(dir_section.offset + dir_section.stored_len) as usize],
+    );
+    // Rewrite manifest with updated PageDirectory section checksum.
+    let mut updated = manifest;
+    updated
+        .sections
+        .iter_mut()
+        .find(|s| s.kind == SectionKind::PageDirectory)
+        .unwrap()
+        .checksum = new_sum;
+    let trailer =
+        super::format::decode_trailer(&bytes[bytes.len() - 32..], bytes.len() as u64).unwrap();
+    let manifest_region = super::format::encode_manifest_region(&updated);
+    let manifest_offset = trailer.manifest_offset as usize;
+    bytes.truncate(manifest_offset);
+    bytes.extend_from_slice(&manifest_region);
+    bytes.extend_from_slice(&super::format::encode_trailer(
+        manifest_offset as u64,
+        manifest_region.len(),
+    ));
+    let tampered = open(&bytes);
+    assert!(matches!(
+        tampered.directory(),
+        Err(IndexError::Malformed { .. })
+    ));
+}
+
+#[test]
+fn verify_trace_handles_windowed_and_no_scopes_builds() {
+    let dir = temp_dir("verify-windowed-no-scopes");
+    let trace_path = dir.join("synthetic.utrace");
+    std::fs::write(&trace_path, synthetic_run_trace()).unwrap();
+    let full = build_index(
+        &trace_path,
+        &dir.join("full.utidx"),
+        BuildOptions::default(),
+    )
+    .unwrap();
+    assert!(full.frame_count >= 10);
+    let opened = TraceIndex::open(FileSource::open(&dir.join("full.utidx")).unwrap()).unwrap();
+    let frames = opened.frames().unwrap();
+    let w = CycleRange::new(frames[10].begin_cycle, frames[12].end_cycle);
+
+    let report = super::verify::verify_trace(
+        &trace_path,
+        &super::verify::VerifyOptions {
+            build: Some(BuildOptions {
+                windows: WindowSelection::Explicit(vec![w]),
+                embed_scopes: false,
+                ..BuildOptions::default()
+            }),
+            scopes: vec!["Outer".to_owned()],
+            max_frames: Some(5),
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(report.passed, "{report:#?}");
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.name.contains("skipped (--no-scopes)"))
     );
 }

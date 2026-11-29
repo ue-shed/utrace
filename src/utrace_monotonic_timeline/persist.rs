@@ -173,10 +173,15 @@ pub(crate) fn prepare_pages<'a>(
                             .get(next)
                             .is_some_and(|window| window.start_cycle <= cycle),
                     );
-                if previous.is_some_and(|(last_cycle, last_region)| {
+                let should_split = previous.is_some_and(|(last_cycle, last_region)| {
                     last_region != region
                         || gap.is_some_and(|gap| cycle.saturating_sub(last_cycle) >= gap)
-                }) {
+                });
+                if should_split
+                    && current
+                        .as_ref()
+                        .is_some_and(|page| page.entry_count() >= stack.len())
+                {
                     finish_page(&mut current, &mut result);
                 }
                 previous = Some((cycle, region));

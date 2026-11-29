@@ -104,10 +104,19 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
 
     let manifest = index.manifest();
     let dashboard_intervals = decoded.dashboard.cpu.batches.intervals;
+    let windowed = !manifest.kept_windows.is_empty();
     checks.record(
-        "total interval count = dashboard cpu.batches.intervals",
+        if windowed {
+            "windowed interval count <= dashboard cpu.batches.intervals"
+        } else {
+            "total interval count = dashboard cpu.batches.intervals"
+        },
         1,
-        u64::from(manifest.completed_scope_count != dashboard_intervals),
+        u64::from(if windowed {
+            manifest.completed_scope_count > dashboard_intervals
+        } else {
+            manifest.completed_scope_count != dashboard_intervals
+        }),
         format!(
             "index {} completed of {} begun; dashboard {}",
             manifest.completed_scope_count, manifest.begin_count, dashboard_intervals
@@ -115,10 +124,22 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
     );
 
     let longest = exhaustive_walk(&decoded, &index, &raw_index, &mut checks)?;
-    let ranges = special_ranges(&decoded, longest);
+    let ranges = if windowed {
+        windowed_ranges(&manifest.kept_windows)
+    } else {
+        special_ranges(&decoded, longest)
+    };
     range_queries(&decoded, &index, &ranges, options, &mut checks)?;
     overviews(&decoded, &index, &ranges, &mut checks)?;
-    scope_queries(path, &decoded, &index, &ranges, options, &mut checks)?;
+    scope_queries(
+        path,
+        &decoded,
+        &index,
+        &raw_index,
+        &ranges,
+        options,
+        &mut checks,
+    )?;
     gpu_checks(&decoded, &index, &mut checks)?;
     embedded_sections(path, &decoded, &index, build, &mut checks)?;
     session_checks(&bytes, &index, &ranges, options, &mut checks)?;
@@ -159,11 +180,15 @@ fn exhaustive_walk(
     raw_index: &MemoryIndex<'_>,
     checks: &mut Checks,
 ) -> Result<(u64, u64), IndexError> {
+    let kept_windows = &index.manifest().kept_windows;
     let mut memory = FxHashMap::<u16, StreamHash>::default();
     let mut longest = (0_u64, 0_u64);
     for_each_interval_in_memory(
         &decoded.timeline,
         |thread, timer, begin, end, terminated| {
+            if !kept_windows.is_empty() && !CycleRange::any_overlap(kept_windows, begin, end) {
+                return;
+            }
             memory
                 .entry(thread)
                 .or_default()
@@ -228,6 +253,24 @@ struct Ranges {
     named: Vec<(&'static str, CycleRange)>,
     ten_seconds: Option<CycleRange>,
     sliding: Vec<CycleRange>,
+}
+
+fn windowed_ranges(windows: &[CycleRange]) -> Ranges {
+    let first = windows
+        .first()
+        .copied()
+        .unwrap_or_else(|| CycleRange::new(0, 1));
+    Ranges {
+        whole: first,
+        frames: windows.to_vec(),
+        named: windows
+            .iter()
+            .copied()
+            .map(|w| ("kept window", w))
+            .collect(),
+        ten_seconds: windows.first().copied(),
+        sliding: Vec::new(),
+    }
 }
 
 fn special_ranges(decoded: &Decoded, longest: (u64, u64)) -> Ranges {
@@ -698,10 +741,74 @@ fn scope_queries(
     path: &Path,
     decoded: &Decoded,
     index: &MemoryIndex<'_>,
+    raw_index: &MemoryIndex<'_>,
     ranges: &Ranges,
     options: &VerifyOptions,
     checks: &mut Checks,
 ) -> Result<(), IndexError> {
+    if index
+        .manifest()
+        .section(SectionKind::ScopeDirectory)
+        .is_none()
+    {
+        let probe = options
+            .scopes
+            .first()
+            .cloned()
+            .map(ScopeSelector::Name)
+            .unwrap_or(ScopeSelector::SpecId(0));
+        let rejected = matches!(
+            index.instances(&InstanceQuery {
+                scope: probe,
+                range: None,
+                thread_id: None,
+                limit: 1,
+                max_ancestors: 0,
+            }),
+            Err(IndexError::NotFound(_))
+        );
+        checks.record(
+            "scope queries skipped (--no-scopes)",
+            1,
+            u64::from(!rejected),
+            "scope tables omitted by build option".into(),
+        );
+        return Ok(());
+    }
+    if !index.manifest().kept_windows.is_empty() {
+        let mut compared = 0_u64;
+        let mut mismatches = 0_u64;
+        if let Some(entry) = index.all_scope_entries()?.first() {
+            let query = InstanceQuery {
+                scope: ScopeSelector::SpecId(entry.spec_id),
+                range: Some(ranges.whole),
+                thread_id: None,
+                limit: 20,
+                max_ancestors: 16,
+            };
+            compared += 1;
+            if index.instances(&query)? != raw_index.instances(&query)? {
+                mismatches += 1;
+            }
+            let butterfly = ButterflyQuery {
+                scope: ScopeSelector::SpecId(entry.spec_id),
+                range: Some(ranges.whole),
+                thread_id: None,
+                limit: 100,
+            };
+            compared += 1;
+            if index.butterfly(&butterfly)? != raw_index.butterfly(&butterfly)? {
+                mismatches += 1;
+            }
+        }
+        checks.record(
+            "windowed scope queries (compressed vs raw index)",
+            compared,
+            mismatches,
+            format!("{} kept windows", index.manifest().kept_windows.len()),
+        );
+        return Ok(());
+    }
     let info = decoded.timeline.info();
     let catalog = index.catalog()?;
     // Scopes to check: the requested names, plus the least frequent scope
@@ -951,7 +1058,9 @@ fn gpu_checks(
             }
         }
     }
-    if index_frames.len() != memory.frame_numbers().count() {
+    if index.manifest().kept_windows.is_empty()
+        && index_frames.len() != memory.frame_numbers().count()
+    {
         mismatches += 1;
         first.push_str(" frame sets differ");
     }
@@ -961,6 +1070,9 @@ fn gpu_checks(
         mismatches,
         first,
     );
+    if !index.manifest().kept_windows.is_empty() {
+        return Ok(());
+    }
     // Range queries against a direct scan of every captured interval.
     let (_, captured) = memory.captured();
     let (low, high) = captured
@@ -1104,11 +1216,18 @@ fn embedded_sections(
         frame_mismatches,
         String::new(),
     );
+    let kept_windows = &index.manifest().kept_windows;
     let logs = index.logs(None, 10_000)?;
     let mut expected = decoded
         .annotations
         .log_messages
         .iter()
+        .filter(|(cycle, _, _)| {
+            kept_windows.is_empty()
+                || kept_windows
+                    .iter()
+                    .any(|window| *cycle >= window.start_cycle && *cycle < window.end_cycle)
+        })
         .map(|(cycle, _, message)| (*cycle, message.clone()))
         .collect::<Vec<_>>();
     expected.sort_by_key(|(cycle, _)| *cycle);
@@ -1196,20 +1315,26 @@ fn session_checks(
             ..CpuTimerStatsQuery::default()
         }));
     }
-    for name in &options.scopes {
-        requests.push(IndexRequest::Instances(InstanceQuery {
-            scope: ScopeSelector::Name(name.clone()),
-            range: ranges.ten_seconds,
-            thread_id: None,
-            limit: 20,
-            max_ancestors: 16,
-        }));
-        requests.push(IndexRequest::Butterfly(ButterflyQuery {
-            scope: ScopeSelector::Name(name.clone()),
-            range: None,
-            thread_id: None,
-            limit: 20,
-        }));
+    if index
+        .manifest()
+        .section(SectionKind::ScopeDirectory)
+        .is_some()
+    {
+        for name in &options.scopes {
+            requests.push(IndexRequest::Instances(InstanceQuery {
+                scope: ScopeSelector::Name(name.clone()),
+                range: ranges.ten_seconds,
+                thread_id: None,
+                limit: 20,
+                max_ancestors: 16,
+            }));
+            requests.push(IndexRequest::Butterfly(ButterflyQuery {
+                scope: ScopeSelector::Name(name.clone()),
+                range: None,
+                thread_id: None,
+                limit: 20,
+            }));
+        }
     }
     let mut session = IndexSession::new(bytes.len() as u64);
     let mut mismatches = 0;
