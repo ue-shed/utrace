@@ -14,7 +14,7 @@ use crate::utrace::{CpuTimelineInterval, CpuTimelineQuery, CpuTimelineQueryResul
 use crate::utrace_timeline::{CpuTimelineIndexInfo, SourceIdentity, TimelineIndexError};
 use crate::utrace_timer_stats::{
     CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow, MAX_AGGREGATED_TIMER_IDENTITIES,
-    MAX_TIMER_STATS_ROWS, TimerCorrections, TimerStatsAccumulator, round_estimate,
+    MAX_TIMER_STATS_ROWS, TimerCorrections, TimerStatsAccumulator, round_estimate, rounded_share,
 };
 
 pub(crate) mod persist;
@@ -459,7 +459,6 @@ impl<P: Borrow<Page>> TimelineView<'_, P> {
                 let Some(timers) = rows.get_mut(spec) else {
                     continue;
                 };
-                let mut remaining = round_estimate(*hidden);
                 timers.sort_unstable_by_key(|timer| {
                     (
                         std::cmp::Reverse(aggregates[timer].clipped_self_cycles),
@@ -468,21 +467,27 @@ impl<P: Borrow<Page>> TimelineView<'_, P> {
                 });
                 let total = timers
                     .iter()
-                    .map(|timer| aggregates[timer].clipped_self_cycles)
-                    .fold(0_u64, u64::saturating_add);
-                for (position, timer) in timers.iter().enumerate() {
+                    .map(|timer| u128::from(aggregates[timer].clipped_self_cycles))
+                    .sum::<u128>();
+                if total == 0 {
+                    continue;
+                }
+                // Take the whole correction, up to the self time there is, in
+                // proportion to each row's self time. Rounding the running
+                // sum keeps the shares summing to the correction exactly,
+                // and no share exceeds its row's self time.
+                let correction = u128::from(round_estimate(*hidden)).min(total);
+                let mut before = 0_u128;
+                let mut taken = 0_u128;
+                for timer in timers.iter() {
                     let accumulator = aggregates.get_mut(timer).expect("row exists");
-                    let share = if position + 1 == timers.len() || total == 0 {
-                        remaining
-                    } else {
-                        round_estimate(
-                            remaining as f64 * accumulator.clipped_self_cycles as f64
-                                / total as f64,
-                        )
-                    };
-                    let taken = share.min(accumulator.clipped_self_cycles).min(remaining);
-                    accumulator.clipped_self_cycles -= taken;
-                    remaining -= taken;
+                    before += u128::from(accumulator.clipped_self_cycles);
+                    let through = rounded_share(correction, before, total);
+                    let share = u64::try_from(through - taken)
+                        .unwrap_or(u64::MAX)
+                        .min(accumulator.clipped_self_cycles);
+                    accumulator.clipped_self_cycles -= share;
+                    taken = through;
                 }
             }
         }

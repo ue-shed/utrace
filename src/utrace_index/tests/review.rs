@@ -352,3 +352,88 @@ fn sub_range_errors_cover_timers_on_either_side() {
     // Count: |2-3| + |1-0| + |0-4|; inclusive: 4 + 5 + 40; self: 1 + 5 + 30.
     assert_eq!(errors, [[6, 3], [49, 25], [36, 15]]);
 }
+
+/// Thread 9: the self time hidden by dropped children is taken off every
+/// identity of the enclosing spec in full. Three metadata identities of
+/// `Meta` each hold a kept `Long [b, b+10)` and a dropped `Short [b+10, b+14)`,
+/// so each stores 4 cycles of self time that the exact timeline does not have.
+#[test]
+fn self_time_corrections_are_conserved_across_identities() {
+    use CpuTimerRef::{Metadata, Spec};
+    let mut events = Vec::new();
+    for (index, metadata) in [9, 10, 11].into_iter().enumerate() {
+        let base = 100 * index as u64;
+        events.extend([
+            (2_u16, base, Some(Metadata(metadata))),
+            (2, base, Some(Spec(2))),
+            (2, base + 10, None),
+            (2, base + 10, Some(Spec(3))),
+            (2, base + 14, None),
+            (2, base + 14, None),
+        ]);
+    }
+    let timeline = index_from_events_with_metadata(
+        &[(1, "Meta"), (2, "Long"), (3, "Short")],
+        &[
+            (9, 1, Some("Meta 9")),
+            (10, 1, Some("Meta 10")),
+            (11, 1, Some("Meta 11")),
+        ],
+        &events,
+        b"three-identities",
+    );
+    let bytes = write_with(
+        &timeline,
+        BuildOptions {
+            detail: min_scope(5_000_000),
+            ..BuildOptions::default()
+        },
+        None,
+    );
+    let index = open(&bytes);
+    for group_by in [TimerGrouping::Identity, TimerGrouping::Timer] {
+        let query = CpuTimerStatsQuery {
+            group_by,
+            start_cycle: Some(0),
+            end_cycle: Some(1_000),
+            limit: Some(100),
+            ..CpuTimerStatsQuery::default()
+        };
+        let exact = timeline.aggregate_timers(&query).unwrap();
+        let corrected = index.timer_stats(&query).unwrap();
+        assert_eq!(rows(&corrected), rows(&exact), "{group_by:?}");
+    }
+}
+
+/// Timer rows by identity, which names alone do not tell apart.
+fn rows(result: &CpuTimerStatsResult) -> BTreeMap<(u32, Option<u32>), (u64, u64, u64, u64)> {
+    result
+        .timers
+        .iter()
+        .map(|row| {
+            (
+                (row.spec_id, row.metadata_id),
+                (
+                    row.overlap_count,
+                    row.begin_count,
+                    row.clipped_inclusive_cycles,
+                    row.clipped_self_cycles,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The proportional share used by the correction rounds half up, never
+/// exceeds the part, and survives products beyond `u128`.
+#[test]
+fn rounded_shares_stay_within_the_part() {
+    use crate::utrace_timer_stats::rounded_share;
+    assert_eq!(rounded_share(12, 4, 12), 4);
+    assert_eq!(rounded_share(12, 8, 12), 8);
+    assert_eq!(rounded_share(5, 1, 2), 3);
+    assert_eq!(rounded_share(10, 0, 7), 0);
+    let huge = u128::MAX / 3;
+    assert_eq!(rounded_share(huge, huge, huge), huge);
+    assert!(rounded_share(huge, huge / 2, huge) <= huge);
+}

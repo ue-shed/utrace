@@ -96,6 +96,24 @@ impl TimerCorrections {
     }
 }
 
+/// `part * numerator / denominator` rounded half up, for `numerator <=
+/// denominator`. Falls back to floating point when the exact product
+/// overflows, which file-provided cycles could make it do. The whole part
+/// is exact, so running shares always end at `part`.
+pub(crate) fn rounded_share(part: u128, numerator: u128, denominator: u128) -> u128 {
+    if numerator >= denominator {
+        return part;
+    }
+    part.checked_mul(numerator)
+        .and_then(|product| product.checked_mul(2))
+        .and_then(|product| product.checked_add(denominator))
+        .map_or_else(
+            || (part as f64 * (numerator as f64 / denominator as f64)).round() as u128,
+            |product| product / (2 * denominator),
+        )
+        .min(part)
+}
+
 /// `value` rounded to the nearest whole cycle or count.
 pub(crate) fn round_estimate(value: f64) -> u64 {
     if value.is_finite() && value > 0.0 {
