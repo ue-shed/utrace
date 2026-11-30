@@ -130,7 +130,9 @@ values round to one cycle of resolution or to a zero minimum.
   multiple of `x`. Page cycle columns then store deltas in units of `x`.
 
 They combine with each other and with windows (`--window`, `--auto-windows`)
-and `--no-scopes`. `uasset utrace index verify` accepts both flags and checks
+and `--no-scopes`. Windows choose scopes by their source cycles, before
+rounding, so a stored scope may lie just outside a window once rounded and a
+scope outside every window is never stored. `uasset utrace index verify` accepts both flags and checks
 a lossy index against the in-memory timeline after the same reduction, and,
 independently of that code, the stored intervals against the exact timeline
 filtered and rounded directly, every scope's elided totals against the

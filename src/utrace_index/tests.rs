@@ -2689,7 +2689,7 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
     );
     assert_eq!(all.intervals[1].rendered_name.as_deref(), Some("Meta 9"));
     // The same answers as the in-memory timeline after the same reduction.
-    let memory = timeline.reduced(manifest.reduction().unwrap());
+    let memory = timeline.reduced(manifest.reduction().unwrap(), &manifest.kept_windows);
     let query = CpuTimelineQuery {
         start_cycle: Some(0),
         end_cycle: Some(205),

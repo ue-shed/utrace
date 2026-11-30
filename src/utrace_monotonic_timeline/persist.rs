@@ -129,6 +129,16 @@ impl<'a> TimelineExport<'a> {
     }
 }
 
+/// Whether [`prepare_pages`] still decides which scopes the windows keep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WindowEntries {
+    /// Keep only scopes that overlap a window, and their ancestors.
+    Filter,
+    /// The pages hold only kept scopes already: [`reduce_pages`] chose them
+    /// on source cycles. Windows only place page splits.
+    Retained,
+}
+
 /// Repage one thread without merging across window edges or large idle jumps.
 /// A kept scope's original enter and leave stay in stream order, with a
 /// checkpoint of the retained live stack at every new page.
@@ -136,19 +146,22 @@ pub(crate) fn prepare_pages<'a>(
     pages: &'a [Page],
     factor: usize,
     windows: &[CycleRange],
+    entries: WindowEntries,
     cycle_frequency: Option<u64>,
 ) -> Vec<Cow<'a, Page>> {
     // Shorter idle periods are common on worker threads in full captures.
     let gap = cycle_frequency
         .filter(|&frequency| frequency > 0)
         .map(|frequency| frequency.saturating_add(frequency / 2));
-    let retained = (!windows.is_empty()).then(|| retained_entries(pages, windows));
+    let retained = (!windows.is_empty() && entries == WindowEntries::Filter)
+        .then(|| retained_entries(pages, windows));
     let mut result = Vec::new();
     let mut stack = Vec::new();
     let factor = factor.max(1);
     for (chunk_index, chunk) in pages.chunks(factor).enumerate() {
         if retained.is_none() {
             if let [page] = chunk
+                && windows.is_empty()
                 && gap.is_none_or(|gap| !has_gap(page, gap))
             {
                 result.push(Cow::Borrowed(page));
@@ -260,8 +273,11 @@ pub(crate) struct ReducedThread {
 /// Rebuild one thread's pages without the scopes `reduction` drops and with
 /// every kept cycle quantized. A scope is dropped iff it ended and lasted
 /// less than the minimum on its original cycles; both its entries go, so the
-/// remaining stream stays balanced. Stream order is unchanged; new pages
-/// follow the normal page-size rule with quantized stack checkpoints.
+/// remaining stream stays balanced. With kept windows, scopes that overlap
+/// no window on their original cycles go too (pass the result to
+/// [`prepare_pages`] with [`WindowEntries::Retained`]), so rounding never
+/// moves a scope into or out of a window. Stream order is unchanged; new
+/// pages follow the normal page-size rule with quantized stack checkpoints.
 pub(crate) fn reduce_pages(
     pages: &[Page],
     reduction: Reduction,
@@ -315,13 +331,17 @@ pub(crate) fn reduce_pages(
         .first()
         .map(|page| page.initial_stack.iter().map(quantize).collect::<Vec<_>>())
         .unwrap_or_default();
+    let retained = (!windows.is_empty()).then(|| retained_entries(pages, windows));
     let mut result: Vec<Page> = Vec::new();
     let mut begin_count = 0_u64;
     let mut completed_scope_count = 0_u64;
     for (index, page) in pages.iter().enumerate() {
         let dropped = dropped.as_ref().map(|flags| &flags[index]);
+        let retained = retained.as_ref().map(|flags| &flags[index]);
         page.for_each_entry(|entry, cycle, timer| {
-            if dropped.is_some_and(|bits| bits[entry / 64] & (1 << (entry % 64)) != 0) {
+            if dropped.is_some_and(|bits| bits[entry / 64] & (1 << (entry % 64)) != 0)
+                || retained.is_some_and(|bits| bits[entry / 64] & (1 << (entry % 64)) == 0)
+            {
                 return true;
             }
             let cycle = reduction.quantize(cycle);
@@ -521,16 +541,16 @@ pub(crate) fn elision_summaries<P: Borrow<Page>>(
 }
 
 impl CpuMonotonicTimelineIndex {
-    /// The same timeline after [`reduce_pages`] on every thread, for
-    /// comparing a lossy index with in-memory queries. `info` keeps
-    /// describing the source (as the index manifest does), except that its
-    /// begin cycle is quantized like every stored cycle; `stats` describe
-    /// what is kept.
-    pub(crate) fn reduced(&self, reduction: Reduction) -> Self {
+    /// The same timeline after [`reduce_pages`] on every thread with the
+    /// build's kept windows, for comparing a lossy index with in-memory
+    /// queries. `info` keeps describing the source (as the index manifest
+    /// does), except that its begin cycle is quantized like every stored
+    /// cycle; `stats` describe what is kept.
+    pub(crate) fn reduced(&self, reduction: Reduction, windows: &[CycleRange]) -> Self {
         let mut threads = FxHashMap::default();
         let mut begin_count = 0_u64;
         for (&thread_id, timeline) in &self.threads {
-            let reduced = reduce_pages(&timeline.pages, reduction, &[]);
+            let reduced = reduce_pages(&timeline.pages, reduction, windows);
             begin_count += reduced.begin_count;
             threads.insert(
                 thread_id,
@@ -1650,7 +1670,7 @@ mod tests {
             assert!(decode_page_body(&deep, 0, 0, EXACT).is_err());
         }
         // Merged pages hold the same entries.
-        let merged = prepare_pages(threads[0].pages, 2, &[], None);
+        let merged = prepare_pages(threads[0].pages, 2, &[], WindowEntries::Filter, None);
         assert_eq!(merged.len(), threads[0].pages.len().div_ceil(2));
         let original = threads[0]
             .pages
@@ -1765,7 +1785,7 @@ mod tests {
         );
         assert_eq!(all_entries(&filtered.pages)[1], (21, Some(Spec(4))));
 
-        let memory = index.reduced(reduction);
+        let memory = index.reduced(reduction, &[]);
         assert_eq!(memory.info().begin_cycle, Some(0));
         assert_eq!(memory.info().total_interval_count, 7);
         assert_eq!(memory.stats().begin_count, 3);
@@ -1799,10 +1819,16 @@ mod tests {
         factor: usize,
     ) -> (Vec<Cow<'static, Page>>, Vec<ElisionSummary>) {
         let reduced = reduce_pages(pages, reduction, windows);
-        let stored = prepare_pages(&reduced.pages, factor, windows, None)
-            .into_iter()
-            .map(|page| Cow::Owned(page.into_owned()))
-            .collect::<Vec<_>>();
+        let stored = prepare_pages(
+            &reduced.pages,
+            factor,
+            windows,
+            WindowEntries::Retained,
+            None,
+        )
+        .into_iter()
+        .map(|page| Cow::Owned(page.into_owned()))
+        .collect::<Vec<_>>();
         let summaries = elision_summaries(
             pages,
             reduced.dropped.as_deref().unwrap(),

@@ -241,3 +241,53 @@ fn gpu_verification_follows_the_window_selection() {
     assert!(mismatches(&full, &window) > 0);
     assert_eq!(mismatches(&full, &[]), 0);
 }
+
+/// Thread 6: window membership is decided on source cycles, then retained
+/// entries are stored at the requested resolution. In the `Work` fixture
+/// (1 MHz, calls `[100, 100100)`, `[100100, 200100)`, `[200100, 300100)`),
+/// the window `[150000, 190000)` holds only the second call; flooring to
+/// 125,000 cycles moves it out to `[0, 125000)` and the third call in to
+/// `[125000, 250000)`.
+#[test]
+fn windows_select_scopes_on_source_cycles_before_rounding() {
+    let dir = temp_dir("window-before-rounding");
+    let path = dir.join("comparison-work.utrace");
+    std::fs::write(&path, fixture_bytes(COMPARISON_WORK)).unwrap();
+    let build = BuildOptions {
+        windows: WindowSelection::Explicit(vec![CycleRange::new(150_000, 190_000)]),
+        detail: DetailReduction {
+            min_scope_ns: None,
+            time_resolution_ns: std::num::NonZeroU64::new(125_000_000),
+        },
+        ..BuildOptions::default()
+    };
+    let output = dir.join("windowed.utidx");
+    build_index(&path, &output, build.clone()).unwrap();
+    let index = TraceIndex::open(FileSource::open(&output).unwrap()).unwrap();
+    let instances = index
+        .instances(&InstanceQuery {
+            scope: ScopeSelector::Name("Work".into()),
+            range: None,
+            thread_id: None,
+            limit: 10,
+            max_ancestors: 0,
+        })
+        .unwrap();
+    let report = verify_trace(
+        &path,
+        &VerifyOptions {
+            scopes: vec!["Work".into()],
+            build: Some(build),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stored = instances
+        .instances
+        .iter()
+        .map(|instance| (instance.begin_cycle, instance.end_cycle))
+        .collect::<Vec<_>>();
+    assert_eq!(stored, [(0, 125_000)]);
+    assert!(report.passed, "{:#?}", report.checks);
+}

@@ -34,8 +34,8 @@ use crate::utrace_digest::{
 };
 use crate::utrace_monotonic_timeline::persist::{
     ElidedScopes, ElisionSummary, PAGE_FORMAT_VERSION, Reduction, Resolver, ScopeVisitor,
-    UNRESOLVED_SPEC, WalkFrame, elision_summaries, encode_page_body, for_each_page_timer,
-    page_facts, prepare_pages, reduce_pages, timer_tag, walk_thread,
+    UNRESOLVED_SPEC, WalkFrame, WindowEntries, elision_summaries, encode_page_body,
+    for_each_page_timer, page_facts, prepare_pages, reduce_pages, timer_tag, walk_thread,
 };
 use crate::utrace_monotonic_timeline::{CpuTimerRef, Page};
 pub(crate) use crate::utrace_monotonic_timeline::{
@@ -899,6 +899,12 @@ pub(crate) fn write_index<W: Write>(
             pages,
             options.page_merge,
             &kept_windows,
+            // Lossy builds chose the windows' scopes on source cycles.
+            if reduced.is_some() {
+                WindowEntries::Retained
+            } else {
+                WindowEntries::Filter
+            },
             info.cycle_frequency,
         )
     });

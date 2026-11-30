@@ -146,8 +146,10 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
     );
 
     // Range queries compare with the in-memory timeline after the build's
-    // reduction; the walk and elided checks do not use the reduction.
-    let reduced = reduction.map(|reduction| decoded.timeline.reduced(reduction));
+    // reduction and window selection; the walk and elided checks do not use
+    // the reduction.
+    let reduced =
+        reduction.map(|reduction| decoded.timeline.reduced(reduction, &manifest.kept_windows));
     let memory = reduced.as_ref().unwrap_or(&decoded.timeline);
     let longest = exhaustive_walk(&decoded, &index, &raw_index, &mut checks)?;
     elided_totals(&decoded, &index, &mut checks)?;
@@ -235,11 +237,12 @@ fn exhaustive_walk(
             if terminated && end.saturating_sub(begin) < min_cycles {
                 return;
             }
-            let begin = begin - begin % quantum;
-            let end = if terminated { end - end % quantum } else { end };
+            // Windows select scopes on source cycles, before rounding.
             if !kept_windows.is_empty() && !CycleRange::any_overlap(kept_windows, begin, end) {
                 return;
             }
+            let begin = begin - begin % quantum;
+            let end = if terminated { end - end % quantum } else { end };
             memory
                 .entry(thread)
                 .or_default()
