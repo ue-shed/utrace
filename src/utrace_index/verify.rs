@@ -363,8 +363,15 @@ fn elided_totals(
                 });
             detail.push_str(&format!("; first differing spec {differing:?}"));
         }
-        // Elided specs stay named and queryable, stored or not.
+        // Elided specs stay queryable, stored or not, and keep any name the
+        // source gives them; unnamed specs answer by number.
         let catalog = index.catalog()?;
+        let named = decoded
+            .timeline
+            .export()
+            .specs()
+            .map(|(id, _)| id)
+            .collect::<FxHashSet<_>>();
         let mut elided_specs = expected
             .iter()
             .filter(|(spec, _)| **spec != u32::MAX)
@@ -378,7 +385,7 @@ fn elided_totals(
                 limit: 1,
                 max_ancestors: 0,
             })?;
-            if !catalog.has_spec(spec)
+            if (named.contains(&spec) && !catalog.has_spec(spec))
                 || result.scope.elided_instance_count != elided.count
                 || result.scope.elided_duration_cycles != elided.total_cycles
             {

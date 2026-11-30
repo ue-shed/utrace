@@ -291,3 +291,51 @@ fn windows_select_scopes_on_source_cycles_before_rounding() {
     assert_eq!(stored, [(0, 125_000)]);
     assert!(report.passed, "{:#?}", report.checks);
 }
+
+/// Thread 7: elided totals of a spec the source never names are verified
+/// through the numeric query; only named specs must keep their name. The
+/// `Work` fixture registers its calls' spec 7 as spec 8 here.
+#[test]
+fn verify_accepts_elided_totals_of_unnamed_specs() {
+    let mut bytes = fixture_bytes(COMPARISON_WORK);
+    let registration = [7, 0, 0, 0, 1, 0xa1, 0, 0, b'W', b'o', b'r', b'k'];
+    let at = bytes
+        .windows(registration.len())
+        .position(|window| window == registration)
+        .expect("Work spec registration");
+    bytes[at] = 8;
+    let dir = temp_dir("unnamed-elided-spec");
+    let path = dir.join("unnamed-work.utrace");
+    std::fs::write(&path, &bytes).unwrap();
+    let build = BuildOptions {
+        detail: DetailReduction {
+            min_scope_ns: std::num::NonZeroU64::new(150_000_000),
+            time_resolution_ns: None,
+        },
+        ..BuildOptions::default()
+    };
+    let output = dir.join("lossy.utidx");
+    build_index(&path, &output, build.clone()).unwrap();
+    let index = TraceIndex::open(FileSource::open(&output).unwrap()).unwrap();
+    let unnamed = index
+        .instances(&InstanceQuery {
+            scope: ScopeSelector::SpecId(7),
+            range: None,
+            thread_id: None,
+            limit: 1,
+            max_ancestors: 0,
+        })
+        .unwrap();
+    let report = verify_trace(
+        &path,
+        &VerifyOptions {
+            build: Some(build),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(unnamed.scope.elided_instance_count, 3);
+    assert_eq!(unnamed.scope.elided_duration_cycles, 300_000);
+    assert!(report.passed, "{:#?}", report.checks);
+}
