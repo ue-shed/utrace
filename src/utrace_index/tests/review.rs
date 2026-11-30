@@ -242,6 +242,26 @@ fn gpu_verification_follows_the_window_selection() {
     assert_eq!(mismatches(&full, &[]), 0);
 }
 
+/// Follow-up to thread 5: a zero-length GPU interval at timestamp zero is
+/// stored, so an unbounded query lists it and the verifier's total count
+/// accepts the index.
+#[test]
+fn unbounded_gpu_queries_include_a_zero_length_interval_at_zero() {
+    let (timeline, frames) = two_frame_timeline();
+    let gpu = gpu_index(&[
+        (0, Some(0), 0, 0, "AtZero"),
+        (0, Some(0), 150, 170, "Frame0Work"),
+    ]);
+    let full = write_with(&timeline, BuildOptions::default(), Some(&gpu));
+    let index = open(&full);
+    assert_eq!(gpu_names(&index, None), ["AtZero", "Frame0Work"]);
+    let bounds = timeline.info().begin_cycle.zip(timeline.info().end_cycle);
+    let mut checks = super::super::verify::Checks::default();
+    super::super::verify::gpu_checks(&gpu, &frames, bounds, &[], &index, &mut checks).unwrap();
+    let mismatches = checks.0.iter().map(|check| check.mismatches).sum::<u64>();
+    assert_eq!(mismatches, 0, "{:#?}", checks.0);
+}
+
 /// Thread 6: window membership is decided on source cycles, then retained
 /// entries are stored at the requested resolution. In the `Work` fixture
 /// (1 MHz, calls `[100, 100100)`, `[100100, 200100)`, `[200100, 300100)`),

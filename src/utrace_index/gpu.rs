@@ -326,12 +326,18 @@ impl<S: RangeSource> TraceIndex<S> {
     /// earliest first.
     pub fn gpu_intervals(&self, query: &GpuQuery) -> Result<GpuRangeResult, IndexError> {
         let directory = self.gpu()?;
-        let range = query.range.unwrap_or(CycleRange::new(0, u64::MAX));
+        // Without a range every stored row counts, including a zero-length one
+        // at timestamp zero, which no half-open overlap test would accept.
+        let overlaps = |start: u64, end: u64| {
+            query
+                .range
+                .is_none_or(|range| start < range.end_cycle && end > range.start_cycle)
+        };
         let pages = directory
             .pages
             .iter()
             .filter(|page| query.queue_id.is_none_or(|queue| queue == page.queue_id))
-            .filter(|page| page.first_start < range.end_cycle && page.max_end > range.start_cycle)
+            .filter(|page| overlaps(page.first_start, page.max_end))
             .copied()
             .collect::<Vec<_>>();
         let mut queues = directory
@@ -343,7 +349,7 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut rows = self
             .gpu_records(&pages)?
             .into_iter()
-            .filter(|row| row.start < range.end_cycle && row.end.max(row.start) > range.start_cycle)
+            .filter(|row| overlaps(row.start, row.end.max(row.start)))
             .collect::<Vec<_>>();
         let interval_count = rows.len() as u64;
         rows.sort_by_key(|row| (row.start, row.end, row.queue_id, row.sequence));
