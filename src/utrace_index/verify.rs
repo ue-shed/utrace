@@ -504,7 +504,8 @@ fn kept_counts(reduced: &CpuMonotonicTimelineIndex, end_cycle: u64) -> KeptCount
 ///   quantization bound (zero without `--time-resolution-us`);
 /// - every summary's dropped count summed = the exact timeline's elided
 ///   scopes on threads that kept at least one page (the rest have no page
-///   to carry a summary), compared with the manifest's elided count;
+///   to carry a summary) and ending after the capture start, compared with
+///   the manifest's elided count;
 /// - sub-ranges: the error of corrected statistics against exact, measured
 ///   and reported, not checked (prorating has no useful bound).
 fn elision_summary_checks(
@@ -668,12 +669,17 @@ fn elision_summary_checks(
     let windows = &manifest.kept_windows;
     let mut expected = 0_u64;
     let mut pageless = 0_u64;
+    // Zero-length scopes at the start of every whole range: no range
+    // statistic counts them, so no summary carries them.
+    let mut at_start = 0_u64;
     for_each_interval_in_memory(exact, |thread_id, _, begin, end, terminated| {
         if terminated
             && end.saturating_sub(begin) < min_cycles
             && (windows.is_empty() || CycleRange::any_overlap(windows, begin, end))
         {
-            if with_pages.contains(&thread_id) {
+            if end <= whole.start_cycle {
+                at_start += 1;
+            } else if with_pages.contains(&thread_id) {
                 expected += 1;
             } else {
                 pageless += 1;
@@ -683,9 +689,12 @@ fn elision_summary_checks(
     checks.record(
         "elision summaries: dropped counts summed = exact elided scopes",
         1,
-        u64::from(summarized != expected || summarized + pageless != elision.elided_scope_count),
+        u64::from(
+            summarized != expected
+                || summarized + pageless + at_start != elision.elided_scope_count,
+        ),
         format!(
-            "{summarized} in summaries; exact {expected} on threads with pages + {pageless} on threads without; manifest elided {}",
+            "{summarized} in summaries; exact {expected} on threads with pages + {pageless} on threads without + {at_start} zero-length at the capture start; manifest elided {}",
             elision.elided_scope_count
         ),
     );

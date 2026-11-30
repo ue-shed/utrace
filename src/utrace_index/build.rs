@@ -939,6 +939,7 @@ pub(crate) fn write_index<W: Write>(
                     &thread_pages[index],
                     reduction,
                     &kept_windows,
+                    reduction.quantize(info.begin_cycle.unwrap_or(0)),
                     |timer| resolver.resolve(timer),
                 )
             })

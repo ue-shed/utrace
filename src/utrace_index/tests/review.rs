@@ -510,3 +510,118 @@ fn elision_summaries_stay_in_the_window_of_the_dropped_call() {
         assert_eq!(short(CycleRange::new(0, 130), thread_id), (1, 1));
     }
 }
+
+/// Thread 11: a dropped zero-length scope at the capture's first cycle is
+/// outside every whole-range timer query on the exact path, and so is it in
+/// the corrected counts of a lossy index. Thread 2 has `Tick [0, 0)` and
+/// `Tick [10, 20)`, inside `Root [0, 40)`; a resolution of 3 cycles is also
+/// tried, where the stored capture start rounds down to 0 anyway.
+#[test]
+fn zero_length_dropped_scope_at_the_capture_start_matches_exact_counts() {
+    use CpuTimerRef::Spec;
+    for (offset, quantum_ns) in [
+        (0, None),
+        (7, None),
+        (7, std::num::NonZeroU64::new(3_000_000)),
+    ] {
+        let timeline = index_from_events(
+            &[(1, "Root"), (2, "Tick")],
+            &[
+                (2, offset, Some(Spec(1))),
+                (2, offset, Some(Spec(2))),
+                (2, offset, None),
+                (2, offset + 10, Some(Spec(2))),
+                (2, offset + 12, None),
+                (2, offset + 40, None),
+            ],
+            b"zero-length-at-start",
+        );
+        let bytes = write_with(
+            &timeline,
+            BuildOptions {
+                detail: DetailReduction {
+                    min_scope_ns: std::num::NonZeroU64::new(5_000_000),
+                    time_resolution_ns: quantum_ns,
+                },
+                ..BuildOptions::default()
+            },
+            None,
+        );
+        let index = open(&bytes);
+        let whole = index.full_range();
+        for thread_id in [None, Some(2)] {
+            let query = CpuTimerStatsQuery {
+                group_by: TimerGrouping::Timer,
+                start_cycle: Some(whole.start_cycle),
+                end_cycle: Some(whole.end_cycle),
+                thread_id,
+                limit: Some(100),
+                ..CpuTimerStatsQuery::default()
+            };
+            let exact = timeline.aggregate_timers(&query).unwrap();
+            let corrected = index.timer_stats(&query).unwrap();
+            let counts = |result: &CpuTimerStatsResult| {
+                result
+                    .timers
+                    .iter()
+                    .map(|row| (row.name.clone(), row.overlap_count))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(
+                counts(&corrected),
+                counts(&exact),
+                "offset {offset} quantum {quantum_ns:?} {thread_id:?}"
+            );
+            assert_eq!(corrected.interval_count, exact.interval_count);
+        }
+        // The build still dropped both calls.
+        assert_eq!(
+            index.manifest().scope_elision.unwrap().elided_scope_count,
+            2
+        );
+    }
+}
+
+/// Thread 11 through `index verify`: a trace whose first event opens and
+/// closes a scope at the same cycle verifies with `--min-scope-us`.
+#[test]
+fn verify_accepts_a_zero_length_dropped_scope_at_the_capture_start() {
+    use crate::utrace_test_trace::{B, Batch, TraceBuilder};
+    const GAME: u16 = 2;
+    let mut trace = TraceBuilder::new();
+    trace.thread_name(GAME, "GameThread");
+    trace.batch(
+        GAME,
+        Batch::default()
+            .enter(B, 2)
+            .leave(B)
+            .enter(B, 1)
+            .enter(B + 10, 2)
+            .leave(B + 20)
+            .leave(B + 10_000),
+    );
+    let dir = temp_dir("zero-length-at-start");
+    let path = dir.join("zero-length.utrace");
+    std::fs::write(&path, trace.build()).unwrap();
+    let report = verify_trace(
+        &path,
+        &VerifyOptions {
+            build: Some(BuildOptions {
+                detail: min_scope(5_000),
+                ..BuildOptions::default()
+            }),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(report.passed, "{:#?}", report.checks);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.detail.contains("1 zero-length at the capture start")),
+        "{:#?}",
+        report.checks
+    );
+}

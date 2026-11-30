@@ -201,7 +201,9 @@ scopes on the thread are attributed to its page in a neighbouring window, so
 a range over that other window counts them (whole-capture and whole-thread
 totals are unaffected). A thread whose every scope was dropped keeps no
 page, so its dropped scopes appear only in the whole-capture scope totals
-(3 of 15.6 million on the Hex benchmark); `verify` reports how many.
+(3 of 15.6 million on the Hex benchmark); `verify` reports how many. So do
+dropped zero-length scopes at the capture's first (stored) cycle, which no
+range statistic counts, since every whole-capture range starts there.
 
 How queries use them:
 

@@ -430,13 +430,17 @@ impl ElisionSummary {
 /// in a gap after that page's end; scopes before the first page go to the
 /// first. Attribution uses only the final page spans, so it is the same for
 /// any page merge factor, gap split and window cut. A thread with no stored
-/// page keeps no summary.
+/// page keeps no summary. Dropped scopes ending at or before `range_start`,
+/// where every whole-capture range starts (zero-length scopes at the
+/// capture's first cycle), are left out: exact range statistics never count
+/// them there.
 pub(crate) fn elision_summaries<P: Borrow<Page>>(
     pages: &[Page],
     dropped: &[Vec<u64>],
     stored: &[P],
     reduction: Reduction,
     windows: &[CycleRange],
+    range_start: u64,
     resolve: impl Fn(CpuTimerRef) -> u32,
 ) -> Vec<ElisionSummary> {
     #[derive(Clone, Copy)]
@@ -502,8 +506,8 @@ pub(crate) fn elision_summaries<P: Borrow<Page>>(
                 return true;
             }
             let duration = cycle.saturating_sub(frame.begin);
-            let counted =
-                windows.is_empty() || CycleRange::any_overlap(windows, frame.begin, cycle);
+            let counted = cycle > range_start
+                && (windows.is_empty() || CycleRange::any_overlap(windows, frame.begin, cycle));
             let page = counted.then(|| attribute(frame.begin));
             if let Some(page) = page {
                 dropped_totals
@@ -1835,6 +1839,7 @@ mod tests {
             &stored,
             reduction,
             windows,
+            0,
             spec_of,
         );
         assert_eq!(summaries.len(), stored.len());
