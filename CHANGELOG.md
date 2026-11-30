@@ -14,17 +14,17 @@ reads, fetching only what a view needs.
 
 - **Index format version 3.** Indexes from 0.4.0 (version 2) and older are
   rebuilt next to a trace target and rejected when given explicitly.
-  - Blobs are compressed with pure-Rust DEFLATE by default; `index build
-    --codec deflate|lz4|none` picks another codec.
-  - CPU pages store unsigned cycle deltas from the page start and a per-page
-    timer palette.
-  - Scope instance rows are no longer duplicated per scope by default
-    (`--row-cap 0`): ranged `instances` and `callers` come from the pages.
-    Scope records are stored in compressed blocks of 256.
-  - GPU pages and frames are stored column by column.
-  - Every build keeps only the spec, metadata, log point and GPU name
-    catalog entries its pages and events use.
-  - CPU pages are split at gaps of 1.5 s or more.
+- Index blobs are compressed with pure-Rust DEFLATE by default; `index build
+  --codec deflate|lz4|none` picks another codec.
+- CPU pages store unsigned cycle deltas from the page start and a per-page
+  timer palette.
+- Scope instance rows are no longer duplicated per scope by default
+  (`--row-cap 0`): ranged `instances` and `callers` come from the pages.
+  Scope records are stored in compressed blocks of 256.
+- GPU pages and frames are stored column by column.
+- Every index build keeps only the spec, metadata, log point and GPU name
+  catalog entries its pages and events use.
+- CPU pages are split at gaps of 1.5 s or more.
 - Index reads are bounded: decoded pages, scope blocks and overview chunks
   share byte-budgeted caches, and batched reads have raw and decoded byte
   limits.
@@ -36,8 +36,9 @@ reads, fetching only what a view needs.
 - Windowed builds: `index build --window <start>:<end>` (repeatable) or
   `--auto-windows` (the digest's windows) keep full CPU and GPU detail only
   inside the windows, in one pass over the trace. Frames, the digest,
-  bookmarks, logs and the dashboard still cover the whole capture, and the
-  manifest lists `kept_windows`. `--no-scopes` leaves out the scope tables.
+  bookmarks and the dashboard still cover the whole capture; log messages
+  are kept only inside the windows, so log queries cover the kept windows.
+  The manifest lists `kept_windows`. `--no-scopes` leaves out the scope tables.
   GPU work is kept per queue: on a queue whose timestamps share the CPU
   clock, an interval is kept when it overlaps a window or a CPU frame that
   overlaps one, and GPU frames are kept whole; other queues keep everything.
@@ -48,7 +49,8 @@ reads, fetching only what a view needs.
   second stores CPU timestamps rounded down to multiples of `x`
   microseconds. Frames, the digest, dashboard, bookmarks, logs and GPU
   intervals stay exact; the manifest records `cycle_quantum` and
-  `scope_elision`. Exact builds are unchanged byte for byte. With windows,
+  `scope_elision`. Both flags are opt-in; builds without them keep every
+  scope at full resolution. With windows,
   scopes are chosen on their source cycles before rounding.
 - Lossy indexes built with `--min-scope-us` store a compact summary of the
   dropped scopes per CPU page (new `ElisionDirectory` section and
@@ -86,8 +88,8 @@ reads, fetching only what a view needs.
   that window's dropped scopes on the thread are summarized on its page in
   a neighbouring window, so a range over that other window counts them.
   Whole-capture and whole-thread totals are right.
-- Captures over 1 GiB, or long enough to wrap the 24-bit event serial, are
-  not decoded yet.
+- Captures over 1 GiB, or with 2^24 or more synced events (the 24-bit event
+  serial's range), are not decoded yet.
 
 ## 0.4.0 - 2026-11-29
 
