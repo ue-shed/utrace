@@ -795,8 +795,12 @@ impl<S: RangeSource> TraceIndex<S> {
             // ends after the range start. Listed pages inside the range cover
             // instances closing there; one still open at the range end is on
             // the initial stack of the first listed page after it, and later
-            // pages are fetched only while such an instance is open.
+            // pages are fetched only while such an instance is open. An
+            // instance still open when the thread's last page ends lasts
+            // through the capture end, so that page is kept even when its
+            // last event precedes the range.
             let mut selected = Vec::new();
+            let mut skipped_last = None;
             for ordinal in candidates
                 .iter()
                 .copied()
@@ -809,7 +813,15 @@ impl<S: RangeSource> TraceIndex<S> {
                 }
                 if page.end_cycle >= range_start {
                     selected.push(ordinal);
+                } else {
+                    skipped_last = Some(ordinal);
                 }
+            }
+            if let Some(last) = skipped_last
+                && last + 1 == thread_pages.end
+                && thread.begin_count != thread.completed_scope_count
+            {
+                selected.push(last);
             }
             plans.push((thread.thread_id, thread_pages, selected));
         }
