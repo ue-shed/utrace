@@ -437,3 +437,76 @@ fn rounded_shares_stay_within_the_part() {
     assert_eq!(rounded_share(huge, huge, huge), huge);
     assert!(rounded_share(huge, huge / 2, huge) <= huge);
 }
+
+/// Thread 10: a dropped call stays in the kept window that holds it, even
+/// when its thread stores pages only in another window. Thread 2 drops
+/// `Short [10, 11)` and keeps `Kept [110, 120)`; thread 3 keeps a page in
+/// the first window. Windows `[0, 20)` and `[100, 130)`.
+///
+/// Known limitation: summaries are per stored page, and thread 2 has no
+/// page in `[0, 20)`, so the call is summarized on its `[110, 120)` page.
+/// Fixing it needs a window field in the summary rows or anchor pages.
+#[test]
+#[ignore = "known limitation: a dropped call whose thread has no page in its window is summarized in a neighbouring window"]
+fn elision_summaries_stay_in_the_window_of_the_dropped_call() {
+    use CpuTimerRef::Spec;
+    let timeline = index_from_events(
+        &[(1, "Short"), (2, "Kept")],
+        &[
+            (2, 10, Some(Spec(1))),
+            (2, 11, None),
+            (2, 110, Some(Spec(2))),
+            (2, 120, None),
+            (3, 5, Some(Spec(2))),
+            (3, 15, None),
+        ],
+        b"window-attribution",
+    );
+    let bytes = write_with(
+        &timeline,
+        BuildOptions {
+            windows: WindowSelection::Explicit(vec![
+                CycleRange::new(0, 20),
+                CycleRange::new(100, 130),
+            ]),
+            detail: min_scope(5_000_000),
+            ..BuildOptions::default()
+        },
+        None,
+    );
+    let index = open(&bytes);
+    let short = |range: CycleRange, thread_id: Option<u16>| {
+        let query = CpuTimerStatsQuery {
+            group_by: TimerGrouping::Timer,
+            start_cycle: Some(range.start_cycle),
+            end_cycle: Some(range.end_cycle),
+            thread_id,
+            limit: Some(100),
+            ..CpuTimerStatsQuery::default()
+        };
+        let timers = index
+            .timer_stats(&query)
+            .unwrap()
+            .timers
+            .iter()
+            .find(|row| row.name == "Short")
+            .map_or(0, |row| row.overlap_count);
+        let instances = index
+            .instances(&InstanceQuery {
+                scope: ScopeSelector::Name("Short".into()),
+                range: Some(range),
+                thread_id,
+                limit: 10,
+                max_ancestors: 0,
+            })
+            .unwrap()
+            .scope
+            .elided_instance_count;
+        (timers, instances)
+    };
+    for thread_id in [None, Some(2)] {
+        assert_eq!(short(CycleRange::new(100, 130), thread_id), (0, 0));
+        assert_eq!(short(CycleRange::new(0, 20), thread_id), (1, 1));
+        assert_eq!(short(CycleRange::new(0, 130), thread_id), (1, 1));
+    }
+}

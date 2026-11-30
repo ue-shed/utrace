@@ -195,10 +195,13 @@ thread beginning at or before it, or, when it falls in a gap after that
 page's end (a window or idle-gap cut), to the next page. The attribution
 runs after paging, so summaries align one-to-one with the stored pages for
 any `--page-merge`, gap split or window. With kept windows only dropped
-scopes overlapping a window are summarized, as for the elided totals. A
-thread whose every scope was dropped keeps no page, so its dropped scopes
-appear only in the whole-capture scope totals (3 of 15.6 million on the
-Hex benchmark); `verify` reports how many.
+scopes overlapping a window are summarized, as for the elided totals. Known
+limitation: when a thread stores no page in a window, that window's dropped
+scopes on the thread are attributed to its page in a neighbouring window, so
+a range over that other window counts them (whole-capture and whole-thread
+totals are unaffected). A thread whose every scope was dropped keeps no
+page, so its dropped scopes appear only in the whole-capture scope totals
+(3 of 15.6 million on the Hex benchmark); `verify` reports how many.
 
 How queries use them:
 
