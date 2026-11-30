@@ -405,8 +405,11 @@ fn self_time_corrections_are_conserved_across_identities() {
     }
 }
 
+/// `(spec, metadata)` to `(overlap count, begin count, inclusive, self)`.
+type IdentityRows = BTreeMap<(u32, Option<u32>), (u64, u64, u64, u64)>;
+
 /// Timer rows by identity, which names alone do not tell apart.
-fn rows(result: &CpuTimerStatsResult) -> BTreeMap<(u32, Option<u32>), (u64, u64, u64, u64)> {
+fn rows(result: &CpuTimerStatsResult) -> IdentityRows {
     result
         .timers
         .iter()
