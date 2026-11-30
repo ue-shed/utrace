@@ -418,6 +418,26 @@ fn timer_totals(result: &CpuTimerStatsResult) -> FxHashMap<u32, (u64, u64, u64)>
     totals
 }
 
+/// Add `|exact - estimate|` and the exact value per column (count, inclusive,
+/// self) for every timer in either result, with zero for a missing row.
+pub(super) fn add_timer_errors(
+    exact: &FxHashMap<u32, (u64, u64, u64)>,
+    estimate: &FxHashMap<u32, (u64, u64, u64)>,
+    errors: &mut [[u64; 2]; 3],
+) {
+    let only_estimated = estimate.keys().filter(|spec| !exact.contains_key(spec));
+    for spec in exact.keys().chain(only_estimated) {
+        let exact_row = exact.get(spec).copied().unwrap_or_default();
+        let estimate_row = estimate.get(spec).copied().unwrap_or_default();
+        let exact_values = [exact_row.0, exact_row.1, exact_row.2];
+        let estimate_values = [estimate_row.0, estimate_row.1, estimate_row.2];
+        for column in 0..3 {
+            errors[column][0] += exact_values[column].abs_diff(estimate_values[column]);
+            errors[column][1] += exact_values[column];
+        }
+    }
+}
+
 /// Kept scopes per `(thread, spec)` of the reduced timeline, and kept scopes
 /// whose kept parent has that spec: the bound on timestamp quantization
 /// error is one quantum per kept instance for inclusive time, plus one per
@@ -698,23 +718,14 @@ fn elision_summary_checks(
             let actual = timer_totals(&index.timer_stats(&query)?);
             let stored = timer_totals(&index.stored_timer_stats(&query)?);
             compared += 1;
-            let mut range_self = [0_u64; 2];
-            for (spec, exact_row) in &expected {
-                let actual_row = actual.get(spec).copied().unwrap_or_default();
-                let stored_row = stored.get(spec).copied().unwrap_or_default();
-                let exact_values = [exact_row.0, exact_row.1, exact_row.2];
-                let actual_values = [actual_row.0, actual_row.1, actual_row.2];
-                let stored_values = [stored_row.0, stored_row.1, stored_row.2];
-                for column in 0..3 {
-                    errors[column][0] += exact_values[column].abs_diff(actual_values[column]);
-                    errors[column][1] += exact_values[column];
-                    stored_errors[column][0] +=
-                        exact_values[column].abs_diff(stored_values[column]);
-                    stored_errors[column][1] += exact_values[column];
-                }
-                range_self[0] += exact_row.2.abs_diff(actual_row.2);
-                range_self[1] += exact_row.2;
+            let mut range_errors = [[0_u64; 2]; 3];
+            add_timer_errors(&expected, &actual, &mut range_errors);
+            add_timer_errors(&expected, &stored, &mut stored_errors);
+            for (sum, range) in errors.iter_mut().zip(range_errors) {
+                sum[0] += range[0];
+                sum[1] += range[1];
             }
+            let range_self = range_errors[2];
             let share = range_self[0] as f64 / range_self[1].max(1) as f64;
             if share > worst.0 {
                 worst = (share, format!("{range:?} thread {thread_id:?}"));

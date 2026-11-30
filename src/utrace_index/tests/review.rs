@@ -339,3 +339,16 @@ fn verify_accepts_elided_totals_of_unnamed_specs() {
     assert_eq!(unnamed.scope.elided_duration_cycles, 300_000);
     assert!(report.passed, "{:#?}", report.checks);
 }
+
+/// Thread 8: a timer only in the estimate (proration can add one whose
+/// calls all lie outside the range) counts fully towards the sub-range
+/// error, as does a timer missing from the estimate.
+#[test]
+fn sub_range_errors_cover_timers_on_either_side() {
+    let exact = [(1, (2, 20, 10)), (2, (1, 5, 5))].into_iter().collect();
+    let estimate = [(1, (3, 24, 9)), (3, (4, 40, 30))].into_iter().collect();
+    let mut errors = [[0; 2]; 3];
+    super::super::verify::add_timer_errors(&exact, &estimate, &mut errors);
+    // Count: |2-3| + |1-0| + |0-4|; inclusive: 4 + 5 + 40; self: 1 + 5 + 30.
+    assert_eq!(errors, [[6, 3], [49, 25], [36, 15]]);
+}
