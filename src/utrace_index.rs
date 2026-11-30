@@ -1,4 +1,4 @@
-//! One-time trace index (`.utidx`, format version 2).
+//! One-time trace index (`.utidx`, format version 3).
 //!
 //! An index is built once per capture and saved next to it (or in a per-user
 //! cache directory when the trace's directory cannot be written). Questions
@@ -19,6 +19,8 @@ use std::io;
 use serde::Serialize;
 
 mod build;
+mod cache;
+mod elision;
 mod format;
 mod gpu;
 mod locate;
@@ -34,10 +36,13 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-pub use build::{BuildOptions, BuildReport, SectionSize, build_index, default_index_path};
+pub use build::{
+    BuildOptions, BuildReport, DetailReduction, SectionSize, WindowSelection, build_index,
+    default_index_path,
+};
 pub use format::{
-    Codec, FORMAT_VERSION, LevelEntry, Manifest, SectionEntry, SectionKind, SourceRecord,
-    ThreadEntry,
+    Codec, FORMAT_VERSION, LevelEntry, Manifest, ScopeElision, SectionEntry, SectionKind,
+    SourceRecord, ThreadEntry,
 };
 pub use locate::{
     AutoBuild, BuildReason, LocateOptions, OpenedIndex, default_cache_dir, index_locations,

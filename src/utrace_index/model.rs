@@ -34,6 +34,13 @@ impl CycleRange {
         begin < self.end_cycle && end > self.start_cycle
     }
 
+    pub(crate) fn any_overlap(windows: &[Self], begin: u64, end: u64) -> bool {
+        let first = windows.partition_point(|window| window.end_cycle <= begin);
+        windows
+            .get(first)
+            .is_some_and(|window| window.overlaps(begin, end))
+    }
+
     pub(crate) fn clip(self, begin: u64, end: u64) -> u64 {
         end.min(self.end_cycle)
             .saturating_sub(begin.max(self.start_cycle))
@@ -94,6 +101,9 @@ pub struct IntervalQuery {
     /// Case-insensitive timer or rendered-name substring.
     pub search: Option<String>,
     pub limit: usize,
+    /// Allow an upper-bound count when an overview level answers the query.
+    /// The selected intervals are still exact.
+    pub approximate_count: bool,
 }
 
 /// How an overview was answered.
@@ -174,6 +184,19 @@ pub struct ScopeMatch {
     /// Matched specs whose every instance is stored in the index; the rest
     /// are frequent and answered from their listed pages.
     pub specs_with_instance_rows: u64,
+    /// Lossy builds (`--min-scope-us`): instances of the matched specs too
+    /// short to store. They are not in `trace_instance_count` and no query
+    /// lists them; their time shows as their parents' self time.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub elided_instance_count: u64,
+    /// Total duration of the elided instances, in exact cycles.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub elided_duration_cycles: u64,
+    /// The elided totals of a query limited to a range or thread come from
+    /// per-page summaries; true when pages only partly inside the range
+    /// were prorated, making them estimates. Whole-capture totals are exact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elided_approximate: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

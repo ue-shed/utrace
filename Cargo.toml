@@ -17,6 +17,7 @@ name = "uasset"
 path = "src/bin/uasset.rs"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lz4_flex = { version = "0.11", default-features = false }
 pdb-addr2line = { version = "0.12", optional = true }
 rustc-hash = "2"

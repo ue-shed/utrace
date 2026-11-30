@@ -1,9 +1,9 @@
-# UTrace index (`.utidx`, format version 2)
+# UTrace index (`.utidx`, format version 3)
 
 An index is built once per capture and saved next to it. Questions about the
 capture are then answered by reading only the parts of the index they need,
 in milliseconds instead of re-parsing the capture. Readers accept only format
-version 2; an index of another version is rebuilt (or rejected when it was
+version 3. An index of another version is rebuilt (or rejected when it was
 named explicitly). Code: `src/utrace_index/` and the page bridge
 `src/utrace_monotonic_timeline/persist.rs`.
 
@@ -26,8 +26,13 @@ uasset utrace index gpu        <target> [--gpu-start <ts> --gpu-end <ts>] [--que
 uasset utrace index gpu-frame  <target> --gpu-frame <n>
 uasset utrace index digest|dashboard|inventory <target>
 uasset utrace index findings   <target>
-uasset utrace index build      <trace> [-o <index>] [--no-compress] [--no-digest] [--page-merge <n>] [--row-cap <n>]
+uasset utrace index build      <trace> [-o <index>] [--codec deflate|lz4|none]
+                              [--no-dashboard|--slim-dashboard] [--no-digest]
+                              [--window <start>:<end> ... | --auto-windows]
+                              [--no-scopes] [--page-merge <n>] [--row-cap <n>]
+                              [--min-scope-us <x>] [--time-resolution-us <x>]
 uasset utrace index verify     <trace> [--scope <name>]... [--max-frames <n>]
+                              [--min-scope-us <x>] [--time-resolution-us <x>]
 ```
 
 RANGE is `--frame <n>`, `--longest-frame`, `--start-cycle/--end-cycle`,
@@ -69,39 +74,251 @@ at the trace end). Point events (bookmarks, logs) are in range when
 `start <= cycle < end`. Without a range, instance and caller queries cover
 every instance, including empty ones at the trace's first cycle.
 
+Builds use raw DEFLATE by default. Choose `--codec lz4` for LZ4 blocks
+or `--codec none` (`--no-compress`) for raw storage. The default dashboard
+includes CPU summaries used by the web panels. `--slim-dashboard` leaves its
+`cpu.threads`, `cpu.scopes` and `cpu.specs` arrays empty. `--no-dashboard`
+omits the section and the capture panels backed by it. The index timeline,
+scope, and GPU queries remain available with either option.
+
+### Windowed indexes
+
+Pass repeatable `--window <start_cycle>:<end_cycle>` flags to keep detail in
+specific half-open cycle ranges. The builder sorts the windows and merges
+overlapping or touching ranges. `--auto-windows` takes the whole-capture
+digest's selected windows and requires a digest with at least one window.
+Use either explicit windows or digest selection for a build.
+
+`index info` reports `kept_windows`. An empty array means the index covers its
+entire source trace. A windowed build preserves whole-capture frames, digest,
+inventory, bookmarks, and any requested dashboard. It stores overlapping CPU
+scopes with their original enter and leave cycles, log messages inside the
+windows, and the GPU intervals described below. Interval, overview, timer,
+call-tree, and log queries have the same data within each retained window as
+a full build. The overview's source and optional approximate count depend on
+the stored page and level layout.
+
+GPU timestamps are compared with the windows only on queues whose intervals
+mostly start inside the CPU capture's cycle range, the sign that the queue
+shares the CPU clock. Every interval of any other queue is kept. On a queue
+that shares the clock, an interval is kept when it overlaps a window or a CPU
+frame that overlaps a window, so a frame's GPU work stays even when it runs
+after the window. GPU frames are kept whole: once one interval of a GPU frame
+is kept, all of them are, and `gpu-frame` for a kept frame matches a full
+build. CPU frame numbers count frame markers and GPU frame numbers come from
+the GPU profiler, so frames are matched by time, not by number.
+
+`--no-scopes` saves space by omitting `ScopeBlobs`, `ScopeDirectory`,
+`PostingsDirectory`, and `PostingsData`. Instance and butterfly queries
+return `not_found` with a message identifying the missing scope tables.
+Timeline queries, including timer stats and call trees, still use CPU pages.
+
+### Lossy indexes
+
+Two opt-in build flags shrink the CPU pages, which are most of an index
+(41.6 of 49.6 MB on the Hex 30 s benchmark). Both take microseconds, with
+decimals (`0.5`), and need a trace that records its cycle frequency; they are
+converted to cycles (rounded to nearest) with it. Without them the build is
+exact and byte-for-byte the same as before they existed, as is a build whose
+values round to one cycle of resolution or to a zero minimum.
+
+- `--min-scope-us <x>` drops every CPU scope that ended and lasted less than
+  `x` (measured on exact cycles). A child is never longer than its parent, so
+  whole short subtrees go and nesting stays balanced; scopes that never ended
+  are always kept.
+- `--time-resolution-us <x>` stores every CPU timestamp rounded down to a
+  multiple of `x`. Page cycle columns then store deltas in units of `x`.
+
+They combine with each other and with windows (`--window`, `--auto-windows`)
+and `--no-scopes`. Windows choose scopes by their source cycles, before
+rounding, so a stored scope may lie just outside a window once rounded and a
+scope outside every window is never stored. `uasset utrace index verify` accepts both flags and checks
+a lossy index against the in-memory timeline after the same reduction, and,
+independently of that code, the stored intervals against the exact timeline
+filtered and rounded directly, every scope's elided totals against the
+exact timeline, and the elision summaries (below) against the exact
+timeline.
+
+What stays exact: frames, bookmarks, logs, GPU intervals, the embedded
+digest, dashboard and inventory (all computed before the reduction), and the
+manifest's source counts (`begin_count`, `completed_scope_count`).
+
+What changes: interval queries (`intervals`, `overview`), the call tree
+(`tree`) and the timeline's deep zoom no longer see elided scopes, so their
+time shows as their parent's self time, and every CPU cycle they return is
+rounded down. Range `timers` add the elided scopes back from the elision
+summaries as estimates (below). Scope tables (`instances`, `callers`) list
+stored instances only, but keep, per timer, the count and total exact
+duration of its elided instances (`elided_instance_count`,
+`elided_duration_cycles` on the result's `scope`, omitted when zero; text
+output adds "N more under the minimum elided"): the whole capture's from the
+scope records, or with a range or thread the range's from the summaries. A
+timer whose every instance was elided keeps its name and its record, so it
+is still found by name with `instance_count` 0. With kept windows, only
+elided scopes overlapping a window are counted. The manifest (`index info`)
+tells a viewer what was reduced (an exact index prints `detail: exact`):
+
+- `cycle_quantum`: stored cycles are multiples of this (at least 2); absent
+  when exact. The manifest's `begin_cycle` is rounded down like every stored
+  cycle.
+- `scope_elision.min_cycles`: scopes shorter than this many cycles were
+  dropped ("scopes under N us elided", with `cycle_frequency`), and
+  `scope_elision.elided_scope_count` how many.
+
+Measured on the Hex 30 s benchmark (10 MHz clock, 23,976,131 CPU scopes,
+DEFLATE). Builds with `--min-scope-us` include the elision summaries
+(below), which add 0.75 MB to the full-capture builds:
+
+| Build | Index | Pages | Summaries | Scopes stored |
+| --- | --- | --- | --- | --- |
+| exact | 49.57 MB | 41.57 MB | - | 23,976,131 |
+| `--min-scope-us 5` | 26.58 MB | 19.45 MB | 0.75 MB | 8,329,732 |
+| `--time-resolution-us 1` | 36.18 MB | 28.39 MB | - | 23,976,131 |
+| both | 20.69 MB | 13.63 MB | 0.75 MB | 8,329,732 |
+| both, `--auto-windows --slim-dashboard` | 3.94 MB | 1.98 MB | 0.15 MB | 1,124,158 |
+
+#### Elision summaries
+
+A build with `--min-scope-us` stores, for every stored CPU page, a summary of
+the scopes it dropped there, keyed by spec id:
+
+- dropped: per spec, the count, total inclusive time and total self time
+  (inclusive minus its direct children, which are dropped too) of dropped
+  scopes attributed to the page;
+- hidden: per spec of the nearest kept enclosing scope, the time of its
+  directly dropped children, which the stored pages show as that scope's
+  self time. Dropped scopes with no kept enclosing scope add nothing here.
+
+Times are exact cycles (before `--time-resolution-us`). A dropped scope is
+attributed by its (quantized) begin cycle to the last stored page of its
+thread beginning at or before it, or, when it falls in a gap after that
+page's end (a window or idle-gap cut), to the next page. The attribution
+runs after paging, so summaries align one-to-one with the stored pages for
+any `--page-merge`, gap split or window. With kept windows only dropped
+scopes overlapping a window are summarized, as for the elided totals. Known
+limitation: when a thread stores no page in a window, that window's dropped
+scopes on the thread are attributed to its page in a neighbouring window, so
+a range over that other window counts them (whole-capture and whole-thread
+totals are unaffected). A thread whose every scope was dropped keeps no
+page, so its dropped scopes appear only in the whole-capture scope totals
+(3 of 15.6 million on the Hex benchmark); `verify` reports how many. So do
+dropped zero-length scopes at the capture's first (stored) cycle, which no
+range statistic counts, since every whole-capture range starts there.
+
+How queries use them:
+
+- `timers` over a range: for the pages of the selected threads whose cycle
+  span overlaps the range, each dropped row adds its count (to
+  `overlap_count` and `begin_count`), inclusive and self time to its timer,
+  and each hidden row comes off its timer's self time. A page only partly
+  inside the range contributes the fraction of its cycle span inside it.
+  A timer known only from summaries is listed with its name, and `--search`
+  matches it by name. With `--group-by identity`, dropped scopes of metadata
+  timers are added to the plain spec row (summaries are keyed by spec), and
+  hidden time comes off every row of the spec in proportion to its self
+  time. The result then has `approximate: true` (omitted otherwise); text
+  output says "approximate". Over the whole capture or a whole thread
+  nothing is prorated, so counts and inclusive times equal the exact
+  timeline's except for timestamp rounding of the kept scopes.
+- `instances` and `callers` with a range or thread: `elided_instance_count`
+  and `elided_duration_cycles` come from the same pages' summaries,
+  prorated likewise, with `elided_approximate: true` when any page was
+  prorated (text output says "about N more").
+- `intervals`, `overview` and `tree` do not read them; the call tree still
+  shows dropped time as its parent's self time.
+
+Prorating assumes dropped scopes are spread evenly over a page's cycle
+span, so a range much shorter than its threads' pages is the weakest case:
+lossy pages keep 8,192 entries of what is left and can span much longer than
+exact ones (0.18 s on average on Hex's GameThread, 0.79 s on its RHIThread).
+On Hex with 5 us / 1 us, the steady-combat range (38 s) on GameThread has
+seven sampled timers' counts within 0.5% and self times within 5%,
+and `verify`'s sub-ranges (frames and seconds-long ranges) have summed
+errors of 0.7% of counts and 0.06% of self time; a 0.37 s slice of an
+RHIThread timer recovers 55% of its elided calls.
+
+Storage: a region (`ElisionSummaries`) of blocks of consecutive page
+ordinals, closed at about 64 KiB raw and compressed with the blob codec,
+and a directory section (`ElisionDirectory`: first page ordinal u32, page
+count u32 and blob reference per block, blocks covering every page in
+order). A block's raw bytes are its pages' summaries in order, each
+column-wise: dropped row count and hidden row count (varints), then the
+dropped rows' spec deltas (strictly increasing, the first from 0), counts
+minus one, inclusive cycles and children cycles (inclusive minus self), then
+the hidden rows' spec deltas and cycles, all varints. A separate region,
+rather than a tail on each page body, keeps interval and overview queries,
+which load pages and never need summaries, from fetching or inflating them,
+and lets the codec compress across many pages' similar columns at once (on
+Hex, 1.09 MB raw becomes 0.75 MB in 17 blocks). The small directory is read
+with the spec catalog and page directory, so range timer statistics take one
+extra round (the summary blocks) over an exact index. Exact builds, and
+builds with only `--time-resolution-us`, have neither section.
+
 ## Layout
 
 ```text
-header    16 B   "UTRCIDX\0", format version u32 (2), flags u32
-regions   ...    CPU pages; metadata blocks; scope blobs and scope directory
+header    16 B   "UTRCIDX\0", format version u32 (3), flags u32
+regions   ...    CPU pages; elision summaries (lossy only); metadata blocks; scope
                  blocks; overview chunks; GPU pages
 sections  ...    catalogs, directories and tables, each read whole
 manifest  ...    checksum u64, then source identity, timeline facts, section
-                 table, thread table, overview levels
+                 table, thread table, overview levels, kept windows, and for
+                 lossy builds only the detail reduction
 trailer   32 B   manifest offset u64, region length u32, flags u32,
                  format version u32, page layout version u32, "UTRCIDXE"
 ```
 
 The trailer keeps the format version at the same distance from the end as
-version 1 did, so old indexes are recognised without being parsed. Opening
+versions 1 and 2 did, so old indexes are recognised without being parsed. Opening
 reads the trailer and the manifest: two requests, about 5 KB on real
 captures, and no section, blob or page.
 
-Every region item is a *blob*: offset, stored and raw length, and a 64-bit
-checksum; it is LZ4 block compressed when that is smaller (`stored < raw`).
-Whole sections carry the same checksum. The checksum is word-at-a-time: each
+The optional trailing manifest table starts with a u32 window count followed
+by pairs of u64 start and end cycles. The reader accepts up to 4,096 sorted,
+disjoint, nonempty ranges. Earlier v3 indexes without the table decode with
+an empty `kept_windows` array.
+
+Lossy builds append three u64 fields after the window table: the cycle
+quantum (1 to 2^40, 1 meaning exact), the minimum scope duration in cycles (0
+meaning none) and the number of elided scopes (0 without a minimum). Exact
+builds end at the window table, so a manifest without these fields is exact.
+
+A 24-byte blob reference contains a u64 offset, u32 stored length, u32 raw
+length, and u64 checksum. Equal lengths indicate raw storage. A shorter
+stored length uses the manifest's u16 blob codec, immediately after
+`scope_row_cap`. Whole sections have individual codec fields and store the
+same checksum. Codec values are 0 for raw, 1 for LZ4 block, and 2 for raw
+DEFLATE (RFC 1951). The checksum is word-at-a-time: each
 8-byte step is a bijection of the state, so any change confined to one word
 always changes it.
 
 ### CPU pages
 
 A page holds 8,192 enter/leave entries of one thread (the in-memory
-timeline's page; `--page-merge` stores 2 or 4 of them per page): a page
-layout version byte, the open stack at the page start, begin and metadata
-bitmaps, zig-zag delta varint cycle and timer-id columns, and the scope id
-each metadata timer on the page resolves to. Decoding yields the in-memory
-`Page`, so range queries and timer statistics run the in-memory code over the
-loaded pages, and no metadata catalog is needed to resolve them.
+timeline's page by default), with `--page-merge` combining consecutive pages.
+Page cuts at window edges and at forward jumps of at least 1.5 seconds when the
+cycle frequency is available take precedence over merging. Each cut carries
+forward the live stack. The version-3 page header contains the version byte, six u32 fields
+(entry count, begin count, stack depth, cycle column byte length, timer
+palette count and metadata pair count), then a flags byte. The body stores
+the open stack at the page start, metadata-to-spec pairs, the begin bitmap,
+and the metadata bitmap when flag bit 1 is set.
+
+The first cycle comes from the directory. Later cycles are varint deltas
+from the previous cycle. Flag bit 0 selects unsigned deltas for monotonic
+pages. Other pages use signed zigzag deltas. Signed deltas use the
+two's-complement difference, allowing the full u64 timestamp range. When the
+manifest has a cycle quantum `q > 1`, every cycle on the page and its
+directory begin cycle are multiples of `q`, and the column stores each delta
+divided by `q` (`(cycle - previous) / q` for unsigned pages, the zigzag delta
+of `cycle / q` from `previous / q` otherwise); the open stack keeps absolute
+cycles. Readers reject a begin cycle that is not a multiple and deltas that
+overflow when scaled back.
+After the cycle column, the page stores timer IDs as varints in a local
+palette. Begin entries store one-byte palette indices for up to 256 IDs,
+or varint indices for larger palettes. The metadata bitmap is omitted on
+pages with no metadata timers, including the initial stack. Decoding
+yields an in-memory `Page` for the regular range and timer queries.
 
 The page directory (56 B per page) gives each page's begin and end cycle,
 blob, entry and begin counts and stack depth, threads concatenated in thread
@@ -109,26 +326,36 @@ order, so a time range maps to pages without scanning.
 
 ### Catalogs
 
-- `SpecCatalog`: every scope id and name, read with the page directory.
+- `SpecCatalog`: IDs and names referenced by stored CPU page entries, page
+  checkpoints, and GPU intervals, sorted by ID and read with the page directory.
 - `MetadataBlocks` (region) and `MetadataBlockIndex`: metadata id, scope id
-  and rendered name, in blocks of about 32 KB. A query reads only the blocks
+  and rendered name for metadata referenced by stored CPU pages, in blocks
+  of about 32 KB. A query reads only the blocks
   holding the metadata ids its result rows show, or, for a text search, the
   ids on the pages it loaded.
 
 ### Scopes
 
-- `ScopeDirectory` is a block index over directory blocks stored with the
-  scope blobs (256 scopes per block), so a scope query reads one small block.
-- Each scope's blob holds its instance count, total and direct-children time,
-  its 32 longest instances, and its callers and callees (count and time per
-  edge) over the whole trace.
-- Scopes with at most `--row-cap` instances (default 8,192) also store every
-  instance: thread, begin, duration, depth, caller, children time, flags.
+- `ScopeDirectory` records each block's first spec ID, last spec ID, row count
+  and blob reference. Each block can hold up to 64 scopes. A scope query
+  reads the block itself, whose records contain a spec ID delta, payload
+  length, and scope payload.
+- Each scope payload holds its instance count, total and direct-children
+  time, up to 32 longest instances, and its callers and callees (count and
+  time per edge) over the stored CPU scopes. When the manifest records a
+  minimum scope duration, the count and flags byte are followed by the
+  elided instance count and their total cycles; such a payload may have an
+  instance count of 0 when its elided count is not.
+- A nonzero `--row-cap` stores every instance for scopes up to the cap.
+  Instance rows store thread, begin, duration, depth, caller, children time,
+  and flags, ordered by begin cycle, thread, and depth. When there are at
+  most 32 rows, the reader derives the longest list from those rows.
   Range and thread questions about them read no pages, except the page or
   two where each *listed* instance begins (for its chain of enclosing
   scopes), and, for callees in a range, the pages of instances that have
   children.
-- Frequent scopes keep page postings (`PostingsDirectory`, `PostingsData`):
+- Scopes without instance rows keep page postings (`PostingsDirectory`,
+  `PostingsData`). This is the default (`--row-cap 0`). Postings list
   the pages where they begin or are open at the page start. Every instance,
   and every direct child of one, closes in such a page.
 
@@ -156,16 +383,23 @@ and text searches read the range's pages.
 
 - `Frames`: every frame (number, type, begin, end) with the GPU work
   submitted during it (count and cycles).
-- `Bookmarks`, `LogPoints`, `LogMessages`: every bookmark with its rendered
-  message; every log message with its category, verbosity, format string
-  and the message rendered with its arguments.
+- `Bookmarks`, `LogPoints`, `LogMessages`: every source bookmark and the
+  stored log messages with category, verbosity, format string and rendered
+  arguments. The log point catalog includes only points used by those messages.
 - `GpuPages` (region), `GpuDirectory`, `GpuNames`, `GpuFrames`: every GPU
-  interval the dashboard pass decodes, in or out of a GPU frame, per queue
+  interval retained from the dashboard pass, in or out of a GPU frame, per queue
   and sorted by start timestamp, with range queries in the trace's GPU
   timestamp domain and per-frame queries equal to the in-memory GPU index.
+  GPU page columns follow the row count and flags. They store record
+  sequence deltas, start deltas anchored at the directory's first start,
+  end deltas relative to starts, and optional duration deltas relative to
+  the nonnegative timestamp span. The kind is a bitmap, spec and name IDs
+  are varints, and frames use value/run-length varint pairs. Duration delta
+  bytes are present only when flag bit 0 is set. GPU name indices are compact
+  and reference only names used by stored intervals.
 - `Digest`, `Dashboard`, `Inventory`: the `uasset utrace digest` output, the
-  dashboard object the web panels read, and the inventory, as LZ4 JSON, read
-  only on request. The dashboard is built with default dashboard options.
+  dashboard object the web panels read, and the inventory, as JSON read
+  only on request.
 
 ## Staleness
 
@@ -271,11 +505,11 @@ panel (index only) lists a scope's instances longest first with their call
 stacks, and its callers and callees, over the selected range or the whole
 capture; an instance opens on the timeline. The capture-wide panels (frames
 list, GPU, counters, memory, I/O, tasks, logs, capture) come from the
-embedded dashboard, loaded on request (2.2 MB on the Hex capture). GPU work
+embedded dashboard, loaded on request. GPU work
 is available per GPU frame through that panel; GPU intervals for a CPU range
 are not shown, because GPU timestamps are not mapped to the CPU clock.
 
-**Measurements.** Chromium on the same machine, index served by
+**Format v2 measurements.** Chromium on the same machine, index served by
 `web/scripts/range-server.mjs` on localhost (no network latency), from
 `web/e2e/utrace-index-real.spec.ts`. Times varied by up to 0.25 s between
 runs (Hex overview 0.47 to 0.70 s); requests and bytes were identical every run.

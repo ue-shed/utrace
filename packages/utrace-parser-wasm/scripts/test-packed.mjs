@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,11 +40,19 @@ try {
   const fixturePath = resolve(temporaryRoot, "fixture with spaces.utrace");
   await writeFile(fixturePath, fixture);
 
+  const trace = decodeFixture(await readFile(
+    resolve(repositoryRoot, "tests", "fixtures", "tiny", "comparison-work.utrace.hex"),
+    "utf8",
+  ));
+  const indexPath = await buildIndex("comparison", trace);
+  const deepIndexPath = await buildIndex("deep", withNestedScopes(trace));
+
   const consumerSource = `
     import assert from "node:assert/strict";
     import { readFile } from "node:fs/promises";
     import * as browser from "@ue-shed/utrace-parser-wasm";
     import * as node from "@ue-shed/utrace-parser-wasm/node";
+    import "@ue-shed/utrace-parser-wasm/worker";
     import { parserManifest } from "@ue-shed/utrace-parser-wasm/manifest";
 
     globalThis.fetch = () => { throw new Error("Node entry attempted fetch"); };
@@ -56,21 +64,28 @@ try {
     assert.equal(typeof result.dashboard, "object");
     assert.equal(parserManifest.packageVersion, ${JSON.stringify(packageManifest.version)});
     assert.equal(parserManifest.utraceSchemaVersion, 2);
+    assert.equal(typeof globalThis.onmessage, "function");
     for (const name of ["init", "inspect", "inventory", "dashboard", "dashboardBundle", "createProgressiveDashboard", "createUtraceParserWorker"]) {
       assert.equal(typeof browser[name], "function", \`missing browser export \${name}\`);
       assert.equal(typeof node[name], "function", \`missing Node export \${name}\`);
     }
   `;
-  run(process.execPath, ["--input-type=module", "--eval", consumerSource], temporaryRoot);
+  const dist = resolve(temporaryRoot, "node_modules", "@ue-shed", "utrace-parser-wasm", "dist");
+  const indexWasm = resolve(dist, "wasm-index");
+  const hiddenIndexWasm = resolve(dist, "wasm-index-hidden");
+  // The established entry points must work without loading the new glue.
+  await rename(indexWasm, hiddenIndexWasm);
+  try {
+    run(process.execPath, ["--input-type=module", "--eval", consumerSource], temporaryRoot);
+  } finally {
+    await rename(hiddenIndexWasm, indexWasm);
+  }
 
-  const cli = resolve(
-    temporaryRoot,
-    "node_modules",
-    "@ue-shed",
-    "utrace-parser-wasm",
-    "dist",
-    "cli.js",
-  );
+  const indexConsumer = resolve(consumerRoot, "test-index-reader.mjs");
+  await writeFile(indexConsumer, await readFile(resolve(scriptDirectory, "test-index-reader.mjs")));
+  run(process.execPath, [indexConsumer, indexPath, deepIndexPath], temporaryRoot);
+
+  const cli = resolve(dist, "cli.js");
   const outputPath = resolve(temporaryRoot, "nested output", "dashboard.json");
   const cliSuccess = run(process.execPath, [
     cli,
@@ -114,7 +129,7 @@ try {
   assert.equal(invalid.status, 4, invalid.stderr);
   assert.equal((await readdir(temporaryRoot)).some((name) => name.includes("failed.json")), false);
 
-  process.stdout.write("Packed-package Node consumer and CLI tests passed.\n");
+  process.stdout.write("Packed-package Node consumer, index reader, and CLI tests passed.\n");
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true });
 }
@@ -124,6 +139,9 @@ function assertPackageFiles(files) {
     "LICENSE",
     "README.md",
     "dist/cli.js",
+    "dist/index-reader.d.ts",
+    "dist/index-reader.js",
+    "dist/index-reader-node.js",
     "dist/index.d.ts",
     "dist/index.js",
     "dist/manifest.d.ts",
@@ -131,6 +149,11 @@ function assertPackageFiles(files) {
     "dist/node.d.ts",
     "dist/node.js",
     "dist/parser-manifest.json",
+    "dist/range-source.js",
+    "dist/wasm-index/utrace_index_wasm_bg.wasm",
+    "dist/wasm-index/utrace_index_wasm_bg.wasm.d.ts",
+    "dist/wasm-index/utrace_index_wasm.d.ts",
+    "dist/wasm-index/utrace_index_wasm.js",
     "dist/wasm/utrace_parser_wasm_bg.wasm",
     "dist/wasm/utrace_parser_wasm_bg.wasm.d.ts",
     "dist/wasm/utrace_parser_wasm.d.ts",
@@ -151,6 +174,33 @@ function decodeFixture(source) {
     .join("")
     .replaceAll(/\s/g, "");
   return Uint8Array.from(Buffer.from(hexadecimal, "hex"));
+}
+
+async function buildIndex(name, trace) {
+  const tracePath = resolve(temporaryRoot, `${name}.utrace`);
+  const indexPath = resolve(temporaryRoot, `${name}.utidx`);
+  await writeFile(tracePath, trace);
+  run("cargo", ["run", "--quiet", "--bin", "uasset", "--", "utrace", "index", "build", tracePath, "-o", indexPath], repositoryRoot);
+  return indexPath;
+}
+
+function withNestedScopes(trace) {
+  // Replace the fixture's final thread-2 packet (one EventBatchV3) with
+  // 72 nested Work scopes. The first cycle is absolute 100, then deltas
+  // of one cycle. Each enter carries spec 7 and each leave has no payload.
+  const lastPacket = decodeFixture("1e000200220280020091030e90b81891b8180e90ed3091ed300e90a24906");
+  assert.deepEqual(trace.slice(-lastPacket.length), lastPacket);
+  const records = [0x91, 0x03, 0x0e];
+  for (let index = 1; index < 72; index += 1) records.push(5, 0x0e);
+  for (let index = 0; index < 72; index += 1) records.push(4);
+  const packet = Buffer.alloc(10 + records.length);
+  packet.writeUInt16LE(packet.length, 0);
+  packet.writeUInt16LE(2, 2);
+  packet[4] = 0x22;
+  packet.writeUInt32LE(2 | (records.length << 13), 5);
+  packet.set(records, 9);
+  packet[packet.length - 1] = 6;
+  return Buffer.concat([trace.subarray(0, -lastPacket.length), packet]);
 }
 
 async function mkdirFor(path) {

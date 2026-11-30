@@ -44,7 +44,7 @@ type HostedSession = {
   size: number;
 };
 
-const MAX_ROUNDS = 64;
+const MAX_ROUNDS = 256;
 const MAX_INDEX_SESSIONS = 4;
 const sessions = new Map<number, HostedSession>();
 

@@ -3,7 +3,7 @@
   "schema_version": 1,
   "tool": {
     "name": "utrace-parser",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "source": {
     "file_name": "synthetic-run.utrace",
@@ -96,8 +96,8 @@
     },
     "index": {
       "path": "../synthetic-run.utidx",
-      "bytes": 250224,
-      "format_version": 2
+      "bytes": 172080,
+      "format_version": 3
     }
   },
   "slice": {

@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -9,12 +10,12 @@ use serde::Serialize;
 use utrace_parser::utrace::{CpuTimerStatsQuery, TimerGrouping};
 use utrace_parser::utrace_digest::render_findings_text;
 use utrace_parser::utrace_index::{
-    AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery,
+    AutoBuild, BuildOptions, BuildReason, ButterflyQuery, CallTreeNode, CallTreeQuery, Codec,
     CountingSource, CycleRange, DEFAULT_MAX_ANCESTORS, DEFAULT_ROW_LIMIT, FileSource, FrameRecord,
     FrameType, GpuQuery, IndexError, InstanceQuery, IntervalQuery, LocateOptions, Manifest,
-    OverviewSource, ReadProfile, ReadStats, ScopeSelector, SectionKind, SourceCheck,
-    SourceCheckMode, TraceIndex, VerifyOptions, build_index, default_index_path, open_for_trace,
-    verify_trace,
+    OverviewSource, ReadProfile, ReadStats, ScopeMatch, ScopeSelector, SectionKind, SourceCheck,
+    SourceCheckMode, TraceIndex, VerifyOptions, WindowSelection, build_index, default_index_path,
+    open_for_trace, verify_trace,
 };
 
 use super::{
@@ -73,7 +74,20 @@ Options:
   --limit <n>                          Rows returned (default 20; results say when truncated).
   --index <path>                       Use this index for a trace target.
   --source-check sampled|full|none     Staleness check (default: sampled, about 68 KiB read).
-  --no-compress, --no-digest, --page-merge <n>, --row-cap <n>   Build options.
+  --codec deflate|lz4|none            Compression (default: deflate).
+  --no-compress                       Alias for --codec none.
+  --no-dashboard | --slim-dashboard   Omit the dashboard or its CPU summary rows.
+  --window <start>:<end>               On build, keep detail in this cycle range (repeatable).
+  --auto-windows                       On build, keep detail in the digest's selected windows.
+  --no-scopes                          On build, omit scope instance and butterfly tables.
+  --no-digest, --page-merge <n>, --row-cap <n>   Build options (default row cap: 0).
+  --min-scope-us <x>                   On build or verify, lossy: drop CPU scopes that
+                                       ended and lasted less than x us (decimals allowed).
+                                       Scope tables keep each timer's elided count and time;
+                                       per-page summaries let range timers add them back
+                                       (marked approximate).
+  --time-resolution-us <x>             On build or verify, lossy: store CPU timestamps
+                                       rounded down to multiples of x us.
   --format text|json                   Output format (default: text).
 
 Every query reports the range requests, bytes and time it needed. Exit code
@@ -213,6 +227,24 @@ fn number<T: std::str::FromStr>(text: &str, flag: &str) -> Result<T, String> {
         .map_err(|_| format!("{flag} requires a number, got {text:?}"))
 }
 
+/// A positive duration in microseconds, to the nearest nanosecond.
+fn microseconds(text: &str, flag: &str) -> Result<NonZeroU64, String> {
+    let value = number::<f64>(text, flag)?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "{flag} requires a positive number of microseconds, got {text:?}"
+        ));
+    }
+    let nanoseconds = (value * 1_000.0).round();
+    if !(1.0..=1e15).contains(&nanoseconds) {
+        return Err(format!(
+            "{flag} must be between 0.001 and 1e12 microseconds, got {text:?}"
+        ));
+    }
+    NonZeroU64::new(nanoseconds as u64)
+        .ok_or_else(|| format!("{flag} must be at least 0.001 microseconds"))
+}
+
 pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
     let Some(first) = arguments.first() else {
         return Err("utrace index requires a command; see `uasset utrace index --help`".into());
@@ -251,6 +283,8 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
         gpu_frame: None,
     };
     let mut target = None;
+    let mut build_windows = Vec::new();
+    let mut auto_windows = false;
     let (mut start_cycle, mut end_cycle, mut start_ms, mut end_ms) = (None, None, None, None);
     let (mut gpu_start, mut gpu_end) = (None, None);
     let mut index = 1;
@@ -273,12 +307,37 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
             "--format" => options.format = parse_format(take(&mut index)?.as_ref())?,
             "--index" => options.index = Some(PathBuf::from(take(&mut index)?)),
             "-o" | "--output" => options.output = Some(PathBuf::from(take(&mut index)?)),
-            "--no-compress" => options.build.compress = false,
+            "--codec" => {
+                options.build.codec = match take(&mut index)?.as_str() {
+                    "deflate" => Codec::Deflate,
+                    "lz4" => Codec::Lz4,
+                    "none" => Codec::Raw,
+                    value => {
+                        return Err(format!(
+                            "unknown index codec {value:?}; expected deflate, lz4 or none"
+                        ));
+                    }
+                };
+            }
+            "--no-compress" => options.build.codec = Codec::Raw,
+            "--no-dashboard" => options.build.embed_dashboard = false,
+            "--slim-dashboard" => options.build.slim_dashboard = true,
             "--no-digest" => options.build.embed_digest = false,
+            "--auto-windows" if subcommand == Subcommand::Build => auto_windows = true,
+            "--no-scopes" if subcommand == Subcommand::Build => options.build.embed_scopes = false,
             "--page-merge" => {
                 options.build.page_merge = number::<usize>(&take(&mut index)?, flag)?.clamp(1, 16);
             }
             "--row-cap" => options.build.scope_row_cap = number(&take(&mut index)?, flag)?,
+            "--min-scope-us" if matches!(subcommand, Subcommand::Build | Subcommand::Verify) => {
+                options.build.detail.min_scope_ns = Some(microseconds(&take(&mut index)?, flag)?);
+            }
+            "--time-resolution-us"
+                if matches!(subcommand, Subcommand::Build | Subcommand::Verify) =>
+            {
+                options.build.detail.time_resolution_ns =
+                    Some(microseconds(&take(&mut index)?, flag)?);
+            }
             "--source-check" => {
                 options.source_check = Some(match take(&mut index)?.as_str() {
                     "sampled" => SourceCheckMode::Sampled,
@@ -304,8 +363,16 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
                 let (start, end) = window.split_once(':').ok_or_else(|| {
                     format!("--window expects <start>:<end> cycles, got {window:?}")
                 })?;
-                start_cycle = Some(number(start, flag)?);
-                end_cycle = Some(number(end, flag)?);
+                let (start, end) = (number(start, flag)?, number(end, flag)?);
+                if subcommand == Subcommand::Build {
+                    if start >= end {
+                        return Err("--window start must precede its end".into());
+                    }
+                    build_windows.push(CycleRange::new(start, end));
+                } else {
+                    start_cycle = Some(start);
+                    end_cycle = Some(end);
+                }
             }
             "--start-ms" => start_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
             "--end-ms" => end_ms = Some(number::<f64>(&take(&mut index)?, flag)?),
@@ -351,6 +418,17 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
     }
     options.target =
         target.ok_or_else(|| "utrace index requires a trace or index path".to_owned())?;
+    if auto_windows {
+        if !build_windows.is_empty() {
+            return Err("--auto-windows and --window cannot be combined".into());
+        }
+        if !options.build.embed_digest {
+            return Err("--auto-windows requires a digest; remove --no-digest".into());
+        }
+        options.build.windows = WindowSelection::AutoDigest;
+    } else if !build_windows.is_empty() {
+        options.build.windows = WindowSelection::Explicit(build_windows);
+    }
     match (start_cycle, end_cycle, start_ms, end_ms) {
         (None, None, None, None) => {}
         (Some(start), Some(end), None, None) => options.range = Some(RangeArg::Cycles(start, end)),
@@ -560,7 +638,7 @@ fn open_target(options: &IndexOptions) -> Result<Opened, Failure> {
         target,
         &LocateOptions {
             source_check: options.source_check.unwrap_or(SourceCheckMode::Sampled),
-            build: options.build,
+            build: options.build.clone(),
             cache_dir: None,
         },
         |reason, path| {
@@ -622,6 +700,7 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
                 thread_id: thread_id(index, options)?,
                 search: options.search.clone(),
                 limit: options.limit.unwrap_or(DEFAULT_ROW_LIMIT),
+                approximate_count: false,
             };
             let (timeline, source) = if options.subcommand == Subcommand::Overview {
                 let overview = index.overview(&query)?;
@@ -692,13 +771,18 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
             render(&result, &|out| {
                 let _ = writeln!(
                     out,
-                    "{} intervals, {} timers in cycles {}..{}{}",
+                    "{} intervals, {} timers in cycles {}..{}{}{}",
                     result.interval_count,
                     result.distinct_timer_count,
                     result.begin_cycle,
                     result.end_cycle,
                     if result.truncated {
                         " (rows truncated)"
+                    } else {
+                        ""
+                    },
+                    if result.approximate {
+                        " (approximate: includes summaries of elided short scopes)"
                     } else {
                         ""
                     }
@@ -731,7 +815,7 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
             render(&result, &|out| {
                 let _ = writeln!(
                     out,
-                    "{} instances of {} ({} ms total){}",
+                    "{} instances of {} ({} ms total){}{}",
                     result.instance_count,
                     result.scope.names.join(", "),
                     ms_text(result.total_duration_ms),
@@ -739,7 +823,8 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
                         format!(", longest {} listed", result.instances.len())
                     } else {
                         String::new()
-                    }
+                    },
+                    elided_text(&result.scope, index.manifest().cycle_frequency)
                 );
                 for instance in &result.instances {
                     let _ = writeln!(
@@ -781,13 +866,14 @@ fn execute(options: &IndexOptions) -> Result<String, Failure> {
             render(&result, &|out| {
                 let _ = writeln!(
                     out,
-                    "{}: {} instances, {} ms inclusive, {} ms self (cycles {}..{})",
+                    "{}: {} instances, {} ms inclusive, {} ms self (cycles {}..{}){}",
                     result.scope.names.join(", "),
                     result.instance_count,
                     ms_text(result.inclusive_ms),
                     ms_text(result.self_ms),
                     result.range.start_cycle,
-                    result.range.end_cycle
+                    result.range.end_cycle,
+                    elided_text(&result.scope, index.manifest().cycle_frequency)
                 );
                 for (label, total, truncated, rows) in [
                     (
@@ -1242,6 +1328,20 @@ fn text_info(out: &mut String, manifest: &Manifest) {
         manifest.entry_count,
         manifest.threads.len()
     );
+    if manifest.cycle_quantum.is_some() || manifest.scope_elision.is_some() {
+        let _ = writeln!(out, "lossy detail: {}", detail_text(manifest));
+    } else {
+        let _ = writeln!(
+            out,
+            "detail: exact (no scopes elided, full timestamp resolution)"
+        );
+    }
+    if !manifest.kept_windows.is_empty() {
+        let _ = writeln!(out, "kept_windows (cycles):");
+        for window in &manifest.kept_windows {
+            let _ = writeln!(out, "  [{}..{})", window.start_cycle, window.end_cycle);
+        }
+    }
     let _ = writeln!(out, "sections:");
     for section in &manifest.sections {
         let _ = writeln!(
@@ -1272,6 +1372,53 @@ fn text_info(out: &mut String, manifest: &Manifest) {
             thread.thread_id, thread.name, thread.completed_scope_count, thread.page_count
         );
     }
+}
+
+/// "scopes under 5 us elided (8 scopes); timestamps at 1 us" style summary.
+fn detail_text(manifest: &Manifest) -> String {
+    let duration = |cycles: u64| {
+        manifest.cycle_frequency.map_or_else(
+            || format!("{cycles} cycles"),
+            |frequency| format!("{} us", cycles as f64 * 1e6 / frequency as f64),
+        )
+    };
+    let mut parts = Vec::new();
+    if let Some(elision) = manifest.scope_elision {
+        parts.push(format!(
+            "scopes under {} elided ({} scopes)",
+            duration(elision.min_cycles.get()),
+            elision.elided_scope_count
+        ));
+    }
+    if let Some(quantum) = manifest.cycle_quantum {
+        parts.push(format!(
+            "timestamps at {} ({} cycles)",
+            duration(quantum.get()),
+            quantum
+        ));
+    }
+    parts.join("; ")
+}
+
+/// " (+N elided, X ms)" when a lossy build dropped instances of the scope.
+fn elided_text(scope: &ScopeMatch, frequency: Option<u64>) -> String {
+    if scope.elided_instance_count == 0 {
+        return String::new();
+    }
+    format!(
+        "; {}{} more under the minimum elided ({} ms)",
+        if scope.elided_approximate {
+            "about "
+        } else {
+            ""
+        },
+        scope.elided_instance_count,
+        ms_text(
+            frequency.map(|frequency| {
+                scope.elided_duration_cycles as f64 * 1_000.0 / frequency as f64
+            })
+        )
+    )
 }
 
 fn text_tree(out: &mut String, nodes: &[CallTreeNode], depth: usize) {
@@ -1310,7 +1457,7 @@ fn build(options: &IndexOptions) -> Result<String, Failure> {
         .clone()
         .unwrap_or_else(|| default_index_path(&options.target));
     let started = Instant::now();
-    let report = build_index(&options.target, &output, options.build)?;
+    let report = build_index(&options.target, &output, options.build.clone())?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
     match options.format {
         OutputFormat::Json => {
@@ -1366,6 +1513,12 @@ fn build(options: &IndexOptions) -> Result<String, Failure> {
             if let Some(error) = &report.digest_error {
                 let _ = writeln!(out, "no digest embedded: {error}");
             }
+            if let Some(elided) = report.elided_scope_count {
+                let _ = writeln!(
+                    out,
+                    "{elided} short scopes elided (counted in scope tables, not stored)"
+                );
+            }
             for size in &report.sizes {
                 let _ = writeln!(
                     out,
@@ -1384,7 +1537,7 @@ fn verify(options: &IndexOptions) -> Result<String, Failure> {
         &VerifyOptions {
             scopes: options.scopes.clone(),
             max_frames: options.max_frames,
-            build: Some(options.build),
+            build: Some(options.build.clone()),
         },
     )?;
     let rendered = match options.format {

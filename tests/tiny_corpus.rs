@@ -671,7 +671,10 @@ fn bundle_cli_writes_the_index_and_names_it() {
     let index = index.unwrap();
     assert_eq!(manifest["files"]["index"]["path"], "index.utidx");
     assert_eq!(manifest["files"]["index"]["bytes"], index.len());
-    assert_eq!(manifest["files"]["index"]["format_version"], 2);
+    assert_eq!(
+        manifest["files"]["index"]["format_version"],
+        utrace_parser::utrace_index::FORMAT_VERSION
+    );
     // The index describes the same capture the bundle names.
     let info: Value = serde_json::from_slice(&index_info.stdout).unwrap();
     assert_eq!(
@@ -683,6 +686,103 @@ fn bundle_cli_writes_the_index_and_names_it() {
     );
     assert_eq!(stdin.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&stdin.stderr).contains("--index needs a capture file"));
+}
+
+#[cfg(feature = "utrace")]
+#[test]
+fn index_cli_builds_windowed_indexes_and_reports_missing_scope_tables() {
+    let input = temp_fixture_path("utrace");
+    let output = temp_fixture_path("utidx");
+    std::fs::write(&input, fixture_bytes(COMPARISON_WORK_TRACE)).unwrap();
+    let trace = input.to_str().unwrap();
+    let index = output.to_str().unwrap();
+    let run = |arguments: &[&str]| {
+        binary()
+            .args(["utrace", "index"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    for (flags, expected) in [
+        (vec!["--auto-windows", "--no-digest"], "requires a digest"),
+        (
+            vec!["--window", "1:2", "--auto-windows"],
+            "cannot be combined",
+        ),
+        (vec!["--window", "5:4"], "start must precede its end"),
+    ] {
+        let mut args = vec!["build", trace, "-o", index];
+        args.extend(flags);
+        let result = run(&args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+        assert!(!output.exists());
+    }
+    let result = run(&[
+        "build",
+        trace,
+        "-o",
+        index,
+        "--window",
+        "50:60",
+        "--window=1:10",
+        "--window",
+        "10:20",
+        "--no-scopes",
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let json = run(&["info", index, "--format", "json"]);
+    assert!(json.status.success());
+    let info: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        info["result"]["kept_windows"],
+        serde_json::json!([
+            {"start_cycle": 1, "end_cycle": 20},
+            {"start_cycle": 50, "end_cycle": 60}
+        ])
+    );
+    let text = run(&["info", index]);
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("[1..20)"));
+    for command in ["instances", "callers"] {
+        let result = run(&[command, index, "--spec-id", "1", "--format", "json"]);
+        assert!(!result.status.success());
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["kind"], "not_found");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("index was built without scope tables (--no-scopes)")
+        );
+    }
+    let result = run(&["intervals", index, "--window", "1:20"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::remove_file(&output).unwrap();
+    let result = run(&["build", trace, "-o", index, "--auto-windows"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let auto = run(&["info", index, "--format", "json"]);
+    let info: Value = serde_json::from_slice(&auto.stdout).unwrap();
+    assert!(
+        !info["result"]["kept_windows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_file(&input).unwrap();
+    std::fs::remove_file(&output).unwrap();
 }
 
 #[cfg(feature = "utrace")]

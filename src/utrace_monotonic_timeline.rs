@@ -3,7 +3,7 @@
 //! Each thread owns append-only, page-addressable columns. Cycles and begin
 //! bits are parallel columns; timer identities are stored only for begins.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BinaryHeap;
 use std::mem::size_of;
 
@@ -14,7 +14,7 @@ use crate::utrace::{CpuTimelineInterval, CpuTimelineQuery, CpuTimelineQueryResul
 use crate::utrace_timeline::{CpuTimelineIndexInfo, SourceIdentity, TimelineIndexError};
 use crate::utrace_timer_stats::{
     CpuTimerStatsQuery, CpuTimerStatsResult, CpuTimerStatsRow, MAX_AGGREGATED_TIMER_IDENTITIES,
-    MAX_TIMER_STATS_ROWS, TimerStatsAccumulator,
+    MAX_TIMER_STATS_ROWS, TimerCorrections, TimerStatsAccumulator, round_estimate, rounded_share,
 };
 
 pub(crate) mod persist;
@@ -112,21 +112,29 @@ impl CpuMonotonicTimelineIndex {
     ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
         self.view().aggregate_timers(query)
     }
+    /// [`Self::aggregate_timers`] without the response row cap, for
+    /// verification.
+    pub(crate) fn aggregate_timers_uncapped(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        self.view().aggregate_timers_with(query, None, usize::MAX)
+    }
 }
 
 enum Catalog<'a, T> {
     Sorted(&'a [T]),
     Building(&'a FxHashMap<u32, T>),
 }
-struct TimelineView<'a> {
+struct TimelineView<'a, P = Page> {
     info: &'a CpuTimelineIndexInfo,
     strings: &'a [u8],
-    threads: &'a FxHashMap<u16, ThreadTimeline>,
+    threads: &'a FxHashMap<u16, ThreadTimeline<P>>,
     specs: Catalog<'a, SpecCatalogRecord>,
     metadata: Catalog<'a, MetadataCatalogRecord>,
     incomplete: bool,
 }
-impl TimelineView<'_> {
+impl<P: Borrow<Page>> TimelineView<'_, P> {
     pub fn query(
         &self,
         query: &CpuTimelineQuery,
@@ -275,6 +283,18 @@ impl TimelineView<'_> {
         &self,
         query: &CpuTimerStatsQuery,
     ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
+        self.aggregate_timers_with(query, None, MAX_TIMER_STATS_ROWS)
+    }
+
+    /// [`Self::aggregate_timers`], plus `corrections` for scopes a lossy
+    /// index dropped, returning at most `max_rows` rows (verification lifts
+    /// the public cap). The result is marked approximate when any applied.
+    pub(crate) fn aggregate_timers_with(
+        &self,
+        query: &CpuTimerStatsQuery,
+        corrections: Option<&TimerCorrections>,
+        max_rows: usize,
+    ) -> Result<CpuTimerStatsResult, TimelineIndexError> {
         let start_cycle = query.start_cycle.or(self.info.begin_cycle).unwrap_or(0);
         let end_cycle = query
             .end_cycle
@@ -285,7 +305,7 @@ impl TimelineView<'_> {
                 "timer stats start_cycle must precede end_cycle".to_owned(),
             ));
         }
-        let limit = query.limit.unwrap_or(5_000).clamp(1, MAX_TIMER_STATS_ROWS);
+        let limit = query.limit.unwrap_or(5_000).clamp(1, max_rows);
         let needle = query.search.as_ref().map(|value| value.to_lowercase());
         let mut aggregates = FxHashMap::<CpuTimerRef, TimerStatsAccumulator>::default();
         let mut interval_count = 0_u64;
@@ -345,6 +365,15 @@ impl TimelineView<'_> {
                     .saturating_add(clipped.saturating_sub(children));
             });
         }
+        let approximate = corrections.is_some_and(|corrections| !corrections.is_empty());
+        if let Some(corrections) = corrections.filter(|_| !exceeded_identity_limit) {
+            exceeded_identity_limit = self.apply_corrections(
+                &mut aggregates,
+                &mut interval_count,
+                corrections,
+                needle.as_deref(),
+            );
+        }
         if exceeded_identity_limit {
             return Err(TimelineIndexError::ResourceLimit(format!(
                 "timer stats range exceeds {MAX_AGGREGATED_TIMER_IDENTITIES} distinct timer identities; narrow the range or add a filter"
@@ -402,8 +431,103 @@ impl TimelineView<'_> {
             interval_count,
             distinct_timer_count,
             truncated,
+            approximate,
             timers,
         })
+    }
+
+    /// Add dropped scopes to their timers (keyed `Spec`, named by the spec
+    /// catalog, filtered by the search on that name) and take their hidden
+    /// time off the self time of every row of the enclosing spec, in
+    /// proportion to each row's self time. Returns true when the identity
+    /// limit was exceeded.
+    fn apply_corrections(
+        &self,
+        aggregates: &mut FxHashMap<CpuTimerRef, TimerStatsAccumulator>,
+        interval_count: &mut u64,
+        corrections: &TimerCorrections,
+        needle: Option<&str>,
+    ) -> bool {
+        if !corrections.hidden.is_empty() {
+            let mut rows = FxHashMap::<u32, Vec<CpuTimerRef>>::default();
+            for timer_ref in aggregates.keys() {
+                rows.entry(self.resolve_timer(*timer_ref).spec_id)
+                    .or_default()
+                    .push(*timer_ref);
+            }
+            for (spec, hidden) in &corrections.hidden {
+                let Some(timers) = rows.get_mut(spec) else {
+                    continue;
+                };
+                timers.sort_unstable_by_key(|timer| {
+                    (
+                        std::cmp::Reverse(aggregates[timer].clipped_self_cycles),
+                        *timer,
+                    )
+                });
+                let total = timers
+                    .iter()
+                    .map(|timer| u128::from(aggregates[timer].clipped_self_cycles))
+                    .sum::<u128>();
+                if total == 0 {
+                    continue;
+                }
+                // Take the whole correction, up to the self time there is, in
+                // proportion to each row's self time. Rounding the running
+                // sum keeps the shares summing to the correction exactly,
+                // and no share exceeds its row's self time.
+                let correction = u128::from(round_estimate(*hidden)).min(total);
+                let mut before = 0_u128;
+                let mut taken = 0_u128;
+                for timer in timers.iter() {
+                    let accumulator = aggregates.get_mut(timer).expect("row exists");
+                    before += u128::from(accumulator.clipped_self_cycles);
+                    let through = rounded_share(correction, before, total);
+                    let share = u64::try_from(through - taken)
+                        .unwrap_or(u64::MAX)
+                        .min(accumulator.clipped_self_cycles);
+                    accumulator.clipped_self_cycles -= share;
+                    taken = through;
+                }
+            }
+        }
+        for (spec, dropped) in &corrections.dropped {
+            let count = round_estimate(dropped.count);
+            let inclusive = round_estimate(dropped.inclusive_cycles);
+            let timer_ref = CpuTimerRef::Spec(*spec);
+            // A prorated share under half a call adds no row of its own.
+            if (count == 0 && !aggregates.contains_key(&timer_ref))
+                || (count == 0 && inclusive == 0)
+            {
+                continue;
+            }
+            let timer = ResolvedTimer {
+                spec_id: *spec,
+                name: self.spec(*spec).map(|spec| spec.name),
+                metadata_id: None,
+                rendered_name: None,
+            };
+            if needle.is_some_and(|needle| !self.timer_name(timer).to_lowercase().contains(needle))
+            {
+                continue;
+            }
+            if !aggregates.contains_key(&timer_ref)
+                && aggregates.len() >= MAX_AGGREGATED_TIMER_IDENTITIES
+            {
+                return true;
+            }
+            *interval_count = interval_count.saturating_add(count);
+            let accumulator = aggregates.entry(timer_ref).or_default();
+            accumulator.overlap_count = accumulator.overlap_count.saturating_add(count);
+            accumulator.begin_count = accumulator.begin_count.saturating_add(count);
+            accumulator.clipped_inclusive_cycles = accumulator
+                .clipped_inclusive_cycles
+                .saturating_add(inclusive);
+            accumulator.clipped_self_cycles = accumulator
+                .clipped_self_cycles
+                .saturating_add(round_estimate(dropped.self_cycles).min(inclusive));
+        }
+        false
     }
 
     fn resolve_timer(&self, timer: CpuTimerRef) -> ResolvedTimer {
@@ -543,6 +667,7 @@ enum PageColumns {
     },
     Encoded {
         entry_count: usize,
+        unsigned_cycles: bool,
         cycles: Vec<u8>,
         timer_ids: Vec<u8>,
     },
@@ -564,9 +689,9 @@ impl Page {
     }
 
     fn start_entry(&mut self, cycle: u64) -> usize {
-        self.end_cycle = cycle;
+        self.end_cycle = self.end_cycle.max(cycle);
         let entry_index = self.entry_count();
-        if entry_index % 64 == 0 {
+        if entry_index.is_multiple_of(64) {
             self.begin_bits.push(0);
         }
         entry_index
@@ -622,6 +747,7 @@ impl Page {
             &mut self.columns,
             PageColumns::Encoded {
                 entry_count: 0,
+                unsigned_cycles: true,
                 cycles: Vec::new(),
                 timer_ids: Vec::new(),
             },
@@ -629,10 +755,21 @@ impl Page {
             return;
         };
         let entry_count = cycles.len();
+        debug_assert!(
+            cycles
+                .first()
+                .is_none_or(|cycle| *cycle == self.begin_cycle)
+        );
         let mut encoded_cycles = Vec::with_capacity(entry_count.saturating_mul(3));
-        let mut previous_cycle = 0_u64;
-        for cycle in cycles {
-            append_varint(&mut encoded_cycles, zigzag_delta(cycle, previous_cycle));
+        let unsigned_cycles = cycles.windows(2).all(|pair| pair[0] <= pair[1]);
+        let mut previous_cycle = self.begin_cycle;
+        for cycle in cycles.into_iter().skip(1) {
+            let delta = if unsigned_cycles {
+                cycle - previous_cycle
+            } else {
+                zigzag_delta(cycle, previous_cycle)
+            };
+            append_varint(&mut encoded_cycles, delta);
             previous_cycle = cycle;
         }
         let mut encoded_timer_ids = Vec::with_capacity(timer_ids.len().saturating_mul(3));
@@ -648,6 +785,7 @@ impl Page {
         encoded_timer_ids.shrink_to_fit();
         self.columns = PageColumns::Encoded {
             entry_count,
+            unsigned_cycles,
             cycles: encoded_cycles,
             timer_ids: encoded_timer_ids,
         };
@@ -689,19 +827,24 @@ impl Page {
             }
             PageColumns::Encoded {
                 entry_count,
+                unsigned_cycles,
                 cycles,
                 timer_ids,
             } => {
                 let mut cycle_cursor = 0;
                 let mut timer_cursor = 0;
-                let mut cycle = 0_u64;
+                let mut cycle = self.begin_cycle;
                 let mut timer_id = 0_u64;
                 let mut timer_index = 0;
                 for entry_index in 0..*entry_count {
-                    let Some(delta) = read_varint(cycles, &mut cycle_cursor) else {
-                        break;
-                    };
-                    cycle = apply_zigzag_delta(cycle, delta);
+                    if entry_index != 0 {
+                        let Some(next) = read_varint(cycles, &mut cycle_cursor)
+                            .and_then(|delta| apply_cycle_delta(cycle, delta, *unsigned_cycles))
+                        else {
+                            break;
+                        };
+                        cycle = next;
+                    }
                     let decoded_timer = if self.is_begin(entry_index) {
                         let Some(delta) = read_varint(timer_ids, &mut timer_cursor) else {
                             break;
@@ -723,11 +866,21 @@ impl Page {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct ThreadTimeline {
-    pages: Vec<Page>,
+#[derive(Clone, Debug)]
+struct ThreadTimeline<P = Page> {
+    pages: Vec<P>,
     stack: Vec<OpenScope>,
     completed_scope_count: u64,
+}
+
+impl<P> Default for ThreadTimeline<P> {
+    fn default() -> Self {
+        Self {
+            pages: Vec::new(),
+            stack: Vec::new(),
+            completed_scope_count: 0,
+        }
+    }
 }
 
 impl ThreadTimeline {
@@ -759,7 +912,9 @@ impl ThreadTimeline {
         self.stack.pop();
         self.completed_scope_count = self.completed_scope_count.saturating_add(1);
     }
+}
 
+impl<P: Borrow<Page>> ThreadTimeline<P> {
     /// Emits `(timer, begin, end, children)` for every interval overlapping
     /// the range, where `children` is the time of its direct children clipped
     /// to the range. Children are always emitted before their parent.
@@ -774,18 +929,19 @@ impl ThreadTimeline {
         };
         let page_index = self
             .pages
-            .partition_point(|page| page.begin_cycle <= start_cycle)
+            .partition_point(|page| page.borrow().begin_cycle <= start_cycle)
             .saturating_sub(1);
         let clipped =
             |begin: u64, end: u64| end.min(end_cycle).saturating_sub(begin.max(start_cycle));
         let mut stack = self.pages[page_index]
+            .borrow()
             .initial_stack
             .iter()
             .map(|open| (open.timer, open.start_cycle, 0_u64))
             .collect::<Vec<_>>();
         'pages: for page in &self.pages[page_index..] {
             let mut continue_page = true;
-            page.for_each_entry(|_entry_index, cycle, timer| {
+            page.borrow().for_each_entry(|_entry_index, cycle, timer| {
                 if cycle > end_cycle {
                     continue_page = false;
                     return false;
@@ -912,46 +1068,6 @@ impl CpuMonotonicTimelineBuilder {
                 page.encode();
             }
         }
-        let entry_count = self
-            .threads
-            .values()
-            .flat_map(|timeline| &timeline.pages)
-            .map(|page| page.entry_count() as u64)
-            .sum::<u64>();
-        let completed_scope_count = self
-            .threads
-            .values()
-            .map(|timeline| timeline.completed_scope_count)
-            .sum::<u64>();
-        let page_count = self
-            .threads
-            .values()
-            .map(|timeline| timeline.pages.len() as u64)
-            .sum::<u64>();
-        let payload_bytes = self.threads.values().map(thread_payload_bytes).sum::<u64>();
-        let uncompressed_payload_bytes = entry_count
-            .saturating_mul(8)
-            .saturating_add(self.begin_count.saturating_mul(4))
-            .saturating_add(
-                self.threads
-                    .values()
-                    .flat_map(|timeline| &timeline.pages)
-                    .map(|page| {
-                        ((page.begin_bits.len() + page.metadata_bits.len()) * size_of::<u64>())
-                            as u64
-                    })
-                    .sum::<u64>(),
-            );
-        let column_allocated_bytes = self
-            .threads
-            .values()
-            .map(thread_column_allocated_bytes)
-            .sum::<u64>();
-        let page_allocated_bytes = self
-            .threads
-            .values()
-            .map(thread_page_allocated_bytes)
-            .sum::<u64>();
         let mut specs = self.specs.into_values().collect::<Vec<_>>();
         specs.sort_unstable_by_key(|spec| spec.id);
         specs.shrink_to_fit();
@@ -962,34 +1078,19 @@ impl CpuMonotonicTimelineBuilder {
         let catalog_allocated_bytes = (specs.capacity() * size_of::<SpecCatalogRecord>()
             + metadata.capacity() * size_of::<MetadataCatalogRecord>()
             + self.strings.capacity()) as u64;
-        let allocated_bytes = column_allocated_bytes
-            .saturating_add(page_allocated_bytes)
-            .saturating_add(catalog_allocated_bytes);
-        let stats = CpuMonotonicTimelineStats {
-            thread_count: self.threads.len() as u64,
-            page_count,
-            entry_count,
-            begin_count: self.begin_count,
-            completed_scope_count,
-            event_count: specs.len().saturating_add(metadata.len()) as u64,
-            payload_bytes,
-            uncompressed_payload_bytes,
-            allocated_bytes,
-            column_allocated_bytes,
-            page_allocated_bytes,
+        let stats = timeline_stats(
+            &self.threads,
+            self.begin_count,
+            specs.len().saturating_add(metadata.len()) as u64,
             catalog_allocated_bytes,
-            bytes_per_begin: payload_bytes
-                .saturating_add(self.begin_count.saturating_sub(1))
-                .checked_div(self.begin_count)
-                .unwrap_or(0),
-        };
+        );
         CpuMonotonicTimelineIndex {
             info: CpuTimelineIndexInfo {
                 source_bytes: source.source_bytes,
                 source_fingerprint: source.fingerprint,
                 cycle_frequency,
                 total_interval_count: self.begin_count,
-                indexed_interval_count: completed_scope_count,
+                indexed_interval_count: stats.completed_scope_count,
                 truncated: false,
                 begin_cycle: self.begin_cycle,
                 end_cycle: self.end_cycle,
@@ -1047,6 +1148,70 @@ impl CpuMonotonicTimelineSink for CpuMonotonicTimelineBuilder {
     fn append_end(&mut self, thread_id: u16, cycle: u64) {
         self.threads.entry(thread_id).or_default().append_end(cycle);
         self.end_cycle = Some(self.end_cycle.map_or(cycle, |end| end.max(cycle)));
+    }
+}
+
+/// Storage facts of finished (encoded) threads.
+fn timeline_stats(
+    threads: &FxHashMap<u16, ThreadTimeline>,
+    begin_count: u64,
+    event_count: u64,
+    catalog_allocated_bytes: u64,
+) -> CpuMonotonicTimelineStats {
+    let entry_count = threads
+        .values()
+        .flat_map(|timeline| &timeline.pages)
+        .map(|page| page.entry_count() as u64)
+        .sum::<u64>();
+    let completed_scope_count = threads
+        .values()
+        .map(|timeline| timeline.completed_scope_count)
+        .sum::<u64>();
+    let page_count = threads
+        .values()
+        .map(|timeline| timeline.pages.len() as u64)
+        .sum::<u64>();
+    let payload_bytes = threads.values().map(thread_payload_bytes).sum::<u64>();
+    let uncompressed_payload_bytes = entry_count
+        .saturating_mul(8)
+        .saturating_add(begin_count.saturating_mul(4))
+        .saturating_add(
+            threads
+                .values()
+                .flat_map(|timeline| &timeline.pages)
+                .map(|page| {
+                    ((page.begin_bits.len() + page.metadata_bits.len()) * size_of::<u64>()) as u64
+                })
+                .sum::<u64>(),
+        );
+    let column_allocated_bytes = threads
+        .values()
+        .map(thread_column_allocated_bytes)
+        .sum::<u64>();
+    let page_allocated_bytes = threads
+        .values()
+        .map(thread_page_allocated_bytes)
+        .sum::<u64>();
+    let allocated_bytes = column_allocated_bytes
+        .saturating_add(page_allocated_bytes)
+        .saturating_add(catalog_allocated_bytes);
+    CpuMonotonicTimelineStats {
+        thread_count: threads.len() as u64,
+        page_count,
+        entry_count,
+        begin_count,
+        completed_scope_count,
+        event_count,
+        payload_bytes,
+        uncompressed_payload_bytes,
+        allocated_bytes,
+        column_allocated_bytes,
+        page_allocated_bytes,
+        catalog_allocated_bytes,
+        bytes_per_begin: payload_bytes
+            .saturating_add(begin_count.saturating_sub(1))
+            .checked_div(begin_count)
+            .unwrap_or(0),
     }
 }
 
@@ -1127,6 +1292,9 @@ fn read_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
     for shift in (0..=63).step_by(7) {
         let byte = *input.get(*cursor)?;
         *cursor += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some(value);
@@ -1135,23 +1303,23 @@ fn read_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
     None
 }
 
-fn zigzag_delta(value: u64, previous: u64) -> u64 {
-    if value >= previous {
-        value.saturating_sub(previous).saturating_mul(2)
-    } else {
-        previous
-            .saturating_sub(value)
-            .saturating_mul(2)
-            .saturating_add(1)
-    }
+/// Signed deltas use the two's-complement difference so all u64 values
+/// round-trip, including transitions across the ends of the counter range.
+pub(crate) fn zigzag_delta(value: u64, previous: u64) -> u64 {
+    let delta = value.wrapping_sub(previous) as i64;
+    ((delta as u64) << 1) ^ ((delta >> 63) as u64)
 }
 
-fn apply_zigzag_delta(previous: u64, encoded: u64) -> u64 {
-    let magnitude = encoded >> 1;
-    if encoded & 1 == 0 {
-        previous.saturating_add(magnitude)
+pub(crate) fn apply_zigzag_delta(previous: u64, encoded: u64) -> u64 {
+    let delta = (encoded >> 1) ^ 0_u64.wrapping_sub(encoded & 1);
+    previous.wrapping_add(delta)
+}
+
+fn apply_cycle_delta(previous: u64, delta: u64, unsigned: bool) -> Option<u64> {
+    if unsigned {
+        previous.checked_add(delta)
     } else {
-        previous.saturating_sub(magnitude)
+        Some(apply_zigzag_delta(previous, delta))
     }
 }
 
@@ -1255,7 +1423,7 @@ mod tests {
         assert_eq!(result.intervals[0].end_cycle, 35);
         assert_eq!(result.intervals[1].name, "inner");
         assert_eq!(result.intervals[1].end_cycle, 30);
-        assert_eq!(index.stats().payload_bytes, 22);
+        assert_eq!(index.stats().payload_bytes, 21);
         assert_eq!(index.stats().uncompressed_payload_bytes, 56);
     }
 

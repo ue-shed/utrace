@@ -114,6 +114,7 @@ pub struct ByteRange {
 
 /// Progress of a session call.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Step<T> {
     /// Fetch these ranges, supply them, and call again.
     Need(Vec<ByteRange>),
@@ -123,19 +124,83 @@ pub enum Step<T> {
 #[derive(Default)]
 struct SupplyState {
     len: u64,
-    /// Supplied bytes by start offset.
+    /// Disjoint, non-touching intervals of supplied bytes by start offset.
     buffers: BTreeMap<u64, Vec<u8>>,
     /// Ranges asked for but not supplied, from the failed read.
     missing: Vec<(u64, usize)>,
     stats: ReadStats,
+    supplied_this_round: bool,
 }
 
 impl SupplyState {
-    fn find(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+    fn find(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
         let (start, bytes) = self.buffers.range(..=offset).next_back()?;
         let from = usize::try_from(offset - start).ok()?;
         let to = from.checked_add(len)?;
-        bytes.get(from..to).map(<[u8]>::to_vec)
+        bytes.get(from..to)
+    }
+
+    fn supply(&mut self, offset: u64, bytes: Vec<u8>) {
+        let len = bytes.len() as u64;
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if len == 0 || end > self.len {
+            return;
+        }
+        self.stats.requests += 1;
+        self.stats.bytes += len;
+        if !std::mem::replace(&mut self.supplied_this_round, true) {
+            self.stats.round_trips += 1;
+        }
+
+        // Incoming bytes take precedence over any cached bytes in [offset, end),
+        // while preserving cached bytes strictly before `offset` or after `end`.
+        // A buffer touching or overlapping the start is truncated and extended
+        // in place, so increasing adjacent supplies grow it geometrically
+        // instead of recopying it each time.
+        let mut merged_start = offset;
+        let mut prefix = None;
+        let mut suffix = Vec::new();
+        let touching = self
+            .buffers
+            .range(..=offset)
+            .next_back()
+            .filter(|(start, previous)| **start + previous.len() as u64 >= offset)
+            .map(|(&start, _)| start);
+        if let Some(start) = touching {
+            let mut previous = self.buffers.remove(&start).expect("buffer found above");
+            if start + previous.len() as u64 > end {
+                suffix.extend_from_slice(&previous[(end - start) as usize..]);
+            }
+            previous.truncate((offset - start) as usize);
+            merged_start = start;
+            prefix = Some(previous);
+        }
+        let following = self
+            .buffers
+            .range(offset..=end)
+            .map(|(&next, _)| next)
+            .collect::<Vec<_>>();
+        for next in following {
+            let buffer = self.buffers.remove(&next).expect("buffer listed above");
+            if next + buffer.len() as u64 > end {
+                suffix.extend_from_slice(&buffer[(end - next) as usize..]);
+            }
+        }
+
+        let mut merged = match prefix {
+            Some(mut prefix) if !prefix.is_empty() => {
+                prefix.extend_from_slice(&bytes);
+                prefix
+            }
+            _ => bytes,
+        };
+        merged.extend_from_slice(&suffix);
+        self.buffers.insert(merged_start, merged);
     }
 }
 
@@ -171,10 +236,7 @@ impl RangeSource for SupplySource {
                 "index bytes not supplied yet",
             ));
         }
-        state.stats.requests += ranges.len() as u64;
-        state.stats.round_trips += 1;
-        state.stats.bytes += ranges.iter().map(|(_, len)| *len as u64).sum::<u64>();
-        Ok(found.into_iter().map(Option::unwrap_or_default).collect())
+        Ok(found.into_iter().flatten().map(<[u8]>::to_vec).collect())
     }
 }
 
@@ -198,19 +260,28 @@ impl IndexSession {
     }
 
     /// Hand over bytes starting at `offset` (normally one requested range).
+    /// Empty ranges and ranges outside the index are ignored.
     pub fn supply(&mut self, offset: u64, bytes: Vec<u8>) {
-        self.state.borrow_mut().buffers.insert(offset, bytes);
+        self.state.borrow_mut().supply(offset, bytes);
     }
 
-    /// Bytes served to the index so far, counted like `CountingSource`.
+    /// Supplied ranges and bytes, with all supplies between attempts counted
+    /// as a single round trip.
     #[must_use]
     pub fn stats(&self) -> ReadStats {
         self.state.borrow().stats
     }
 
-    /// Drop supplied bytes. Decoded catalogs stay cached.
+    #[cfg(test)]
+    pub(super) fn read_profile(&self) -> Option<super::reader::ReadProfile> {
+        self.index.as_ref().map(TraceIndex::profile)
+    }
+
+    /// Drop supplied bytes. Decoded data stays cached.
     pub fn release_buffers(&mut self) {
-        self.state.borrow_mut().buffers.clear();
+        let mut state = self.state.borrow_mut();
+        state.buffers.clear();
+        state.supplied_this_round = false;
     }
 
     pub fn manifest(&self) -> Option<&Manifest> {
@@ -236,6 +307,7 @@ impl IndexSession {
 
     /// Read the trailer and manifest.
     pub fn open(&mut self) -> Result<Step<()>, IndexError> {
+        self.state.borrow_mut().supplied_this_round = false;
         if self.index.is_some() {
             return Ok(Step::Done(()));
         }
@@ -265,6 +337,82 @@ impl IndexSession {
                 Ok(Step::Done(response))
             }
             Err(error) => Ok(Step::Need(self.pending(error)?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SupplyState;
+
+    /// Adjacent supplies in increasing order extend the preceding buffer in
+    /// place, so the total copying stays linear in the bytes supplied.
+    #[test]
+    fn adjacent_supplies_extend_the_preceding_buffer_in_place() {
+        const CHUNK: usize = 64;
+        const CHUNKS: usize = 4_096;
+        let source = (0..CHUNK * CHUNKS)
+            .map(|byte| (byte % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut state = SupplyState {
+            len: source.len() as u64,
+            ..SupplyState::default()
+        };
+        let mut moves = 0;
+        let mut last = std::ptr::null();
+        for (index, chunk) in source.chunks(CHUNK).enumerate() {
+            state.supply((index * CHUNK) as u64, chunk.to_vec());
+            let buffer = state.buffers.get(&0).expect("one merged buffer");
+            if buffer.as_ptr() != last {
+                moves += 1;
+                last = buffer.as_ptr();
+            }
+        }
+        assert_eq!(state.buffers.len(), 1);
+        assert_eq!(state.buffers[&0], source);
+        // Geometric growth reallocates about log2(CHUNKS) times; recopying
+        // the prefix on every supply moves the buffer almost every time.
+        assert!(moves <= 2 * CHUNKS.ilog2() as usize, "{moves} moves");
+    }
+
+    /// Overlapping, bridging and nested supplies agree with a byte-by-byte
+    /// model where the latest supply wins, and buffers stay disjoint and
+    /// non-touching.
+    #[test]
+    fn supplies_match_a_latest_wins_model() {
+        const LEN: usize = 512;
+        let mut state = SupplyState {
+            len: LEN as u64,
+            ..SupplyState::default()
+        };
+        let mut model = [None::<u8>; LEN];
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for round in 0..2_000_u32 {
+            let offset = next() % LEN;
+            let len = 1 + next() % 48.min(LEN - offset);
+            let bytes = (0..len)
+                .map(|at| (round as usize * 7 + at) as u8)
+                .collect::<Vec<_>>();
+            for (at, byte) in bytes.iter().enumerate() {
+                model[offset + at] = Some(*byte);
+            }
+            state.supply(offset as u64, bytes);
+            let mut covered = [None::<u8>; LEN];
+            let mut previous_end = None;
+            for (&start, buffer) in &state.buffers {
+                assert!(previous_end.is_none_or(|end| end < start), "round {round}");
+                for (at, byte) in buffer.iter().enumerate() {
+                    covered[start as usize + at] = Some(*byte);
+                }
+                previous_end = Some(start + buffer.len() as u64);
+            }
+            assert_eq!(covered, model, "round {round}");
         }
     }
 }

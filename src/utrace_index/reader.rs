@@ -5,16 +5,19 @@
 //! overview chunks and GPU pages load per query. Every read goes through the
 //! caller's [`RangeSource`].
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::hash::Hash;
 use std::path::Path;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use super::IndexError;
+use super::cache::DecodeCache;
 use super::format::{
-    BLOB_REF_LEN, BlobRef, Codec, Cursor, DIRECTORY_ENTRY_LEN, DirectoryEntry, Manifest,
-    SectionEntry, SectionKind, TRAILER_LEN, ThreadEntry, checksum, decode_directory_entry,
+    BLOB_REF_LEN, BlobRef, Cursor, DIRECTORY_ENTRY_LEN, DirectoryEntry, Manifest, SectionEntry,
+    SectionKind, TRAILER_LEN, ThreadEntry, checksum, decode_directory_entry,
     decode_manifest_region, decode_trailer, inflate, inflate_blob,
 };
 use super::model::{
@@ -25,10 +28,22 @@ use super::source::{FileSource, RangeSource};
 use crate::utrace::{CpuTimelineQuery, CpuTimelineQueryResult, LogVerbosity};
 use crate::utrace_monotonic_timeline::Page;
 use crate::utrace_monotonic_timeline::persist::{
-    LoadedCatalog, LoadedQuery, PartialThread, QueryMetadata, Resolver, decode_page_body,
+    DiskPage, ElisionSummary, LoadedCatalog, LoadedQuery, PartialThread, QueryMetadata, Resolver,
+    decode_page_body,
 };
 use crate::utrace_timeline::CpuTimelineIndexInfo;
-use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult};
+use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, MAX_TIMER_STATS_ROWS};
+
+/// Maximum uncompressed bytes decoded in one batch before fetching or inflating.
+#[cfg(target_arch = "wasm32")]
+const MAX_BATCH_RAW_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BATCH_RAW_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum estimated decoded heap bytes retained by one batch load.
+#[cfg(target_arch = "wasm32")]
+const MAX_BATCH_DECODED_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BATCH_DECODED_BYTES: usize = 512 * 1024 * 1024;
 
 /// How the source trace was compared with the identity an index recorded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -127,11 +142,11 @@ pub(crate) struct MetadataBlock {
 
 /// Pages loaded for a query, with the metadata they resolve.
 pub(crate) struct LoadedPages {
-    pub(crate) pages: Vec<Page>,
+    pub(crate) pages: Vec<Arc<Page>>,
     pub(crate) resolver: Resolver,
 }
 
-/// An opened index. Sections are cached after their first load.
+/// An opened index with retained sections and byte-budgeted decoded data.
 pub struct TraceIndex<S> {
     profile: Cell<ReadProfile>,
     source: S,
@@ -145,9 +160,18 @@ pub struct TraceIndex<S> {
     pub(crate) postings: OnceCell<Vec<super::query::PostingsEntry>>,
     pub(crate) level_directory: OnceCell<Vec<super::overview::LevelChunk>>,
     pub(crate) gpu_directory: OnceCell<super::gpu::GpuDirectory>,
+    pub(crate) elision_directory: OnceCell<Vec<super::elision::ElisionBlock>>,
     frames: OnceCell<Vec<FrameRecord>>,
     bookmarks: OnceCell<LoadedBookmarks>,
     logs: OnceCell<LoadedLogs>,
+    pages: RefCell<DecodeCache<usize, DiskPage>>,
+    pub(super) scope_blocks:
+        RefCell<DecodeCache<super::query::ScopeBlock, super::query::ScopeBlockContents>>,
+    pub(super) scope_blobs: RefCell<DecodeCache<u32, super::query::ScopeBlob>>,
+    pub(super) level_chunks:
+        RefCell<DecodeCache<super::overview::LevelChunk, super::overview::LevelChunkContents>>,
+    pub(super) elision_blocks:
+        RefCell<DecodeCache<super::elision::ElisionBlock, Vec<ElisionSummary>>>,
 }
 
 impl<S: RangeSource> TraceIndex<S> {
@@ -185,9 +209,15 @@ impl<S: RangeSource> TraceIndex<S> {
             postings: OnceCell::new(),
             level_directory: OnceCell::new(),
             gpu_directory: OnceCell::new(),
+            elision_directory: OnceCell::new(),
             frames: OnceCell::new(),
             bookmarks: OnceCell::new(),
             logs: OnceCell::new(),
+            pages: RefCell::new(DecodeCache::new(32 * 1024 * 1024)),
+            scope_blocks: RefCell::new(DecodeCache::new(8 * 1024 * 1024)),
+            scope_blobs: RefCell::new(DecodeCache::new(8 * 1024 * 1024)),
+            level_chunks: RefCell::new(DecodeCache::new(16 * 1024 * 1024)),
+            elision_blocks: RefCell::new(DecodeCache::new(8 * 1024 * 1024)),
         })
     }
 
@@ -245,16 +275,92 @@ impl<S: RangeSource> TraceIndex<S> {
         blobs: &[BlobRef],
         what: &'static str,
     ) -> Result<Vec<Vec<u8>>, IndexError> {
+        let mut total_raw = 0_u64;
+        for blob in blobs {
+            total_raw = total_raw
+                .checked_add(u64::from(blob.raw_len))
+                .filter(|&sum| sum <= MAX_BATCH_RAW_BYTES)
+                .ok_or_else(|| {
+                    IndexError::ResourceLimit(format!(
+                        "{what} batch exceeds {MAX_BATCH_RAW_BYTES} decoded bytes"
+                    ))
+                })?;
+        }
         let ranges = blobs.iter().map(BlobRef::range).collect::<Vec<_>>();
         let stored = self.fetch(&ranges)?;
         let started = Stopwatch::start();
         let raw = blobs
             .iter()
             .zip(stored)
-            .map(|(blob, bytes)| inflate_blob(blob, bytes, what))
+            .map(|(blob, bytes)| inflate_blob(blob, bytes, self.manifest.blob_codec, what))
             .collect();
         self.charge(started, |profile| &mut profile.section_decode_ms);
         raw
+    }
+
+    /// Fetch and decode distinct misses together, keeping hits alive even
+    /// if loading this batch evicts them from the cache.
+    pub(super) fn load_cached<K: Copy + Eq + Hash, V>(
+        &self,
+        cache: &RefCell<DecodeCache<K, V>>,
+        keys: &[K],
+        locate: impl Fn(K) -> Result<BlobRef, IndexError>,
+        decode: impl Fn(K, Vec<u8>) -> Result<(V, usize), IndexError>,
+        what: &'static str,
+        phase: impl FnOnce(&mut ReadProfile) -> &mut f64,
+    ) -> Result<Vec<Arc<V>>, IndexError> {
+        let mut batch = FxHashMap::default();
+        let mut misses = Vec::new();
+        let mut ranges = Vec::new();
+        let mut total_raw = 0_u64;
+        {
+            let mut cache = cache.borrow_mut();
+            for &key in keys {
+                if let std::collections::hash_map::Entry::Vacant(slot) = batch.entry(key) {
+                    let hit = cache.get(key);
+                    if hit.is_none() {
+                        let blob = locate(key)?;
+                        total_raw = total_raw
+                            .checked_add(u64::from(blob.raw_len))
+                            .filter(|&sum| sum <= MAX_BATCH_RAW_BYTES)
+                            .ok_or_else(|| {
+                                IndexError::ResourceLimit(format!(
+                                    "{what} batch exceeds {MAX_BATCH_RAW_BYTES} decoded bytes"
+                                ))
+                            })?;
+                        misses.push((key, blob));
+                        ranges.push(blob.range());
+                    }
+                    slot.insert(hit);
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let stored = self.fetch(&ranges)?;
+            let started = Stopwatch::start();
+            let mut cache = cache.borrow_mut();
+            let mut decoded_bytes = 0_usize;
+            for ((key, blob), bytes) in misses.into_iter().zip(stored) {
+                let raw = inflate_blob(&blob, bytes, self.manifest.blob_codec, what)?;
+                let (value, heap_bytes) = decode(key, raw)?;
+                decoded_bytes = decoded_bytes
+                    .checked_add(heap_bytes.saturating_add(size_of::<V>()))
+                    .filter(|&sum| sum <= MAX_BATCH_DECODED_BYTES)
+                    .ok_or_else(|| {
+                        IndexError::ResourceLimit(format!(
+                            "{what} batch exceeds {MAX_BATCH_DECODED_BYTES} decoded memory bytes"
+                        ))
+                    })?;
+                let value = Arc::new(value);
+                cache.insert(key, Arc::clone(&value), heap_bytes);
+                batch.insert(key, Some(value));
+            }
+            self.charge(started, phase);
+        }
+        Ok(keys
+            .iter()
+            .map(|key| Arc::clone(batch[key].as_ref().expect("batch loaded")))
+            .collect())
     }
 
     pub(crate) fn info(&self) -> &CpuTimelineIndexInfo {
@@ -369,8 +475,13 @@ impl<S: RangeSource> TraceIndex<S> {
     /// Load the spec catalog and the page directory together, once.
     pub(crate) fn load_core(&self) -> Result<(&LoadedCatalog, &[DirectoryEntry]), IndexError> {
         if self.catalog.get().is_none() || self.directory.get().is_none() {
-            let fetched =
-                self.read_sections(&[SectionKind::SpecCatalog, SectionKind::PageDirectory])?;
+            // Lossy indexes' small summary directory rides along, saving a
+            // round for range timer statistics.
+            let fetched = self.read_sections(&[
+                SectionKind::SpecCatalog,
+                SectionKind::PageDirectory,
+                SectionKind::ElisionDirectory,
+            ])?;
             let started = Stopwatch::start();
             let mut fetched = fetched.into_iter();
             let specs = Self::require(SectionKind::SpecCatalog, fetched.next().flatten())?;
@@ -380,6 +491,9 @@ impl<S: RangeSource> TraceIndex<S> {
             }
             if self.directory.get().is_none() {
                 let _ = self.directory.set(self.decode_directory(&directory)?);
+            }
+            if let Some(elision) = fetched.next().flatten() {
+                self.set_elision_directory(&elision)?;
             }
             self.charge(started, |profile| &mut profile.section_decode_ms);
         }
@@ -415,7 +529,48 @@ impl<S: RangeSource> TraceIndex<S> {
         let mut cursor = Cursor::new(bytes);
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            entries.push(decode_directory_entry(&mut cursor, self.file_len)?);
+            entries.push(decode_directory_entry(
+                &mut cursor,
+                self.file_len,
+                self.manifest.blob_codec,
+            )?);
+        }
+        for thread in &self.manifest.threads {
+            let pages = entries.get(self.thread_pages(thread)).ok_or_else(|| {
+                IndexError::malformed("PageDirectory", "thread pages are outside the directory")
+            })?;
+            let mut page_begins = 0_u64;
+            let mut running_depth = 0_u64;
+            for page in pages {
+                if u64::from(page.stack_depth) != running_depth {
+                    return Err(IndexError::malformed(
+                        "PageDirectory",
+                        "page stack depth disagrees with preceding pages",
+                    ));
+                }
+                let begins = u64::from(page.begin_count);
+                let closes = u64::from(page.entry_count - page.begin_count);
+                page_begins = page_begins.checked_add(begins).ok_or_else(|| {
+                    IndexError::malformed("PageDirectory", "thread begin count overflows")
+                })?;
+                running_depth = running_depth
+                    .checked_add(begins)
+                    .and_then(|depth| depth.checked_sub(closes))
+                    .ok_or_else(|| {
+                        IndexError::malformed(
+                            "PageDirectory",
+                            "page closes exceed open stack depth",
+                        )
+                    })?;
+            }
+            if page_begins != thread.begin_count
+                || running_depth != thread.begin_count - thread.completed_scope_count
+            {
+                return Err(IndexError::malformed(
+                    "PageDirectory",
+                    "thread counts disagree with its pages",
+                ));
+            }
         }
         Ok(entries)
     }
@@ -436,7 +591,7 @@ impl<S: RangeSource> TraceIndex<S> {
         thread.first_page as usize..(thread.first_page + thread.page_count) as usize
     }
 
-    /// Fetch, verify and decode pages by global ordinal in one round trip.
+    /// Load pages by global ordinal, fetching any misses in one round trip.
     pub(crate) fn load_pages(&self, ordinals: &[usize]) -> Result<LoadedPages, IndexError> {
         let mut resolver = Resolver::default();
         if ordinals.is_empty() {
@@ -446,28 +601,38 @@ impl<S: RangeSource> TraceIndex<S> {
             });
         }
         let directory = self.directory()?;
-        let entries = ordinals
+        let decoded = self.load_cached(
+            &self.pages,
+            ordinals,
+            |ordinal| {
+                directory
+                    .get(ordinal)
+                    .map(|entry| entry.blob)
+                    .ok_or_else(|| {
+                        IndexError::malformed("PageDirectory", "page ordinal out of range")
+                    })
+            },
+            |ordinal, body| {
+                let entry = &directory[ordinal];
+                let page = decode_page_body(
+                    &body,
+                    entry.begin_cycle,
+                    entry.end_cycle,
+                    self.manifest.page_quantum(),
+                )?;
+                let heap_bytes = page.heap_bytes();
+                Ok((page, heap_bytes))
+            },
+            "page",
+            |profile| &mut profile.page_decode_ms,
+        )?;
+        let pages = decoded
             .iter()
-            .map(|&ordinal| {
-                directory.get(ordinal).copied().ok_or_else(|| {
-                    IndexError::malformed("PageDirectory", "page ordinal out of range")
-                })
+            .map(|page| {
+                resolver.extend(&page.metadata);
+                Arc::clone(&page.page)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let ranges = entries
-            .iter()
-            .map(|entry| entry.blob.range())
-            .collect::<Vec<_>>();
-        let stored = self.fetch(&ranges)?;
-        let started = Stopwatch::start();
-        let mut pages = Vec::with_capacity(entries.len());
-        for (entry, bytes) in entries.iter().zip(stored) {
-            let body = inflate_blob(&entry.blob, bytes, "page")?;
-            let page = decode_page_body(&body, entry.begin_cycle, entry.end_cycle)?;
-            resolver.extend(&page.metadata);
-            pages.push(page.page);
-        }
-        self.charge(started, |profile| &mut profile.page_decode_ms);
+            .collect();
         Ok(LoadedPages { pages, resolver })
     }
 
@@ -485,12 +650,30 @@ impl<S: RangeSource> TraceIndex<S> {
         let pages = directory
             .get(self.thread_pages(thread))
             .ok_or_else(|| IndexError::malformed("Thread", "pages are outside the directory"))?;
-        if pages.is_empty() {
+        // Keep equality at the boundaries, since the walk itself is
+        // inclusive and its callers apply their own overlap rules.
+        if pages.is_empty()
+            || thread.begin_cycle > end_cycle
+            || (thread.end_cycle < start_cycle
+                && thread.begin_count == thread.completed_scope_count)
+        {
             return Ok(first..first);
         }
-        let begin = pages
+        let mut begin = pages
             .partition_point(|page| page.begin_cycle <= start_cycle)
             .saturating_sub(1);
+        // A page ending before the range is needed only to carry open scopes
+        // forward. The next checkpoint tells us when the gap has no live scopes.
+        if pages[begin].end_cycle < start_cycle
+            && pages
+                .get(begin + 1)
+                .is_some_and(|next| next.stack_depth == 0)
+        {
+            begin += 1;
+            if pages[begin].begin_cycle > end_cycle {
+                return Ok(first + begin..first + begin);
+            }
+        }
         let end = pages[begin..]
             .iter()
             .position(|page| page.begin_cycle > end_cycle)
@@ -600,9 +783,39 @@ impl<S: RangeSource> TraceIndex<S> {
 
     /// Timer statistics for a half-open range, as
     /// `CpuMonotonicTimelineIndex::aggregate_timers` returns them.
+    ///
+    /// On a lossy index with elision summaries, the summaries of the pages
+    /// the range touches on the selected threads are added (prorated for
+    /// pages partly inside it) and the result is marked approximate.
     pub fn timer_stats(
         &self,
         query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, IndexError> {
+        self.timer_stats_with(query, true, MAX_TIMER_STATS_ROWS)
+    }
+
+    /// Timer statistics of the stored scopes only, as the in-memory
+    /// timeline after the build's reduction answers them.
+    pub(crate) fn stored_timer_stats(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, IndexError> {
+        self.timer_stats_with(query, false, MAX_TIMER_STATS_ROWS)
+    }
+
+    /// [`Self::timer_stats`] without the response row cap, for verification.
+    pub(crate) fn timer_stats_uncapped(
+        &self,
+        query: &CpuTimerStatsQuery,
+    ) -> Result<CpuTimerStatsResult, IndexError> {
+        self.timer_stats_with(query, true, usize::MAX)
+    }
+
+    fn timer_stats_with(
+        &self,
+        query: &CpuTimerStatsQuery,
+        summaries: bool,
+        max_rows: usize,
     ) -> Result<CpuTimerStatsResult, IndexError> {
         let full = self.full_range();
         let start = query.start_cycle.unwrap_or(full.start_cycle);
@@ -612,6 +825,18 @@ impl<S: RangeSource> TraceIndex<S> {
             (Vec::new(), Resolver::default())
         } else {
             self.range_threads(query.thread_id, start, end)?
+        };
+        let elision = if summaries && start < end {
+            self.range_elision(
+                query.thread_id,
+                CycleRange {
+                    start_cycle: start,
+                    end_cycle: end,
+                },
+                None,
+            )?
+        } else {
+            None
         };
         let query = CpuTimerStatsQuery {
             start_cycle: Some(start),
@@ -631,7 +856,12 @@ impl<S: RangeSource> TraceIndex<S> {
             info: &self.info,
             incomplete: self.incomplete(),
         }
-        .timers(threads, &query)?;
+        .timers(
+            threads,
+            &query,
+            elision.as_ref().map(|elision| &elision.corrections),
+            max_rows,
+        )?;
         if !searching {
             let names =
                 self.rendered_names(result.timers.iter().filter_map(|row| row.metadata_id))?;
@@ -659,7 +889,7 @@ impl<S: RangeSource> TraceIndex<S> {
                 first_id: cursor.u32("MetadataBlock.FirstId")?,
                 last_id: cursor.u32("MetadataBlock.LastId")?,
                 rows: cursor.u32("MetadataBlock.Rows")?,
-                blob: BlobRef::decode(&mut cursor.reader, self.file_len)?,
+                blob: BlobRef::decode(&mut cursor.reader, self.file_len, self.manifest.blob_codec)?,
             };
             if block.first_id > block.last_id
                 || blocks
@@ -945,10 +1175,7 @@ fn inflate_section(entry: &SectionEntry, stored: Vec<u8>) -> Result<Vec<u8>, Ind
             "checksum mismatch",
         ));
     }
-    match entry.codec {
-        Codec::Raw => Ok(stored),
-        Codec::Lz4 => inflate(&stored, entry.raw_len as usize, "section"),
-    }
+    inflate(entry.codec, stored, entry.raw_len as usize, "section")
 }
 
 pub(crate) fn fixed_count(
@@ -956,7 +1183,7 @@ pub(crate) fn fixed_count(
     record_len: usize,
     what: &'static str,
 ) -> Result<usize, IndexError> {
-    if bytes.len() % record_len != 0 {
+    if !bytes.len().is_multiple_of(record_len) {
         return Err(IndexError::malformed(
             what,
             "section length is not a whole number of records",
@@ -989,17 +1216,4 @@ fn check_text(text: &[u8], (offset, len): TextRef, what: &'static str) -> Result
 
 fn text_of(text: &[u8], (offset, len): TextRef) -> String {
     String::from_utf8_lossy(&text[offset as usize..offset as usize + len as usize]).into_owned()
-}
-
-pub(crate) fn read_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
-    let mut value = 0_u64;
-    for shift in (0..=63).step_by(7) {
-        let byte = *input.get(*cursor)?;
-        *cursor += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-    None
 }
