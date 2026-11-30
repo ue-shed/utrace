@@ -2,16 +2,54 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-11-30
+
+This release makes UTrace indexes small enough to keep and share. The same
+Hex 30 s benchmark index is 49.6 MB exact (85.9 MB in 0.4.0), 20.7 MB with
+the opt-in lossy flags, and under 9 MB when only the interesting windows keep
+their detail. A browser or Node program can now open an index with range
+reads, fetching only what a view needs.
+
+### Changed
+
+- **Index format version 3.** Indexes from 0.4.0 (version 2) and older are
+  rebuilt next to a trace target and rejected when given explicitly.
+  - Blobs are compressed with pure-Rust DEFLATE by default; `index build
+    --codec deflate|lz4|none` picks another codec.
+  - CPU pages store unsigned cycle deltas from the page start and a per-page
+    timer palette.
+  - Scope instance rows are no longer duplicated per scope by default
+    (`--row-cap 0`): ranged `instances` and `callers` come from the pages.
+    Scope records are stored in compressed blocks of 256.
+  - GPU pages and frames are stored column by column.
+  - Every build keeps only the spec, metadata, log point and GPU name
+    catalog entries its pages and events use.
+  - CPU pages are split at gaps of 1.5 s or more.
+- Index reads are bounded: decoded pages, scope blocks and overview chunks
+  share byte-budgeted caches, and batched reads have raw and decoded byte
+  limits.
+
 ### Added
 
-- `uasset utrace index build --min-scope-us <x> --time-resolution-us <x>`:
-  opt-in lossy indexes. The first drops CPU scopes that ended and lasted less
-  than `x` microseconds, keeping each timer's elided count and total time in
-  the scope tables (`elided_instance_count`, `elided_duration_cycles`); the
-  second stores CPU timestamps rounded down to multiples of `x` microseconds.
-  Frames, the digest, dashboard, bookmarks, logs and GPU intervals stay
-  exact; the manifest records `cycle_quantum` and `scope_elision`. Exact
-  builds are unchanged byte for byte. `index verify` accepts both flags.
+- `index build --slim-dashboard` (leaves out the dashboard's per-thread and
+  per-scope tables, which the index answers itself) and `--no-dashboard`.
+- Windowed builds: `index build --window <start>:<end>` (repeatable) or
+  `--auto-windows` (the digest's windows) keep full CPU and GPU detail only
+  inside the windows, in one pass over the trace. Frames, the digest,
+  bookmarks, logs and the dashboard still cover the whole capture, and the
+  manifest lists `kept_windows`. `--no-scopes` leaves out the scope tables.
+  GPU work is kept per queue: on a queue whose timestamps share the CPU
+  clock, an interval is kept when it overlaps a window or a CPU frame that
+  overlaps one, and GPU frames are kept whole; other queues keep everything.
+- Lossy builds: `index build --min-scope-us <x> --time-resolution-us <x>`.
+  The first drops CPU scopes that ended and lasted less than `x`
+  microseconds, keeping each timer's elided count and total time in the
+  scope tables (`elided_instance_count`, `elided_duration_cycles`); the
+  second stores CPU timestamps rounded down to multiples of `x`
+  microseconds. Frames, the digest, dashboard, bookmarks, logs and GPU
+  intervals stay exact; the manifest records `cycle_quantum` and
+  `scope_elision`. Exact builds are unchanged byte for byte. With windows,
+  scopes are chosen on their source cycles before rounding.
 - Lossy indexes built with `--min-scope-us` store a compact summary of the
   dropped scopes per CPU page (new `ElisionDirectory` section and
   `ElisionSummaries` region, about 0.75 MB on the Hex 30 s benchmark).
@@ -20,8 +58,36 @@
   prorated for pages partly inside the range. Such results carry
   `approximate: true`. Ranged `instances` and `callers` report the range's
   elided totals instead of the whole capture's (`elided_approximate` when
-  prorated). `index verify` checks the summaries against the exact timeline.
+  prorated).
+- `index verify` takes the lossy flags and checks a windowed or lossy index
+  against the exact timeline: kept intervals, GPU frames and counts, elided
+  totals and elision summaries.
 - `index info` prints `detail: exact` for exact indexes.
+- npm: `@ue-shed/utrace-parser-wasm/index-reader` opens a `.utidx` in the
+  browser or Node over byte ranges (`openUtraceIndex`, `UtraceIndexClient`,
+  `UtraceIndexSession`, `urlBackend`, `fileBackend`, `bufferBackend`), with
+  TypeScript types for the manifest, including `kept_windows` and the codec.
+  Sessions now also answer call trees.
+
+### Fixed
+
+- Ranged `instances` and `callers` list a scope left open after its thread's
+  last event.
+- Supplying adjacent byte ranges to an index session no longer copies the
+  whole buffered prefix each time.
+- A GPU query without a range lists every stored interval, including a
+  zero-length one at timestamp zero.
+- Index sessions merge overlapping supplied ranges with the newest bytes
+  winning, and count retries once.
+
+### Known limitations
+
+- In a lossy windowed index, when a thread stores no page in a kept window,
+  that window's dropped scopes on the thread are summarized on its page in
+  a neighbouring window, so a range over that other window counts them.
+  Whole-capture and whole-thread totals are right.
+- Captures over 1 GiB, or long enough to wrap the 24-bit event serial, are
+  not decoded yet.
 
 ## 0.4.0 - 2026-11-29
 

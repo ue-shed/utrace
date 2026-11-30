@@ -20,7 +20,7 @@ The command-line tool is `uasset`.
 - **From source** (Rust 1.88 or later):
 
   ```text
-  cargo install --locked --git https://github.com/ue-shed/utrace --tag v0.4.0 --bin uasset --features utrace-parallel,utrace-symbols utrace-parser
+  cargo install --locked --git https://github.com/ue-shed/utrace --tag v0.5.0 --bin uasset --features utrace-parallel,utrace-symbols utrace-parser
   ```
 
   The package name at the end is needed because the repository also holds a
@@ -30,7 +30,7 @@ To use the library from Rust, depend on a tag. The crate is not on crates.io
 because it depends on `uasset-parser` from git:
 
 ```toml
-utrace-parser = { git = "https://github.com/ue-shed/utrace", tag = "v0.4.0" }
+utrace-parser = { git = "https://github.com/ue-shed/utrace", tag = "v0.5.0" }
 ```
 
 From JavaScript, use the npm package
