@@ -159,48 +159,47 @@ impl SupplyState {
 
         // Incoming bytes take precedence over any cached bytes in [offset, end),
         // while preserving cached bytes strictly before `offset` or after `end`.
+        // A buffer touching or overlapping the start is truncated and extended
+        // in place, so increasing adjacent supplies grow it geometrically
+        // instead of recopying it each time.
         let mut merged_start = offset;
-        let mut prefix = Vec::new();
+        let mut prefix = None;
         let mut suffix = Vec::new();
-        let mut remove = Vec::new();
-
-        if let Some((&start, previous)) = self.buffers.range(..=offset).next_back() {
-            let prev_end = start + previous.len() as u64;
-            if prev_end >= offset {
-                merged_start = start;
-                let keep_prefix = (offset - start) as usize;
-                prefix.extend_from_slice(&previous[..keep_prefix]);
-                if prev_end > end {
-                    let suffix_from = (end - start) as usize;
-                    suffix.extend_from_slice(&previous[suffix_from..]);
-                }
-                remove.push(start);
+        let touching = self
+            .buffers
+            .range(..=offset)
+            .next_back()
+            .filter(|(start, previous)| **start + previous.len() as u64 >= offset)
+            .map(|(&start, _)| start);
+        if let Some(start) = touching {
+            let mut previous = self.buffers.remove(&start).expect("buffer found above");
+            if start + previous.len() as u64 > end {
+                suffix.extend_from_slice(&previous[(end - start) as usize..]);
             }
+            previous.truncate((offset - start) as usize);
+            merged_start = start;
+            prefix = Some(previous);
         }
-        for (&next, following) in self.buffers.range(offset..=end) {
-            if remove.last() == Some(&next) {
-                continue;
+        let following = self
+            .buffers
+            .range(offset..=end)
+            .map(|(&next, _)| next)
+            .collect::<Vec<_>>();
+        for next in following {
+            let buffer = self.buffers.remove(&next).expect("buffer listed above");
+            if next + buffer.len() as u64 > end {
+                suffix.extend_from_slice(&buffer[(end - next) as usize..]);
             }
-            let next_end = next + following.len() as u64;
-            if next_end > end {
-                let suffix_from = (end - next) as usize;
-                suffix.extend_from_slice(&following[suffix_from..]);
-            }
-            remove.push(next);
-        }
-        for key in remove {
-            self.buffers.remove(&key);
         }
 
-        let merged = if prefix.is_empty() && suffix.is_empty() {
-            bytes
-        } else {
-            let mut merged = Vec::with_capacity(prefix.len() + bytes.len() + suffix.len());
-            merged.extend_from_slice(&prefix);
-            merged.extend_from_slice(&bytes);
-            merged.extend_from_slice(&suffix);
-            merged
+        let mut merged = match prefix {
+            Some(mut prefix) if !prefix.is_empty() => {
+                prefix.extend_from_slice(&bytes);
+                prefix
+            }
+            _ => bytes,
         };
+        merged.extend_from_slice(&suffix);
         self.buffers.insert(merged_start, merged);
     }
 }
@@ -338,6 +337,82 @@ impl IndexSession {
                 Ok(Step::Done(response))
             }
             Err(error) => Ok(Step::Need(self.pending(error)?)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SupplyState;
+
+    /// Adjacent supplies in increasing order extend the preceding buffer in
+    /// place, so the total copying stays linear in the bytes supplied.
+    #[test]
+    fn adjacent_supplies_extend_the_preceding_buffer_in_place() {
+        const CHUNK: usize = 64;
+        const CHUNKS: usize = 4_096;
+        let source = (0..CHUNK * CHUNKS)
+            .map(|byte| (byte % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut state = SupplyState {
+            len: source.len() as u64,
+            ..SupplyState::default()
+        };
+        let mut moves = 0;
+        let mut last = std::ptr::null();
+        for (index, chunk) in source.chunks(CHUNK).enumerate() {
+            state.supply((index * CHUNK) as u64, chunk.to_vec());
+            let buffer = state.buffers.get(&0).expect("one merged buffer");
+            if buffer.as_ptr() != last {
+                moves += 1;
+                last = buffer.as_ptr();
+            }
+        }
+        assert_eq!(state.buffers.len(), 1);
+        assert_eq!(state.buffers[&0], source);
+        // Geometric growth reallocates about log2(CHUNKS) times; recopying
+        // the prefix on every supply moves the buffer almost every time.
+        assert!(moves <= 2 * CHUNKS.ilog2() as usize, "{moves} moves");
+    }
+
+    /// Overlapping, bridging and nested supplies agree with a byte-by-byte
+    /// model where the latest supply wins, and buffers stay disjoint and
+    /// non-touching.
+    #[test]
+    fn supplies_match_a_latest_wins_model() {
+        const LEN: usize = 512;
+        let mut state = SupplyState {
+            len: LEN as u64,
+            ..SupplyState::default()
+        };
+        let mut model = [None::<u8>; LEN];
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for round in 0..2_000_u32 {
+            let offset = next() % LEN;
+            let len = 1 + next() % 48.min(LEN - offset);
+            let bytes = (0..len)
+                .map(|at| (round as usize * 7 + at) as u8)
+                .collect::<Vec<_>>();
+            for (at, byte) in bytes.iter().enumerate() {
+                model[offset + at] = Some(*byte);
+            }
+            state.supply(offset as u64, bytes);
+            let mut covered = [None::<u8>; LEN];
+            let mut previous_end = None;
+            for (&start, buffer) in &state.buffers {
+                assert!(previous_end.is_none_or(|end| end < start), "round {round}");
+                for (at, byte) in buffer.iter().enumerate() {
+                    covered[start as usize + at] = Some(*byte);
+                }
+                previous_end = Some(start + buffer.len() as u64);
+            }
+            assert_eq!(covered, model, "round {round}");
         }
     }
 }
