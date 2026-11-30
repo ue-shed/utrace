@@ -1,6 +1,8 @@
 //! Edge cases in windowed and lossy indexes raised in review of the v3 format.
 
 use super::*;
+use crate::utrace::GpuTimelineMemoryIndex;
+use crate::utrace_progress::ProgressiveFrameTiming;
 
 /// Thread 1: an instance left open on a thread that goes idle is listed by
 /// ranged queries after the thread's last event, from rows and from pages.
@@ -61,4 +63,181 @@ fn open_instance_after_the_threads_last_event_is_listed_from_postings() {
             assert_eq!(left.inclusive_cycles, right.inclusive_cycles, "{range:?}");
         }
     }
+}
+
+/// `(queue, frame, start, end, name)` GPU work intervals.
+fn gpu_index(intervals: &[(u32, Option<u32>, u64, u64, &str)]) -> GpuTimelineMemoryIndex {
+    let mut builder = GpuTimelineIndexBuilder::new(1_000).capturing_all(true);
+    for &(queue_id, frame, start, end, name) in intervals {
+        if builder.note(frame, start, end) == SinkAppetite::WantsRecord {
+            builder.record(
+                GpuTimelineIntervalView {
+                    queue_id,
+                    kind: GpuTimelineIntervalKind::Work,
+                    spec_id: None,
+                    name,
+                    start_timestamp: start,
+                    end_timestamp: end,
+                    duration: end - start,
+                },
+                frame,
+            );
+        }
+    }
+    builder.finish()
+}
+
+fn cpu_frames(bounds: &[(u64, u64)]) -> Vec<ProgressiveFrameTiming> {
+    bounds
+        .iter()
+        .enumerate()
+        .map(
+            |(number, &(begin_cycle, end_cycle))| ProgressiveFrameTiming {
+                frame_number: number as u64,
+                frame_type: 0,
+                begin_cycle,
+                end_cycle,
+                duration_cycles: end_cycle - begin_cycle,
+                duration_seconds: None,
+                gpu_submitted_work_count: 0,
+                gpu_submitted_work_cycles: 0,
+            },
+        )
+        .collect()
+}
+
+fn write_windowed_gpu(
+    timeline: &CpuMonotonicTimelineIndex,
+    frames: &[ProgressiveFrameTiming],
+    gpu: &GpuTimelineMemoryIndex,
+    windows: &[CycleRange],
+) -> Vec<u8> {
+    let info = timeline.info();
+    let annotations = annotations();
+    let mut bytes = Vec::new();
+    write_index(
+        &WriteInput {
+            source: &SourceRecord {
+                name: "gpu-windows.utrace".into(),
+                bytes: info.source_bytes,
+                fingerprint: info.source_fingerprint,
+                sample_hash: 0,
+            },
+            timeline,
+            thread_names: [(2_u32, "GameThread")].into_iter().collect(),
+            frames,
+            annotations: &annotations,
+            dashboard_interval_count: info.indexed_interval_count,
+            gpu: Some(gpu),
+            digest: None,
+            dashboard: None,
+            inventory: None,
+        },
+        BuildOptions {
+            windows: WindowSelection::Explicit(windows.to_vec()),
+            ..BuildOptions::default()
+        },
+        &mut bytes,
+    )
+    .unwrap();
+    bytes
+}
+
+/// CPU frames `[0, 500)` and `[500, 1000)` on a timeline spanning both.
+fn two_frame_timeline() -> (CpuMonotonicTimelineIndex, Vec<ProgressiveFrameTiming>) {
+    let timeline = index_from_events(
+        &[(1, "frame")],
+        &[
+            (2, 0, Some(CpuTimerRef::Spec(1))),
+            (2, 499, None),
+            (2, 500, Some(CpuTimerRef::Spec(1))),
+            (2, 999, None),
+        ],
+        b"two-frames",
+    );
+    (timeline, cpu_frames(&[(0, 500), (500, 1_000)]))
+}
+
+fn gpu_names(index: &Index<'_>, queue_id: Option<u32>) -> Vec<String> {
+    index
+        .gpu_intervals(&GpuQuery {
+            range: None,
+            queue_id,
+            limit: 100,
+        })
+        .unwrap()
+        .intervals
+        .into_iter()
+        .map(|interval| interval.name)
+        .collect()
+}
+
+/// Thread 3: one queue whose timestamps share the CPU clock does not make
+/// another queue's coincidental timestamp comparable with CPU windows.
+#[test]
+fn gpu_queues_on_another_clock_keep_their_detail_in_windowed_builds() {
+    let (timeline, frames) = two_frame_timeline();
+    let gpu = gpu_index(&[
+        (0, None, 150, 160, "InWindow"),
+        (0, None, 700, 710, "OutsideWindow"),
+        // Queue 1 counts from its own origin; one timestamp happens to land
+        // inside the CPU capture but outside the window.
+        (1, None, 1_000_000, 1_000_010, "Other0"),
+        (1, None, 1_000_020, 1_000_030, "Other1"),
+        (1, None, 800, 810, "OtherCoincidence"),
+    ]);
+    let bytes = write_windowed_gpu(&timeline, &frames, &gpu, &[CycleRange::new(100, 200)]);
+    let index = open(&bytes);
+    assert_eq!(gpu_names(&index, Some(0)), ["InWindow"]);
+    assert_eq!(
+        gpu_names(&index, Some(1)),
+        ["OtherCoincidence", "Other0", "Other1"]
+    );
+}
+
+/// Thread 4: GPU work of a CPU frame that overlaps a window is kept even
+/// when that work runs outside the window.
+#[test]
+fn windowed_builds_keep_gpu_work_of_overlapping_cpu_frames() {
+    let (timeline, frames) = two_frame_timeline();
+    let gpu = gpu_index(&[
+        (0, Some(0), 400, 420, "Frame0Work"),
+        (0, Some(1), 900, 920, "Frame1Work"),
+    ]);
+    let bytes = write_windowed_gpu(&timeline, &frames, &gpu, &[CycleRange::new(100, 300)]);
+    let index = open(&bytes);
+    let kept = index.gpu_frame(0, 100).unwrap();
+    assert_eq!(kept, gpu.query(0, Some(100)));
+    assert_eq!(kept.interval_count, 1);
+    assert_eq!(index.gpu_frame(1, 100).unwrap().interval_count, 0);
+    assert_eq!(gpu_names(&index, None), ["Frame0Work"]);
+}
+
+/// Thread 5: the verifier expects exactly the GPU frames the window keeps,
+/// and flags a kept frame that is missing or an excluded frame that is stored.
+#[test]
+fn gpu_verification_follows_the_window_selection() {
+    let (timeline, frames) = two_frame_timeline();
+    let gpu = gpu_index(&[
+        (0, Some(0), 150, 170, "Frame0Work"),
+        (0, Some(1), 900, 920, "Frame1Work"),
+    ]);
+    let bounds = timeline.info().begin_cycle.zip(timeline.info().end_cycle);
+    let mismatches = |bytes: &[u8], windows: &[CycleRange]| {
+        let mut checks = super::super::verify::Checks::default();
+        super::super::verify::gpu_checks(&gpu, &frames, bounds, windows, &open(bytes), &mut checks)
+            .unwrap();
+        assert!(!checks.0.is_empty());
+        checks.0.iter().map(|check| check.mismatches).sum::<u64>()
+    };
+    let window = [CycleRange::new(100, 200)];
+    let windowed = write_windowed_gpu(&timeline, &frames, &gpu, &window);
+    assert_eq!(mismatches(&windowed, &window), 0);
+    // An index holding frame 1 instead of frame 0, and one holding both.
+    let other = [CycleRange::new(800, 950)];
+    let wrong = write_windowed_gpu(&timeline, &frames, &gpu, &other);
+    assert!(mismatches(&wrong, &window) > 0);
+    let full = write_with(&timeline, BuildOptions::default(), Some(&gpu));
+    assert!(mismatches(&full, &window) > 0);
+    assert_eq!(mismatches(&full, &[]), 0);
 }

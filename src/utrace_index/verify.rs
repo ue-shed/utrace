@@ -31,6 +31,7 @@ use serde::Serialize;
 use super::IndexError;
 use super::build::{BuildOptions, Decoded, dashboard_bytes, decode_trace, write_index};
 use super::format::{Codec, SectionKind};
+use super::gpu::GpuRetention;
 use super::model::{
     ButterflyQuery, CallTreeQuery, CycleRange, FrameType, GpuQuery, InstanceQuery, IntervalQuery,
     OverviewSource, ScopeSelector,
@@ -39,7 +40,8 @@ use super::reader::TraceIndex;
 use super::session::{IndexRequest, IndexSession, Step};
 use super::source::{CountingSource, MemorySource, RangeSource};
 use crate::utrace::{
-    CpuTimelineQuery, DashboardOptions, read_event_registry, stream_cpu_scope_events,
+    CpuTimelineQuery, DashboardOptions, GpuTimelineDashboard, GpuTimelineMemoryIndex,
+    read_event_registry, stream_cpu_scope_events,
 };
 use crate::utrace_monotonic_timeline::persist::{
     ElidedScopes, NextPage, Reduction, RunEnd, ScopeVisitor, WalkFrame,
@@ -48,6 +50,7 @@ use crate::utrace_monotonic_timeline::persist::{
 use crate::utrace_monotonic_timeline::{
     CpuMonotonicTimelineIndex, CpuMonotonicTimelineSink, CpuTimelineCatalogSink, CpuTimerRef,
 };
+use crate::utrace_progress::ProgressiveFrameTiming;
 use crate::utrace_timer_stats::{CpuTimerStatsQuery, CpuTimerStatsResult, TimerGrouping};
 
 #[derive(Clone, Debug, Default)]
@@ -78,7 +81,8 @@ pub struct VerifyReport {
     pub elapsed_ms: f64,
 }
 
-struct Checks(Vec<VerifyCheck>);
+#[derive(Default)]
+pub(super) struct Checks(pub(super) Vec<VerifyCheck>);
 
 impl Checks {
     fn record(&mut self, name: impl Into<String>, compared: u64, mismatches: u64, detail: String) {
@@ -164,7 +168,15 @@ pub fn verify_trace(path: &Path, options: &VerifyOptions) -> Result<VerifyReport
         options,
         &mut checks,
     )?;
-    gpu_checks(&decoded, &index, &mut checks)?;
+    let info = decoded.timeline.info();
+    gpu_checks(
+        &decoded.gpu,
+        decoded.write_input().frames,
+        info.begin_cycle.zip(info.end_cycle),
+        &manifest.kept_windows,
+        &index,
+        &mut checks,
+    )?;
     embedded_sections(path, &decoded, &index, build, &mut checks)?;
     session_checks(&bytes, &index, &ranges, options, &mut checks)?;
 
@@ -1525,24 +1537,40 @@ fn scope_queries(
     Ok(())
 }
 
-fn gpu_checks(
-    decoded: &Decoded,
+/// GPU parity against the in-memory GPU index, restricted to the intervals
+/// and frames the build's window selection keeps.
+pub(super) fn gpu_checks(
+    memory: &GpuTimelineMemoryIndex,
+    frames: &[ProgressiveFrameTiming],
+    cpu_bounds: Option<(u64, u64)>,
+    kept_windows: &[CycleRange],
     index: &MemoryIndex<'_>,
     checks: &mut Checks,
 ) -> Result<(), IndexError> {
-    let memory = &decoded.gpu;
+    let (_, captured) = memory.captured();
+    let retention = GpuRetention::new(captured, kept_windows, cpu_bounds, frames);
     let mut compared = 0;
     let mut mismatches = 0;
     let mut first = String::new();
     let index_frames = index.gpu_frame_numbers()?;
+    let mut expected_frames = 0_usize;
     for frame in memory.frame_numbers().collect::<Vec<_>>() {
-        let expected = memory.query(frame, Some(10_000));
         let actual = index.gpu_frame(frame, 10_000)?;
         compared += 1;
-        if expected.truncated && expected.interval_count <= 10_000 {
-            // The in-memory index hit its global cap; nothing to compare.
-            continue;
-        }
+        let expected = if retention.keeps_frame(frame) {
+            expected_frames += 1;
+            let expected = memory.query(frame, Some(10_000));
+            if expected.truncated && expected.interval_count <= 10_000 {
+                // The in-memory index hit its global cap; nothing to compare.
+                continue;
+            }
+            expected
+        } else {
+            GpuTimelineDashboard {
+                frame_number: frame,
+                ..GpuTimelineDashboard::default()
+            }
+        };
         if expected != actual {
             mismatches += 1;
             if first.is_empty() {
@@ -1550,9 +1578,7 @@ fn gpu_checks(
             }
         }
     }
-    if index.manifest().kept_windows.is_empty()
-        && index_frames.len() != memory.frame_numbers().count()
-    {
+    if index_frames.len() != expected_frames {
         mismatches += 1;
         first.push_str(" frame sets differ");
     }
@@ -1562,27 +1588,25 @@ fn gpu_checks(
         mismatches,
         first,
     );
-    if !index.manifest().kept_windows.is_empty() {
-        return Ok(());
-    }
-    // Range queries against a direct scan of every captured interval.
-    let (_, captured) = memory.captured();
-    let (low, high) = captured
+    // Range queries against a direct scan of every kept interval.
+    let kept = captured
         .iter()
-        .fold((u64::MAX, 0), |(low, high), interval| {
-            (
-                low.min(interval.start_timestamp),
-                high.max(interval.end_timestamp),
-            )
-        });
+        .filter(|interval| retention.keeps(interval))
+        .collect::<Vec<_>>();
+    let (low, high) = kept.iter().fold((u64::MAX, 0), |(low, high), interval| {
+        (
+            low.min(interval.start_timestamp),
+            high.max(interval.end_timestamp),
+        )
+    });
     let mut range_mismatches = 0;
     let mut range_compared = 0;
-    if !captured.is_empty() {
+    if !kept.is_empty() {
         let span = high.saturating_sub(low).max(1);
         for (from, width) in [(0, span + 1), (span / 3, span / 10), (span / 2, span / 200)] {
             let range = CycleRange::new(low + from, low + from + width);
-            for queue in [None, captured.first().map(|interval| interval.queue_id)] {
-                let expected = captured
+            for queue in [None, kept.first().map(|interval| interval.queue_id)] {
+                let expected = kept
                     .iter()
                     .filter(|interval| queue.is_none_or(|queue| queue == interval.queue_id))
                     .filter(|interval| {
@@ -1605,11 +1629,20 @@ fn gpu_checks(
             }
         }
     }
+    let total = index
+        .gpu_intervals(&GpuQuery {
+            range: None,
+            queue_id: None,
+            limit: 1,
+        })?
+        .interval_count;
+    range_compared += 1;
+    range_mismatches += u64::from(total != kept.len() as u64);
     checks.record(
-        "GPU range counts = direct scan of every GPU interval",
+        "GPU range counts = direct scan of every kept GPU interval",
         range_compared,
         range_mismatches,
-        format!("{} GPU intervals", captured.len()),
+        format!("{} of {} GPU intervals kept", kept.len(), captured.len()),
     );
     Ok(())
 }

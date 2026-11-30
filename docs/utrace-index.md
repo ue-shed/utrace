@@ -93,11 +93,20 @@ Use either explicit windows or digest selection for a build.
 entire source trace. A windowed build preserves whole-capture frames, digest,
 inventory, bookmarks, and any requested dashboard. It stores overlapping CPU
 scopes with their original enter and leave cycles, log messages inside the
-windows, and GPU intervals whose timestamps overlap a window or whose frame
-number matches an overlapping CPU frame. Interval, overview, timer, call-tree,
-and log queries have the same data within each retained window as a full
-build. The overview's source and optional approximate count depend on the
-stored page and level layout.
+windows, and the GPU intervals described below. Interval, overview, timer,
+call-tree, and log queries have the same data within each retained window as
+a full build. The overview's source and optional approximate count depend on
+the stored page and level layout.
+
+GPU timestamps are compared with the windows only on queues whose intervals
+mostly start inside the CPU capture's cycle range, the sign that the queue
+shares the CPU clock. Every interval of any other queue is kept. On a queue
+that shares the clock, an interval is kept when it overlaps a window or a CPU
+frame that overlaps a window, so a frame's GPU work stays even when it runs
+after the window. GPU frames are kept whole: once one interval of a GPU frame
+is kept, all of them are, and `gpu-frame` for a kept frame matches a full
+build. CPU frame numbers count frame markers and GPU frame numbers come from
+the GPU profiler, so frames are matched by time, not by number.
 
 `--no-scopes` saves space by omitting `ScopeBlobs`, `ScopeDirectory`,
 `PostingsDirectory`, and `PostingsData`. Instance and butterfly queries

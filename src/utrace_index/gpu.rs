@@ -14,6 +14,110 @@ use super::reader::{TraceIndex, fixed_count};
 use super::source::RangeSource;
 use crate::utrace::{GpuTimelineDashboard, GpuTimelineInterval, GpuTimelineIntervalKind};
 use crate::utrace_gpu_timeline::CapturedGpuInterval;
+use crate::utrace_progress::ProgressiveFrameTiming;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Which GPU intervals a windowed build keeps.
+///
+/// GPU timestamps are compared with CPU windows only on queues whose
+/// intervals mostly start inside the CPU capture, which is the evidence that
+/// the queue shares the CPU clock; other queues keep every interval. On the
+/// remaining queues an interval is kept when it overlaps a window or a CPU
+/// frame that overlaps a window. GPU frames are kept whole: every interval of
+/// a frame with one kept interval is kept, so per-frame queries are exact.
+pub(crate) struct GpuRetention {
+    /// `None` keeps everything (no windows).
+    windows: Option<Vec<CycleRange>>,
+    clocked_queues: FxHashSet<u32>,
+    frames: FxHashSet<u32>,
+}
+
+impl GpuRetention {
+    pub(crate) fn new(
+        captured: &[CapturedGpuInterval],
+        kept_windows: &[CycleRange],
+        cpu_bounds: Option<(u64, u64)>,
+        cpu_frames: &[ProgressiveFrameTiming],
+    ) -> Self {
+        if kept_windows.is_empty() {
+            return Self {
+                windows: None,
+                clocked_queues: FxHashSet::default(),
+                frames: FxHashSet::default(),
+            };
+        }
+        let mut ranges = kept_windows.to_vec();
+        ranges.extend(
+            cpu_frames
+                .iter()
+                .filter(|frame| frame.begin_cycle < frame.end_cycle)
+                .filter(|frame| {
+                    CycleRange::any_overlap(kept_windows, frame.begin_cycle, frame.end_cycle)
+                })
+                .map(|frame| CycleRange::new(frame.begin_cycle, frame.end_cycle)),
+        );
+        ranges.sort_unstable_by_key(|range| (range.start_cycle, range.end_cycle));
+        let mut windows = Vec::<CycleRange>::with_capacity(ranges.len());
+        for range in ranges {
+            match windows.last_mut() {
+                Some(last) if range.start_cycle <= last.end_cycle => {
+                    last.end_cycle = last.end_cycle.max(range.end_cycle);
+                }
+                _ => windows.push(range),
+            }
+        }
+        // `(intervals, intervals starting inside the CPU capture)` per queue.
+        let mut starts = FxHashMap::<u32, (u64, u64)>::default();
+        for interval in captured {
+            let entry = starts.entry(interval.queue_id).or_default();
+            entry.0 += 1;
+            entry.1 += u64::from(
+                cpu_bounds
+                    .is_some_and(|(begin, end)| (begin..=end).contains(&interval.start_timestamp)),
+            );
+        }
+        let clocked_queues = starts
+            .into_iter()
+            .filter(|(_, (count, inside))| inside * 2 > *count)
+            .map(|(queue, _)| queue)
+            .collect::<FxHashSet<_>>();
+        let mut retention = Self {
+            windows: Some(windows),
+            clocked_queues,
+            frames: FxHashSet::default(),
+        };
+        let frames = captured
+            .iter()
+            .filter(|interval| retention.keeps_by_time(interval))
+            .filter_map(|interval| interval.frame)
+            .collect();
+        retention.frames = frames;
+        retention
+    }
+
+    fn keeps_by_time(&self, interval: &CapturedGpuInterval) -> bool {
+        let Some(windows) = &self.windows else {
+            return true;
+        };
+        !self.clocked_queues.contains(&interval.queue_id)
+            || CycleRange::any_overlap(
+                windows,
+                interval.start_timestamp,
+                interval.end_timestamp.max(interval.start_timestamp),
+            )
+    }
+
+    pub(crate) fn keeps(&self, interval: &CapturedGpuInterval) -> bool {
+        self.keeps_by_time(interval)
+            || interval
+                .frame
+                .is_some_and(|frame| self.frames.contains(&frame))
+    }
+
+    pub(crate) fn keeps_frame(&self, frame: u32) -> bool {
+        self.windows.is_none() || self.frames.contains(&frame)
+    }
+}
 
 pub(crate) const GPU_PAGE_ROWS: usize = 2_048;
 const GPU_DURATION_DELTAS: u8 = 1;

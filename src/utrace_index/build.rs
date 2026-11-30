@@ -20,7 +20,7 @@ use super::format::{
     SourceRecord, ThreadEntry, checksum, compress, encode_directory_entry, encode_header,
     encode_manifest_region, encode_trailer, try_compress,
 };
-use super::gpu::{GPU_PAGE_ROWS, encode_gpu_page};
+use super::gpu::{GPU_PAGE_ROWS, GpuRetention, encode_gpu_page};
 use super::model::CycleRange;
 use super::parallel;
 use super::source::{FileSource, RangeSource};
@@ -1403,46 +1403,19 @@ pub(crate) fn write_index<W: Write>(
     let mut gpu_page_count = 0_u64;
     if let Some(gpu) = input.gpu {
         let (names, captured) = gpu.captured();
-        // Only filter GPU rows by CPU windows when GPU timestamps actually fall
-        // inside the capture's CPU cycle domain; otherwise keep GPU rows
-        // conservatively rather than discarding work on an unrelated clock.
-        let gpu_in_cpu_clock = !kept_windows.is_empty()
-            && info
-                .begin_cycle
-                .zip(info.end_cycle)
-                .is_some_and(|(begin, end)| {
-                    captured.iter().any(|interval| {
-                        interval.start_timestamp >= begin && interval.start_timestamp <= end
-                    })
-                });
-        let gpu_overlaps_window = |interval: &crate::utrace_gpu_timeline::CapturedGpuInterval| {
-            CycleRange::any_overlap(
-                &kept_windows,
-                interval.start_timestamp,
-                interval.end_timestamp.max(interval.start_timestamp),
-            )
-        };
-        let kept_gpu_frames = if gpu_in_cpu_clock {
-            captured
-                .iter()
-                .filter(|interval| gpu_overlaps_window(interval))
-                .filter_map(|interval| interval.frame)
-                .collect::<FxHashSet<_>>()
-        } else {
-            FxHashSet::default()
-        };
+        let retention = GpuRetention::new(
+            captured,
+            &kept_windows,
+            info.begin_cycle.zip(info.end_cycle),
+            input.frames,
+        );
         let mut name_ids = FxHashMap::default();
         let mut by_queue = FxHashMap::<u32, Vec<u32>>::default();
         // `(begin, end, page_end, count)` where `page_end` covers backward-timestamp
         // breadcrumbs (`start > end`) so page filtering never drops them.
         let mut frames = FxHashMap::<u32, (u64, u64, u64, u64)>::default();
         for (sequence, interval) in captured.iter().enumerate() {
-            if gpu_in_cpu_clock
-                && !interval
-                    .frame
-                    .is_some_and(|frame| kept_gpu_frames.contains(&frame))
-                && !gpu_overlaps_window(interval)
-            {
+            if !retention.keeps(interval) {
                 continue;
             }
             gpu_interval_count += 1;
