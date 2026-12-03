@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-03
+
+This release removes the 1 GiB decoded-stream ceiling on native builds and
+replaces full-trace heap buffering with true streaming decode for `digest`,
+`slice`, and `bundle` plus disk-backed stream storage and window-culled CPU
+timelines for `index build`. It also drops unclosed CPU scopes at end-of-trace
+instead of clamping them to the final timestamp, preventing gated/filtered
+captures from polluting digest totals and overflowing call stacks.
+
+### Added
+
+- Native CLI `--max-decoded-bytes <n>` flag (`0` = unlimited, default unlimited
+  on native; browser/wasm builds keep the 1 GiB cap). Exceeding the cap exits
+  with code `7` and `resource_limit` in JSON mode.
+- Forward-only packet streaming transport (`src/utrace_transport.rs`) and
+  zero-temp-file streaming implementations of `utrace digest`, `utrace slice`,
+  and `utrace bundle`.
+- Disk-backed decoded streams (`StreamStorage::TempFiles`, spilling streams
+  over 64 KiB to OS temp files and memory-mapping them on finish) and
+  read-only `mmap` input in the native `uasset` CLI.
+- Fast bookmarks-only `utrace index build --no-dashboard --no-digest --no-scopes`
+  streaming path using `StreamBuffer::DiscardTail`.
+- Optional `unterminated_scopes_dropped` / `unterminated_cpu_scopes_dropped`
+  counters in digest thread tables, index build reports, and bundle manifests
+  when unclosed CPU scopes are dropped at EOF.
+
+### Changed
+
+- **Drop unclosed CPU scopes at EOF:** CPU scopes whose `Begin` has no matching
+  `End` before their thread's stream ends are dropped from `digest`, `slice`,
+  and `index` timelines instead of being clamped to the thread's last cycle.
+  Closed children nested inside an unclosed scope keep their own inclusive and
+  self time as if the unclosed ancestor were not present.
+- Windowed `utrace index build --window <start>:<end>` culls out-of-window CPU
+  timeline pages during construction while preserving balanced stack
+  transitions across culled pages.
+
 ## 0.5.0 - 2026-11-30
 
 This release makes UTrace indexes small enough to keep and share. The same

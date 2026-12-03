@@ -239,6 +239,8 @@ pub struct ThreadTimers {
     pub thread: String,
     pub role: ThreadRole,
     pub name_source: ThreadNameSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unterminated_scopes_dropped: Option<u64>,
     pub range: TimerTable,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub regimes: Vec<TimerTable>,

@@ -186,15 +186,15 @@ fn cpu_scopes_follow_the_overlap_rule() {
     assert_eq!(report.cpu.scopes_kept, 5);
     // Child (150), Dropped and its two nested children, Idle on threads 3, 5.
     assert_eq!(report.cpu.scopes_dropped, 6);
-    assert_eq!(report.cpu.open_scopes_kept, 1);
-    assert_eq!(report.cpu.open_scopes_dropped, 1);
+    assert_eq!(report.cpu.open_scopes_kept, 0);
+    assert_eq!(report.cpu.open_scopes_dropped, 2);
     assert_eq!(report.cpu.reencode_mismatches, 0);
     assert_eq!(report.cpu.metadata_records_kept, 1);
     assert_eq!(report.cpu.metadata_records_moved_to_front, 1);
     // The batch holding only Dropped's grandchild is gone, as are the batches
-    // of the idle scopes and of thread 4's late open scope.
+    // of the idle scopes and of thread 4's unclosed open scopes.
     assert_eq!(report.cpu.batches_in, 9);
-    assert_eq!(report.cpu.batches_out, 5);
+    assert_eq!(report.cpu.batches_out, 4);
     // Thread 5 had nothing in any window and writes no stream at all.
     let threads = inspect(&sliced.bytes).expect("inspect").packets.threads;
     assert!(threads.iter().all(|thread| thread.thread_id != 5));
@@ -237,9 +237,9 @@ fn empty_window_keeps_definitions_and_open_scopes_only() {
     let sliced = slice(&source, windows(&[(50_000, 60_000)]));
     let report = &sliced.report;
     assert_eq!(report.cpu.scopes_kept, 0);
-    // Thread 4's scope opened at 50 and never closed, so it is still open
-    // during the window; the one opened at 20000 is too.
-    assert_eq!(report.cpu.open_scopes_kept, 2);
+    // Thread 4's unclosed scopes are dropped rather than kept open.
+    assert_eq!(report.cpu.open_scopes_kept, 0);
+    assert_eq!(report.cpu.open_scopes_dropped, 2);
     assert!(intervals(&sliced.bytes, "empty").is_empty());
     let frames = dashboard(&sliced.bytes).expect("dashboard").frames;
     assert!(frames.is_empty());

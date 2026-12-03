@@ -3,9 +3,10 @@ use rayon::prelude::*;
 use super::*;
 
 pub(super) fn build_timeline(
-    streams: &BTreeMap<u16, Vec<u8>>,
+    streams: &crate::utrace_streams::StreamMap,
     events: &[EventTypeInfo],
     prologue: Option<&TracePrologue>,
+    kept_windows: &[(u64, u64)],
 ) -> Result<CpuMonotonicTimelineBuilder, TraceError> {
     let registry = events.iter().map(|event| (event.uid, event)).collect();
     // Resolve CPU routing at the declaration boundary, including sparse UIDs.
@@ -23,7 +24,8 @@ pub(super) fn build_timeline(
     let results = work
         .par_iter()
         .map(|&(thread_id, stream)| {
-            let mut decoder = ProgressiveCpuTimelineDecoder::new();
+            let mut decoder =
+                ProgressiveCpuTimelineDecoder::with_kept_windows(kept_windows.to_vec());
             crate::utrace_dispatch::visit_normal_thread_events(
                 *thread_id,
                 stream,
@@ -44,7 +46,7 @@ pub(super) fn build_timeline(
             Ok(decoder.finish())
         })
         .collect::<Vec<Result<_, TraceError>>>();
-    let mut builder = CpuMonotonicTimelineBuilder::new();
+    let mut builder = CpuMonotonicTimelineBuilder::with_kept_windows(kept_windows.to_vec());
     for result in results {
         builder.merge_threads(result?);
     }
@@ -54,14 +56,15 @@ pub(super) fn build_timeline(
 /// Run the catalog/provider consumer on the calling thread while independent
 /// CPU pages are built on the pool. The scope joins before either result escapes.
 pub(super) fn with_timeline<R>(
-    streams: &BTreeMap<u16, Vec<u8>>,
+    streams: &crate::utrace_streams::StreamMap,
     events: &[EventTypeInfo],
     prologue: Option<&TracePrologue>,
+    kept_windows: &[(u64, u64)],
     read_providers: impl FnOnce() -> R,
 ) -> Result<(R, CpuMonotonicTimelineBuilder), TraceError> {
     let mut timeline = None;
     let providers = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| timeline = Some(build_timeline(streams, events, prologue)));
+        scope.spawn(|_| timeline = Some(build_timeline(streams, events, prologue, kept_windows)));
         read_providers()
     });
     Ok((providers, timeline.expect("timeline task joined")?))
@@ -96,7 +99,7 @@ struct ThreadCpuAggregate {
 }
 
 pub(super) struct ParallelCpuInputs<'a> {
-    pub streams: &'a BTreeMap<u16, Vec<u8>>,
+    pub streams: &'a crate::utrace_streams::StreamMap,
     pub registry: &'a BTreeMap<u16, &'a EventTypeInfo>,
     pub events_by_uid: &'a [Option<&'a EventTypeInfo>],
     pub event_kinds: &'a [DashboardEventKind],
@@ -617,6 +620,12 @@ mod tests {
         .into_iter()
         .collect::<FxHashMap<_, _>>();
 
+        let streams = streams
+            .into_iter()
+            .map(|(thread_id, bytes)| {
+                (thread_id, crate::utrace_streams::DecodedStream::from(bytes))
+            })
+            .collect::<crate::utrace_streams::StreamMap>();
         let aggregate = aggregate(ParallelCpuInputs {
             streams: &streams,
             registry: &registry,

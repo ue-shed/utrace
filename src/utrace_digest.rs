@@ -27,6 +27,8 @@ mod findings;
 mod model;
 mod regimes;
 mod scopes;
+#[cfg(not(target_arch = "wasm32"))]
+mod streaming;
 mod tables;
 mod text;
 mod windows;
@@ -401,9 +403,83 @@ pub(crate) fn timestamped_annotations(
     })
 }
 
+/// Re-decode only the threads that had unclosed CPU scopes, stripping every
+/// begin that never received a matching end before its thread's stream ended.
+/// This keeps stack depth, recursion nesting, and call trees exact even when a
+/// thread has thousands of unclosed scopes (e.g. gated-channel breadcrumbs).
+fn reaggregate_threads_without_unclosed(
+    aggregator: &mut ScopeAggregator,
+    affected_threads: &[u16],
+    transport: &DigestTransport<'_>,
+    events: &[crate::utrace::EventTypeInfo],
+    prologue: Option<&crate::utrace::TracePrologue>,
+    frequency: u64,
+) -> Result<(), crate::utrace::TraceError> {
+    let registry = events
+        .iter()
+        .map(|event| (event.uid, event))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let max_uid = events.iter().map(|event| event.uid).max().unwrap_or(0);
+    let mut cpu_batches = vec![None; usize::from(max_uid) + 1];
+    for event in events {
+        if event.logger == "CpuProfiler" && event.event == "EventBatchV3" {
+            cpu_batches[usize::from(event.uid)] = Some(event);
+        }
+    }
+    let prologue_start = prologue.map(|p| p.start_cycle);
+    for &thread_id in affected_threads {
+        let Some(stream) = transport.decoded.streams.get(&thread_id) else {
+            continue;
+        };
+        let mut decoder = crate::utrace::ProgressiveCpuTimelineDecoder::new();
+        crate::utrace_dispatch::visit_normal_thread_events(thread_id, stream, &registry, |raw| {
+            if let Some(event) = cpu_batches.get(usize::from(raw.uid)).copied().flatten() {
+                decoder.record_event_batch(
+                    event,
+                    raw.data,
+                    thread_id,
+                    raw.scope_cycle.or(prologue_start),
+                    Some(frequency),
+                )?;
+            }
+            Ok(())
+        })?;
+        let timeline = decoder
+            .finish()
+            .finish(transport.source_identity, Some(frequency));
+        let dropped = timeline.unterminated_scopes_dropped();
+        aggregator.reaggregate_thread_with_events(thread_id, dropped, |agg| {
+            timeline.for_each_thread_entry(thread_id, |cycle, timer| match timer {
+                Some(timer) => agg.begin_thread_replay(thread_id, cycle, timer),
+                None => agg.end_thread_replay(thread_id, cycle),
+            });
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Build a digest from a complete in-memory capture.
 pub fn digest(source: &[u8], options: &DigestOptions) -> Result<TraceDigest, DigestError> {
-    let mut session = crate::utrace_session::DashboardSession::new(DashboardOptions::default());
+    digest_with_config(
+        source,
+        options,
+        crate::utrace_streams::StreamDecodeConfig::memory(),
+    )
+}
+
+/// Build a digest with explicit decoded-stream storage and byte-limit settings.
+pub fn digest_with_config(
+    source: &[u8],
+    options: &DigestOptions,
+    stream_config: crate::utrace_streams::StreamDecodeConfig,
+) -> Result<TraceDigest, DigestError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if stream_config.storage == crate::utrace_streams::StreamStorage::TempFiles {
+        return streaming::digest_streaming(source, options, stream_config.max_decoded_bytes);
+    }
+    let mut session = crate::utrace_session::DashboardSession::new(DashboardOptions::default())
+        .with_stream_config(stream_config);
     for chunk in source.chunks(crate::utrace_session::MAX_PUSH_CHUNK_BYTES) {
         session.push_chunk(chunk)?;
     }
@@ -518,7 +594,80 @@ pub(crate) fn digest_from_parts(
         &mut CatalogSink(&aggregator),
         &mut EventSink(&aggregator),
     )?;
-    let aggregate = aggregator.into_inner().finish();
+    let mut aggregator = aggregator.into_inner();
+    let affected = aggregator.threads_with_unterminated();
+    if !affected.is_empty() {
+        reaggregate_threads_without_unclosed(
+            &mut aggregator,
+            &affected,
+            transport,
+            &events,
+            annotations.prologue.as_ref(),
+            frequency,
+        )?;
+    }
+    let aggregate = aggregator.finish();
+    finalize_digest(
+        DigestInputs {
+            header: transport.header,
+            source_identity: transport.source_identity,
+            frequency,
+            annotations,
+            all_frames: &all_frames,
+            first_in_range,
+            range,
+            frames: &frames,
+            durations: &durations,
+            regime_spans: &regime_spans,
+            max_regimes,
+            regimes_capped: split.capped,
+            outliers: &outliers,
+            aggregate,
+            cpu_batches: cpu.batches,
+        },
+        options,
+    )
+}
+
+struct DigestInputs<'a> {
+    header: &'a crate::utrace::TraceHeader,
+    source_identity: crate::utrace_timeline::SourceIdentity,
+    frequency: u64,
+    annotations: annotations::Annotations,
+    all_frames: &'a [GameFrame],
+    first_in_range: usize,
+    range: ResolvedRange,
+    frames: &'a [GameFrame],
+    durations: &'a [u64],
+    regime_spans: &'a [(usize, usize)],
+    max_regimes: usize,
+    regimes_capped: bool,
+    outliers: &'a findings::OutlierPlan,
+    aggregate: scopes::ScopeAggregate,
+    cpu_batches: crate::utrace::CpuBatchSummary,
+}
+
+fn finalize_digest(
+    inputs: DigestInputs<'_>,
+    options: &DigestOptions,
+) -> Result<TraceDigest, DigestError> {
+    let DigestInputs {
+        header,
+        source_identity,
+        frequency,
+        annotations,
+        all_frames,
+        first_in_range,
+        range,
+        frames,
+        durations,
+        regime_spans,
+        max_regimes,
+        regimes_capped,
+        outliers,
+        aggregate,
+        cpu_batches,
+    } = inputs;
 
     let start_cycle = range
         .start
@@ -598,7 +747,7 @@ pub(crate) fn digest_from_parts(
         })
         .collect::<Vec<_>>();
 
-    let windows = windows_for(pick_frames(&durations, &regime_spans), |frame| {
+    let windows = windows_for(pick_frames(durations, regime_spans), |frame| {
         let global = first_in_range + frame;
         match all_frames.get(global + 1) {
             Some(following) => (all_frames[global].begin, following.end, true),
@@ -644,14 +793,14 @@ pub(crate) fn digest_from_parts(
 
     let findings = findings::from_pass(&findings::DigestPass {
         range: (start_cycle, end_cycle),
-        frames: &frames,
-        durations: &durations,
-        regime_spans: &regime_spans,
+        frames,
+        durations,
+        regime_spans,
         regimes: &regimes,
         aggregate: &aggregate,
         labels: &labels,
         context: &context,
-        outliers: &outliers,
+        outliers,
         annotations: &annotations,
     });
 
@@ -692,9 +841,9 @@ pub(crate) fn digest_from_parts(
             .sum(),
         unresolved_scope_begins: aggregate.unresolved_begins,
         metadata_ids_dropped: annotations.metadata_ids_dropped,
-        provider_unmatched_ends: cpu.batches.unmatched_ends,
-        provider_coroutine_records: cpu.batches.coroutine_records,
-        provider_implausible_durations: cpu.batches.implausible_duration_count,
+        provider_unmatched_ends: cpu_batches.unmatched_ends,
+        provider_coroutine_records: cpu_batches.coroutine_records,
+        provider_implausible_durations: cpu_batches.implausible_duration_count,
         bookmarks_dropped: annotations.bookmarks_dropped,
         log_messages_dropped: annotations.log_messages_dropped,
     };
@@ -704,9 +853,9 @@ pub(crate) fn digest_from_parts(
         schema: DIGEST_SCHEMA,
         schema_version: DIGEST_SCHEMA_VERSION,
         capture: CaptureInfo {
-            source_bytes: transport.source_identity.source_bytes,
-            source_fingerprint: format!("fnv1a64:{:016x}", transport.source_identity.fingerprint),
-            protocol: transport.header.protocol,
+            source_bytes: source_identity.source_bytes,
+            source_fingerprint: format!("fnv1a64:{:016x}", source_identity.fingerprint),
+            protocol: header.protocol,
             cycle_frequency: frequency,
             start_cycle: prologue.map(|prologue| prologue.start_cycle),
             start_date_time: prologue.and_then(|prologue| prologue.start_date_time),
@@ -733,12 +882,12 @@ pub(crate) fn digest_from_parts(
             begin_cycle: frames.iter().map(|frame| frame.begin).collect(),
             duration_ms: durations.iter().map(|duration| ms(*duration)).collect(),
             gpu_submitted_work_ms: frames.iter().map(|frame| ms(frame.gpu_cycles)).collect(),
-            stats: regimes::frame_stats(&durations, frequency),
+            stats: regimes::frame_stats(durations, frequency),
         },
         regimes: RegimeSection {
             method: "l1_binary_segmentation_ln_frame_time",
             max_regimes,
-            capped: split.capped,
+            capped: regimes_capped,
             regimes,
         },
         findings,

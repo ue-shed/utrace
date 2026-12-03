@@ -41,8 +41,7 @@ use crate::Reader;
 use crate::utrace::{
     EventTypeInfo, FixedFieldLayout, TraceError, TraceErrorKind, event_data_size,
     optional_aux_text, parse_protocol5_aux, read_aux_bytes, read_event_registry, read_header,
-    read_known_important_events, read_packets, read_u32_field_with_layout,
-    read_u64_field_with_layout,
+    read_known_important_events, read_u32_field_with_layout, read_u64_field_with_layout,
 };
 use crate::utrace_dispatch::dispatch_normal_events_with;
 use crate::utrace_framing::{
@@ -53,6 +52,9 @@ use crate::utrace_framing::{
 pub use classify::SliceEventClass;
 pub use cpu::CpuSliceReport;
 pub use writer::{PacketCompression, SliceByteBreakdown};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod streaming;
 
 use classify::{ByteCategory, SliceEventKind, byte_category, classify};
 use cpu::{BatchClock, CpuThreadPlan, CpuThreadScan, CpuThreadWriter, MetadataUse, preamble_slack};
@@ -243,7 +245,28 @@ impl WindowSet {
 
 /// Slice `source` to the given windows.
 pub fn slice_trace(source: &[u8], options: &SliceOptions) -> Result<TraceSlice, SliceError> {
-    let windows = WindowSet::new(&options.windows)?;
+    slice_trace_with_config(
+        source,
+        options,
+        crate::utrace_streams::StreamDecodeConfig {
+            storage: crate::utrace_streams::StreamStorage::Memory,
+            max_decoded_bytes: None,
+        },
+    )
+}
+
+/// Slice `source` to the given windows with explicit decoded-stream storage and
+/// decoded-byte limits.
+pub fn slice_trace_with_config(
+    source: &[u8],
+    options: &SliceOptions,
+    stream_config: crate::utrace_streams::StreamDecodeConfig,
+) -> Result<TraceSlice, SliceError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if stream_config.storage == crate::utrace_streams::StreamStorage::TempFiles {
+        return streaming::slice_trace_streaming(source, options, stream_config.max_decoded_bytes);
+    }
+    let _ = WindowSet::new(&options.windows)?;
     let mut reader = Reader::new(source);
     let header = read_header(&mut reader)?;
     if header.protocol < 5 {
@@ -258,9 +281,39 @@ pub fn slice_trace(source: &[u8], options: &SliceOptions) -> Result<TraceSlice, 
         )));
     }
     let header_len = usize::try_from(header.packet_stream_offset).unwrap();
-    let decoded = read_packets(&mut reader)?;
-    let events = read_event_registry(&header, &decoded.streams)?;
-    let importants = read_known_important_events(&header, &decoded.streams, &events, None)?;
+    let decoded = crate::utrace::read_packets_with_config(&mut reader, stream_config)?;
+    slice_trace_from_decoded(
+        &source[..header_len],
+        source.len() as u64,
+        &header,
+        &decoded,
+        options,
+    )
+}
+
+/// Slice an already-decoded trace transport, sharing a single decode pass with
+/// `utrace_bundle`.
+pub(crate) fn slice_trace_from_decoded(
+    header_bytes: &[u8],
+    source_bytes: u64,
+    header: &crate::utrace::TraceHeader,
+    decoded: &crate::utrace::DecodedStreams,
+    options: &SliceOptions,
+) -> Result<TraceSlice, SliceError> {
+    let windows = WindowSet::new(&options.windows)?;
+    if header.protocol < 5 {
+        return Err(SliceError::Trace(TraceError::new(
+            TraceErrorKind::UnsupportedFormat,
+            0,
+            "Header.ProtocolVersion",
+            format!(
+                "slicing needs protocol 5 or newer, found {}",
+                header.protocol
+            ),
+        )));
+    }
+    let events = read_event_registry(header, &decoded.streams)?;
+    let importants = read_known_important_events(header, &decoded.streams, &events, None)?;
     let prologue = importants.prologue.as_ref();
     let cycle_frequency = prologue
         .map(|prologue| prologue.cycle_frequency)
@@ -344,14 +397,11 @@ pub fn slice_trace(source: &[u8], options: &SliceOptions) -> Result<TraceSlice, 
         .streams
         .iter()
         .filter(|(thread_id, _)| **thread_id <= 1)
-        .map(|(thread_id, stream)| (*thread_id, stream.clone()))
+        .map(|(thread_id, stream)| (*thread_id, stream.as_slice().to_vec()))
         .collect::<BTreeMap<_, _>>();
     let definitions = important.values().map(|stream| stream.len() as u64).sum();
-    let (bytes, framing, savings) = PacketWriter::new(
-        &source[..header_len],
-        options.packet_compression,
-    )
-    .write_streams(&important, &normal, decoded.summary.sync_count)?;
+    let (bytes, framing, savings) = PacketWriter::new(header_bytes, options.packet_compression)
+        .write_streams(&important, &normal, decoded.summary.sync_count)?;
 
     report.windows = windows
         .merged
@@ -361,12 +411,12 @@ pub fn slice_trace(source: &[u8], options: &SliceOptions) -> Result<TraceSlice, 
             end_cycle,
         })
         .collect();
-    report.input_bytes = source.len() as u64;
+    report.input_bytes = source_bytes;
     report.output_bytes = bytes.len() as u64;
     report.packet_compression = options.packet_compression;
     report.cycle_frequency = cycle_frequency;
     report.output_breakdown = SliceByteBreakdown {
-        header: header_len as u64,
+        header: header_bytes.len() as u64,
         definitions,
         packet_framing: framing,
         compression_savings: savings,
@@ -655,6 +705,17 @@ impl<'c, 'a> Scan<'c, 'a> {
             data_start,
             ordinal: serial.map(|_| self.serials.next_ordinal()),
         };
+        self.visit_with_event(event, uid, data, scope_cycle)
+    }
+
+    fn visit_with_event(
+        &mut self,
+        event: EventRef,
+        uid: u16,
+        data: &[u8],
+        scope_cycle: Option<u64>,
+    ) -> Result<(), TraceError> {
+        let thread_id = event.thread_id;
         match uid {
             4 | 6 | 8 => {
                 let thread = self.threads.entry(thread_id).or_default();
@@ -744,24 +805,7 @@ impl<'c, 'a> Scan<'c, 'a> {
                 let queue = read_u32_field_with_layout(info, data, "QueueId", 0, Some(queue))?;
                 let timestamp =
                     read_u64_field_with_layout(info, data, "GPUTimestamp", 0, Some(timestamp))?;
-                if timestamp == 0 {
-                    // Readers ignore these before touching the open stack.
-                    self.report.gpu_zero_timestamps_dropped += 1;
-                    return Ok(());
-                }
-                let state = self.gpu_queues.entry(queue).or_default();
-                state.last_timestamp = Some(timestamp);
-                let marker = OpenEvent {
-                    event,
-                    cycle: timestamp,
-                };
-                if begin {
-                    state.breadcrumbs.push(marker);
-                } else if let Some(open) = state.breadcrumbs.pop() {
-                    self.resolve_pair(PairFamily::GpuBreadcrumb, open, marker);
-                } else {
-                    self.unmatched_end(PairFamily::GpuBreadcrumb);
-                }
+                self.visit_gpu_breadcrumb(event, begin, queue, timestamp);
             }
             SliceEventKind::GpuWork {
                 begin,
@@ -771,28 +815,7 @@ impl<'c, 'a> Scan<'c, 'a> {
                 let queue = read_u32_field_with_layout(info, data, "QueueId", 0, Some(queue))?;
                 let timestamp =
                     read_u64_field_with_layout(info, data, "GPUTimestamp", 0, Some(timestamp))?;
-                let state = self.gpu_queues.entry(queue).or_default();
-                if timestamp != 0 {
-                    state.last_timestamp = Some(timestamp);
-                }
-                let marker = OpenEvent {
-                    event,
-                    cycle: timestamp,
-                };
-                if begin {
-                    state.work.push(OpenWork {
-                        begin: marker,
-                        stats: Vec::new(),
-                    });
-                } else if let Some(open) = state.work.pop() {
-                    let keep = self.windows.overlaps(open.begin.cycle, timestamp);
-                    self.resolve_pair(PairFamily::GpuWork, open.begin, marker);
-                    for stats in open.stats {
-                        self.keep_if(keep, stats);
-                    }
-                } else {
-                    self.unmatched_end(PairFamily::GpuWork);
-                }
+                self.visit_gpu_work(event, begin, queue, timestamp);
             }
             SliceEventKind::GpuWait { start, end } => {
                 let start = read_u64_field_with_layout(info, data, "StartTime", 0, Some(start))?;
@@ -811,17 +834,7 @@ impl<'c, 'a> Scan<'c, 'a> {
             }
             SliceEventKind::GpuStats { queue } => {
                 let queue = read_u32_field_with_layout(info, data, "QueueId", 0, Some(queue))?;
-                let state = self.gpu_queues.entry(queue).or_default();
-                match state.work.last_mut() {
-                    Some(work) => work.stats.push(event),
-                    None => {
-                        let keep = state
-                            .last_timestamp
-                            .is_none_or(|cycle| self.windows.contains(cycle));
-                        self.report.gpu_stats_without_work += 1;
-                        self.keep_if(keep, event);
-                    }
-                }
+                self.visit_gpu_stats(event, queue);
             }
             SliceEventKind::RegionByName { begin, cycle } => {
                 let cycle = read_u64_field_with_layout(info, data, "Cycle", 0, Some(cycle))?;
@@ -978,6 +991,78 @@ impl<'c, 'a> Scan<'c, 'a> {
                 None => {
                     self.resolve_open(PairFamily::ScopedEvent, begin);
                 }
+            }
+        }
+    }
+
+    pub(super) fn visit_gpu_breadcrumb(
+        &mut self,
+        event: EventRef,
+        begin: bool,
+        queue: u32,
+        timestamp: u64,
+    ) {
+        if timestamp == 0 {
+            // Readers ignore these before touching the open stack.
+            self.report.gpu_zero_timestamps_dropped += 1;
+            return;
+        }
+        let state = self.gpu_queues.entry(queue).or_default();
+        state.last_timestamp = Some(timestamp);
+        let marker = OpenEvent {
+            event,
+            cycle: timestamp,
+        };
+        if begin {
+            state.breadcrumbs.push(marker);
+        } else if let Some(open) = state.breadcrumbs.pop() {
+            self.resolve_pair(PairFamily::GpuBreadcrumb, open, marker);
+        } else {
+            self.unmatched_end(PairFamily::GpuBreadcrumb);
+        }
+    }
+
+    pub(super) fn visit_gpu_work(
+        &mut self,
+        event: EventRef,
+        begin: bool,
+        queue: u32,
+        timestamp: u64,
+    ) {
+        let state = self.gpu_queues.entry(queue).or_default();
+        if timestamp != 0 {
+            state.last_timestamp = Some(timestamp);
+        }
+        let marker = OpenEvent {
+            event,
+            cycle: timestamp,
+        };
+        if begin {
+            state.work.push(OpenWork {
+                begin: marker,
+                stats: Vec::new(),
+            });
+        } else if let Some(open) = state.work.pop() {
+            let keep = self.windows.overlaps(open.begin.cycle, timestamp);
+            self.resolve_pair(PairFamily::GpuWork, open.begin, marker);
+            for stats in open.stats {
+                self.keep_if(keep, stats);
+            }
+        } else {
+            self.unmatched_end(PairFamily::GpuWork);
+        }
+    }
+
+    pub(super) fn visit_gpu_stats(&mut self, event: EventRef, queue: u32) {
+        let state = self.gpu_queues.entry(queue).or_default();
+        match state.work.last_mut() {
+            Some(work) => work.stats.push(event),
+            None => {
+                let keep = state
+                    .last_timestamp
+                    .is_none_or(|cycle| self.windows.contains(cycle));
+                self.report.gpu_stats_without_work += 1;
+                self.keep_if(keep, event);
             }
         }
     }

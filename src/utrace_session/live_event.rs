@@ -1,8 +1,8 @@
 //! Resolve the small live-chart subset once, then decode borrowed event payloads.
 
 use crate::utrace::{
-    EventTypeInfo, FrameMarker, FrameMarkerKind, TraceError, decode_frame_marker, read_u32_field,
-    read_u64_field,
+    BookmarkSpec, EventTypeInfo, FrameMarker, FrameMarkerKind, TraceError, decode_bookmark_spec,
+    decode_frame_marker, read_aux_bytes, read_pointer_field, read_u32_field, read_u64_field,
 };
 
 #[derive(Clone, Copy)]
@@ -16,6 +16,8 @@ pub(super) enum LiveEventKind {
     Frame(FrameMarkerKind),
     GpuBeginWork,
     GpuEndWork,
+    BookmarkSpec,
+    Bookmark,
 }
 
 pub(super) enum LiveEvent {
@@ -39,6 +41,12 @@ pub(super) enum LiveEvent {
         queue_id: u32,
         gpu_timestamp_bop: u64,
     },
+    BookmarkSpec(BookmarkSpec),
+    Bookmark {
+        cycle: u64,
+        point: u64,
+        format_args: Option<Vec<u8>>,
+    },
 }
 
 impl From<&EventTypeInfo> for LiveEventKind {
@@ -53,14 +61,20 @@ impl From<&EventTypeInfo> for LiveEventKind {
             ("Misc", "EndFrame") => Self::Frame(FrameMarkerKind::End),
             ("GpuProfiler", "EventBeginWork") => Self::GpuBeginWork,
             ("GpuProfiler", "EventEndWork") => Self::GpuEndWork,
+            ("Misc", "BookmarkSpec") => Self::BookmarkSpec,
+            ("Misc", "Bookmark") => Self::Bookmark,
             _ => Self::Other,
         }
     }
 }
 
 impl LiveEventKind {
-    pub(super) fn needs_provider(self) -> bool {
-        !matches!(self, Self::Other | Self::CpuBatch)
+    pub(super) fn needs_provider(self, collect_bookmarks: bool) -> bool {
+        match self {
+            Self::Other | Self::CpuBatch => false,
+            Self::BookmarkSpec | Self::Bookmark => collect_bookmarks,
+            _ => true,
+        }
     }
 
     pub(super) fn decode(
@@ -103,6 +117,15 @@ impl LiveEventKind {
             Self::GpuEndWork => LiveEvent::GpuEndWork {
                 queue_id: read_u32_field(event, data, "QueueId", base_offset)?,
                 gpu_timestamp_bop: read_u64_field(event, data, "GPUTimestampBOP", base_offset)?,
+            },
+            Self::BookmarkSpec => {
+                LiveEvent::BookmarkSpec(decode_bookmark_spec(event, data, base_offset)?)
+            }
+            Self::Bookmark => LiveEvent::Bookmark {
+                point: read_pointer_field(event, data, "BookmarkPoint", base_offset)?,
+                cycle: read_u64_field(event, data, "Cycle", base_offset)?,
+                format_args: read_aux_bytes(event, data, "FormatArgs", base_offset)?
+                    .map(|args| args.into_owned()),
             },
             Self::Other | Self::CpuBatch => return Ok(None),
         }))

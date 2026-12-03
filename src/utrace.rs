@@ -1813,11 +1813,11 @@ pub(super) struct SessionMetadata {
     pub threads: Vec<TraceThreadInfo>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct DecodedStreams {
     pub session_metadata: Option<SessionMetadata>,
     pub(super) summary: PacketSummary,
-    pub(super) streams: BTreeMap<u16, Vec<u8>>,
+    pub(super) streams: crate::utrace_streams::StreamMap,
     pub(super) serial_dispatch_hint: Option<crate::utrace_dispatch::SerialDispatchHint>,
 }
 
@@ -3161,9 +3161,26 @@ pub(super) fn decompress_lz4_into_stream(
 }
 
 pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, TraceError> {
+    read_packets_with_config(
+        reader,
+        crate::utrace_streams::StreamDecodeConfig {
+            storage: crate::utrace_streams::StreamStorage::Memory,
+            max_decoded_bytes: None,
+        },
+    )
+}
+
+pub(crate) fn read_packets_with_config(
+    reader: &mut Reader<'_>,
+    config: crate::utrace_streams::StreamDecodeConfig,
+) -> Result<DecodedStreams, TraceError> {
+    use crate::utrace_streams::StreamBuffer;
+
     let mut summary = PacketSummary::default();
     let mut threads = BTreeMap::<u16, ThreadPacketSummary>::new();
-    let mut streams = BTreeMap::<u16, Vec<u8>>::new();
+    let mut buffers = BTreeMap::<u16, StreamBuffer>::new();
+    let mut scratch = Vec::<u8>::new();
+    let mut decoded_stream_bytes = 0_u64;
 
     while reader.remaining() > 0 {
         let packet_offset = reader.tell();
@@ -3200,7 +3217,9 @@ pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, Tr
             thread_id,
             ..ThreadPacketSummary::default()
         });
-        let stream = streams.entry(thread_id).or_default();
+        let stream = buffers
+            .entry(thread_id)
+            .or_insert_with(|| StreamBuffer::new(config.storage, false));
         thread.packet_count += 1;
         thread.raw_bytes += u64::from(packet_size);
 
@@ -3214,13 +3233,34 @@ pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, Tr
                 ));
             }
             let decoded_size = reader.read_u16("Packet.DecodedSize")?;
+            let next_total = decoded_stream_bytes
+                .checked_add(u64::from(decoded_size))
+                .ok_or_else(|| {
+                    TraceError::new(
+                        TraceErrorKind::ResourceLimit,
+                        packet_offset,
+                        "Packet.Data",
+                        "decoded stream byte count overflow",
+                    )
+                })?;
+            if let Some(limit) = config.max_decoded_bytes
+                && next_total > limit
+            {
+                return Err(TraceError::new(
+                    TraceErrorKind::ResourceLimit,
+                    packet_offset,
+                    "Packet.Data",
+                    format!("decoded streams exceed {limit} bytes"),
+                ));
+            }
+            decoded_stream_bytes = next_total;
             let compressed_size = usize::from(packet_size - 6);
             let compressed = reader.read_bytes(compressed_size, "Packet.CompressedData")?;
-            decompress_lz4_into_stream(
-                stream,
+            stream.append_lz4(
                 compressed,
                 usize::from(decoded_size),
                 packet_offset,
+                &mut scratch,
             )?;
             summary.compressed_payload_bytes += u64::try_from(compressed_size).unwrap();
             summary.compressed_decoded_bytes += u64::from(decoded_size);
@@ -3230,11 +3270,37 @@ pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, Tr
             thread.decoded_bytes += u64::from(decoded_size);
         } else {
             let payload_size = usize::from(packet_size - 4);
+            let next_total = decoded_stream_bytes
+                .checked_add(u64::try_from(payload_size).unwrap())
+                .ok_or_else(|| {
+                    TraceError::new(
+                        TraceErrorKind::ResourceLimit,
+                        packet_offset,
+                        "Packet.Data",
+                        "decoded stream byte count overflow",
+                    )
+                })?;
+            if let Some(limit) = config.max_decoded_bytes
+                && next_total > limit
+            {
+                return Err(TraceError::new(
+                    TraceErrorKind::ResourceLimit,
+                    packet_offset,
+                    "Packet.Data",
+                    format!("decoded streams exceed {limit} bytes"),
+                ));
+            }
+            decoded_stream_bytes = next_total;
             let payload = reader.read_bytes(payload_size, "Packet.Data")?;
-            stream.extend_from_slice(payload);
+            stream.append_slice(payload, packet_offset)?;
             summary.decoded_bytes += u64::try_from(payload_size).unwrap();
             thread.decoded_bytes += u64::try_from(payload_size).unwrap();
         }
+    }
+
+    let mut streams = crate::utrace_streams::StreamMap::new();
+    for (thread_id, buffer) in buffers {
+        streams.insert(thread_id, buffer.finish()?);
     }
 
     summary.threads = threads.into_values().collect();
@@ -3249,7 +3315,7 @@ pub(crate) fn read_packets(reader: &mut Reader<'_>) -> Result<DecodedStreams, Tr
 
 pub(crate) fn read_event_registry(
     header: &TraceHeader,
-    streams: &BTreeMap<u16, Vec<u8>>,
+    streams: &crate::utrace_streams::StreamMap,
 ) -> Result<Vec<EventTypeInfo>, TraceError> {
     if header.protocol < 5 {
         return Ok(Vec::new());
@@ -3614,11 +3680,16 @@ fn dashboard_from_decoded_with_timeline_builder(
     mut phase_complete: Option<&mut dyn FnMut(crate::utrace_session::ProgressiveFinishPhase)>,
 ) -> Result<DashboardTimelineBuild, TraceError> {
     #[cfg(feature = "utrace-parallel")]
-    let parallel_timeline = matches!(monotonic_timeline, Some(CpuTimelineBuild::Parallel));
+    let parallel_windows = match &monotonic_timeline {
+        Some(CpuTimelineBuild::Parallel(windows)) => Some(windows.clone()),
+        _ => None,
+    };
     let mut monotonic_timeline_builder = monotonic_timeline.map(|build| match build {
         CpuTimelineBuild::Ready(builder) => *builder,
         #[cfg(feature = "utrace-parallel")]
-        CpuTimelineBuild::Parallel => CpuMonotonicTimelineBuilder::new(),
+        CpuTimelineBuild::Parallel(windows) => {
+            CpuMonotonicTimelineBuilder::with_kept_windows(windows)
+        }
     });
     let events = read_event_registry(&header, &decoded.streams)?;
     notify_finish_phase(
@@ -3678,11 +3749,12 @@ fn dashboard_from_decoded_with_timeline_builder(
         };
         #[cfg(feature = "utrace-parallel")]
         {
-            if parallel_timeline {
+            if let Some(kept_windows) = parallel_windows {
                 let (dashboard, pages) = cpu_parallel::with_timeline(
                     &decoded.streams,
                     &events,
                     decoded_importants.prologue.as_ref(),
+                    &kept_windows,
                     read_providers,
                 )?;
                 monotonic_timeline_builder
@@ -3917,7 +3989,7 @@ fn trace_error_to_timeline_index_error(error: TraceError) -> TimelineIndexError 
 
 pub(crate) fn read_known_important_events(
     header: &TraceHeader,
-    streams: &BTreeMap<u16, Vec<u8>>,
+    streams: &crate::utrace_streams::StreamMap,
     events: &[EventTypeInfo],
     cached: Option<&SessionMetadata>,
 ) -> Result<DecodedImportantEvents, TraceError> {
@@ -4245,7 +4317,7 @@ struct DashboardDecodeHooks<'sinks, 'observer> {
 
 fn read_dashboard_events(
     header: &TraceHeader,
-    streams: &BTreeMap<u16, Vec<u8>>,
+    streams: &crate::utrace_streams::StreamMap,
     events: &[EventTypeInfo],
     importants: &DecodedImportantEvents,
     sync_count: u64,
@@ -9320,8 +9392,12 @@ impl ProgressiveCpuTimelineDecoder {
         self.builder.aggregate_timers(query, frequency)
     }
     pub(super) fn new() -> Self {
+        Self::with_kept_windows(Vec::new())
+    }
+
+    pub(super) fn with_kept_windows(kept_windows: Vec<(u64, u64)>) -> Self {
         Self {
-            builder: CpuMonotonicTimelineBuilder::new(),
+            builder: CpuMonotonicTimelineBuilder::with_kept_windows(kept_windows),
             batches: CpuBatchSummary::default(),
             thread_states: FxHashMap::default(),
         }
@@ -9370,6 +9446,71 @@ impl ProgressiveCpuTimelineDecoder {
 
     pub(super) fn finish(self) -> CpuMonotonicTimelineBuilder {
         self.builder
+    }
+}
+
+/// Streaming CPU batch decoder that forwards `EventBatchV3` begin/end events
+/// directly to a caller-owned [`CpuMonotonicTimelineSink`] without retaining
+/// decoded per-thread streams.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct StreamingCpuBatchDecoder {
+    batches: CpuBatchSummary,
+    thread_states: FxHashMap<u16, CpuBatchThreadState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StreamingCpuBatchDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            batches: CpuBatchSummary::default(),
+            thread_states: FxHashMap::default(),
+        }
+    }
+
+    pub(crate) fn record_event_batch(
+        &mut self,
+        event: &EventTypeInfo,
+        data: &[u8],
+        thread_id: u16,
+        batch_base_cycle: Option<u64>,
+        cycle_frequency: Option<u64>,
+        sink: &mut dyn CpuMonotonicTimelineSink,
+    ) -> Result<(), TraceError> {
+        let Some(data) = read_aux_bytes(event, data, "Data", 0)? else {
+            return Ok(());
+        };
+        let mut scope_totals = FxHashMap::default();
+        let mut metadata_scope_totals = FxHashMap::default();
+        let mut metadata_interval_state = CpuMetadataIntervalState::default();
+        let mut metadata_stack_context = CpuMetadataStackRuntimeState::default();
+        let mut frame_scope_totals = FxHashMap::default();
+        let mut frame_cycle_bounds = FxHashMap::default();
+        let mut thread_scope_totals = FxHashMap::default();
+        let specs = BTreeMap::new();
+        let metadata = FxHashMap::default();
+        let mut state = CpuBatchDecodeState {
+            batches: &mut self.batches,
+            scope_totals: &mut scope_totals,
+            metadata_scope_totals: &mut metadata_scope_totals,
+            metadata_interval_state: &mut metadata_interval_state,
+            metadata_stack_context: &mut metadata_stack_context,
+            thread_state: self.thread_states.entry(thread_id).or_default(),
+            batch_base_cycle,
+            frame_scope_totals: &mut frame_scope_totals,
+            frame_cycle_bounds: &mut frame_cycle_bounds,
+            thread_scope_totals: &mut thread_scope_totals,
+            timeline: None,
+            monotonic_timeline: Some(sink),
+            thread_id,
+            cycle_frequency,
+            known_scope_ids: None,
+            metadata_generation: 0,
+        };
+        decode_cpu_batch::<true, _>(&data, &specs, &metadata, &mut state)
+    }
+
+    pub(crate) fn finish_batches(self) -> CpuBatchSummary {
+        self.batches
     }
 }
 

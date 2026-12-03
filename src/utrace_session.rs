@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::Reader;
 use crate::utrace::{
-    CpuTimelineMemoryIndex, DashboardOptions, DecodedStreams, EventTypeInfo, FrameMarkerKind,
-    GpuTimelineMemoryIndex, InventoryObservations, InventorySample, PacketSummary,
+    BookmarkSpec, CpuTimelineMemoryIndex, DashboardOptions, DecodedStreams, EventTypeInfo,
+    FrameMarkerKind, GpuTimelineMemoryIndex, InventoryObservations, InventorySample, PacketSummary,
     ProgressiveCpuTimelineDecoder, SourceFingerprint, ThreadPacketSummary, TimelineIndexBuild,
     TimelineIndexRequest, TraceDashboard, TraceError, TraceErrorKind, TraceHeader, TraceInventory,
     TracePrologue, TraceThreadInfo, dashboard_from_decoded,
     dashboard_from_decoded_with_memory_timeline_index, dashboard_from_decoded_with_timeline_index,
-    decode_frame_marker, decode_new_event, decode_new_trace, decode_thread_info,
-    decompress_lz4_into_stream, inventory_from_observations,
+    decode_bookmark_spec, decode_frame_marker, decode_new_event, decode_new_trace,
+    decode_thread_info, inventory_from_observations, read_aux_bytes, read_pointer_field,
+    read_u64_field,
 };
 use crate::utrace_dispatch::SerialDispatchPreparation;
 use crate::utrace_framing::{
@@ -26,14 +27,15 @@ use crate::utrace_progress::{
     DashboardBootstrap, DashboardPatch, DecodePhase, DecodeProgress, FrameTimingDashboard,
     ProgressiveFrameTiming,
 };
+use crate::utrace_streams::{StreamBuffer, StreamDecodeConfig, StreamMap};
 
 mod live_event;
 use live_event::{LiveEvent, LiveEventKind};
 
 pub(crate) const MAX_PUSH_CHUNK_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_INPUT_BYTES: usize = 1024 * 1024 * 1024;
-const MAX_DECODED_STREAM_BYTES: usize = MAX_INPUT_BYTES;
 const MAX_BOOTSTRAP_THREADS: usize = 4096;
+const MAX_LIVE_BOOKMARKS: usize = 65_536;
 const MAX_PROGRESSIVE_GPU_QUEUES: usize = 64;
 const MAX_PROGRESSIVE_OPEN_GPU_WORK_PER_QUEUE: usize = 256;
 const MAX_PENDING_PROGRESSIVE_GPU_WORK: usize = 1024;
@@ -97,18 +99,37 @@ enum CpuTimelineDecode {
     Disabled,
     Eager(Box<ProgressiveCpuTimelineDecoder>),
     #[cfg(feature = "utrace-parallel")]
-    Parallel,
+    Parallel(Vec<(u64, u64)>),
+}
+
+/// Result of a bookmarks-only streaming decode that retains no normal thread streams.
+pub(crate) struct BookmarksOnlySessionResult {
+    pub(crate) cycle_frequency: Option<u64>,
+    pub(crate) thread_info: Vec<TraceThreadInfo>,
+    pub(crate) frame_timing: FrameTimingDashboard,
+    pub(crate) inventory: TraceInventory,
+    pub(crate) annotations: crate::utrace_digest::TimestampedAnnotations,
+    pub(crate) source_identity: crate::utrace_timeline::SourceIdentity,
+}
+
+struct LiveBookmarkRecord {
+    cycle: u64,
+    point: u64,
+    format_args: Option<Vec<u8>>,
 }
 
 pub struct ProgressiveDashboardSession {
     options: DashboardOptions,
+    stream_config: StreamDecodeConfig,
+    bookmarks_only: bool,
     header: Option<TraceHeader>,
     pending: Vec<u8>,
     pending_offset: u64,
     summary: PacketSummary,
     threads: BTreeMap<u16, ThreadPacketSummary>,
-    streams: BTreeMap<u16, Vec<u8>>,
-    decoded_stream_bytes: usize,
+    streams: BTreeMap<u16, StreamBuffer>,
+    lz4_scratch: Vec<u8>,
+    decoded_stream_bytes: u64,
     finished: bool,
     important_cursors: BTreeMap<u16, usize>,
     normal_cursors: BTreeMap<u16, usize>,
@@ -118,6 +139,9 @@ pub struct ProgressiveDashboardSession {
     bootstrap_prologue: Option<TracePrologue>,
     bootstrap_threads: Vec<TraceThreadInfo>,
     bootstrap_threads_truncated: bool,
+    live_bookmark_specs: FxHashMap<u64, BookmarkSpec>,
+    live_bookmarks: Vec<LiveBookmarkRecord>,
+    live_bookmarks_dropped: u64,
     inventory_observed: FxHashMap<u16, u64>,
     inventory_known_observed: FxHashMap<u16, u64>,
     inventory_samples: FxHashMap<u16, ProgressiveInventorySample>,
@@ -153,24 +177,65 @@ impl ProgressiveDashboardSession {
         )
     }
 
+    #[cfg(not(feature = "utrace-parallel"))]
+    #[must_use]
+    pub(crate) fn new_with_eager_cpu_timeline_windows(
+        options: DashboardOptions,
+        kept_windows: Vec<(u64, u64)>,
+    ) -> Self {
+        Self::with_cpu_timeline(
+            options,
+            CpuTimelineDecode::Eager(Box::new(ProgressiveCpuTimelineDecoder::with_kept_windows(
+                kept_windows,
+            ))),
+        )
+    }
+
     /// Keep live frame markers incremental, then build exact CPU pages on
     /// independent physical threads alongside provider analysis at finish.
     /// Timeline columns and the metadata catalog are joined before returning.
     #[cfg(feature = "utrace-parallel")]
     #[must_use]
     pub fn new_with_parallel_cpu_timeline(options: DashboardOptions) -> Self {
-        Self::with_cpu_timeline(options, CpuTimelineDecode::Parallel)
+        Self::with_cpu_timeline(options, CpuTimelineDecode::Parallel(Vec::new()))
+    }
+
+    #[cfg(feature = "utrace-parallel")]
+    #[must_use]
+    pub(crate) fn new_with_parallel_cpu_timeline_windows(
+        options: DashboardOptions,
+        kept_windows: Vec<(u64, u64)>,
+    ) -> Self {
+        Self::with_cpu_timeline(options, CpuTimelineDecode::Parallel(kept_windows))
+    }
+
+    #[must_use]
+    pub fn with_stream_config(mut self, stream_config: StreamDecodeConfig) -> Self {
+        self.stream_config = stream_config;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn new_bookmarks_only(stream_config: StreamDecodeConfig) -> Self {
+        let mut session =
+            Self::with_cpu_timeline(DashboardOptions::default(), CpuTimelineDecode::Disabled);
+        session.stream_config = stream_config;
+        session.bookmarks_only = true;
+        session
     }
 
     fn with_cpu_timeline(options: DashboardOptions, cpu_timeline: CpuTimelineDecode) -> Self {
         Self {
             options,
+            stream_config: StreamDecodeConfig::memory(),
+            bookmarks_only: false,
             header: None,
             pending: Vec::new(),
             pending_offset: 0,
             summary: PacketSummary::default(),
             threads: BTreeMap::new(),
             streams: BTreeMap::new(),
+            lz4_scratch: Vec::new(),
             decoded_stream_bytes: 0,
             finished: false,
             important_cursors: BTreeMap::new(),
@@ -181,6 +246,9 @@ impl ProgressiveDashboardSession {
             bootstrap_prologue: None,
             bootstrap_threads: Vec::new(),
             bootstrap_threads_truncated: false,
+            live_bookmark_specs: FxHashMap::default(),
+            live_bookmarks: Vec::new(),
+            live_bookmarks_dropped: 0,
             inventory_observed: FxHashMap::default(),
             inventory_known_observed: FxHashMap::default(),
             inventory_samples: FxHashMap::default(),
@@ -555,6 +623,61 @@ impl ProgressiveDashboardSession {
         })
     }
 
+    pub(crate) fn finish_bookmarks_only(self) -> Result<BookmarksOnlySessionResult, TraceError> {
+        let source_identity = self.source_fingerprint.finish();
+        let frame_timing = self.frame_timing_dashboard();
+        let bookmark_specs = self.live_bookmark_specs;
+        let raw_bookmarks = self.live_bookmarks;
+        let bookmarks_dropped = self.live_bookmarks_dropped;
+        let session = Self {
+            live_bookmark_specs: FxHashMap::default(),
+            live_bookmarks: Vec::new(),
+            live_bookmarks_dropped: 0,
+            ..self
+        };
+        let (header, decoded, inventory_observations, _) = session.finish_decoding()?;
+        let inventory = inventory_from_observations(header, inventory_observations)?;
+        let (cycle_frequency, thread_info) = match decoded.session_metadata {
+            Some(meta) => (
+                meta.prologue
+                    .map(|p| p.cycle_frequency)
+                    .filter(|&freq| freq > 0),
+                meta.threads,
+            ),
+            None => (None, Vec::new()),
+        };
+        let mut bookmarks = raw_bookmarks
+            .into_iter()
+            .map(|record| {
+                let format = bookmark_specs
+                    .get(&record.point)
+                    .map_or("", |spec| spec.format_string.as_str());
+                let message = record
+                    .format_args
+                    .and_then(|args| {
+                        crate::utrace_format_args::render_format_message(format, &args)
+                    })
+                    .unwrap_or_else(|| format.to_owned());
+                (record.cycle, message)
+            })
+            .collect::<Vec<_>>();
+        bookmarks.sort_by_key(|(cycle, _)| *cycle);
+        Ok(BookmarksOnlySessionResult {
+            cycle_frequency,
+            thread_info,
+            frame_timing,
+            inventory,
+            annotations: crate::utrace_digest::TimestampedAnnotations {
+                bookmarks,
+                bookmarks_dropped,
+                log_messages: Vec::new(),
+                log_messages_dropped: 0,
+                log_points: Vec::new(),
+            },
+            source_identity,
+        })
+    }
+
     fn frame_timing_dashboard(&self) -> FrameTimingDashboard {
         FrameTimingDashboard {
             total_frame_count: self.progressive_frame_count,
@@ -605,7 +728,7 @@ impl ProgressiveDashboardSession {
                 Some(CpuTimelineBuild::Ready(Box::new(decoder.finish())))
             }
             #[cfg(feature = "utrace-parallel")]
-            CpuTimelineDecode::Parallel => Some(CpuTimelineBuild::Parallel),
+            CpuTimelineDecode::Parallel(windows) => Some(CpuTimelineBuild::Parallel(windows)),
         };
         let inventory_observations = InventoryObservations {
             events: self.bootstrap_registry.into_values().collect(),
@@ -626,6 +749,10 @@ impl ProgressiveDashboardSession {
                 .collect(),
         };
         let serial_dispatch_hint = Some(self.serial_dispatch_preparation.finish()?);
+        let mut streams = StreamMap::new();
+        for (thread_id, buffer) in self.streams {
+            streams.insert(thread_id, buffer.finish()?);
+        }
         Ok((
             header,
             DecodedStreams {
@@ -637,7 +764,7 @@ impl ProgressiveDashboardSession {
                     },
                 ),
                 summary: self.summary,
-                streams: self.streams,
+                streams,
                 serial_dispatch_hint,
             },
             inventory_observations,
@@ -734,7 +861,7 @@ impl ProgressiveDashboardSession {
 
         let next_total = self
             .decoded_stream_bytes
-            .checked_add(decoded_len)
+            .checked_add(u64::try_from(decoded_len).unwrap())
             .ok_or_else(|| {
                 TraceError::new(
                     TraceErrorKind::ResourceLimit,
@@ -743,12 +870,14 @@ impl ProgressiveDashboardSession {
                     "decoded stream byte count overflow",
                 )
             })?;
-        if next_total > MAX_DECODED_STREAM_BYTES {
+        if let Some(limit) = self.stream_config.max_decoded_bytes
+            && next_total > limit
+        {
             return Err(TraceError::new(
                 TraceErrorKind::ResourceLimit,
                 packet_offset,
                 "Packet.Data",
-                format!("decoded streams exceed {MAX_DECODED_STREAM_BYTES} bytes"),
+                format!("decoded streams exceed {limit} bytes"),
             ));
         }
         self.decoded_stream_bytes = next_total;
@@ -763,18 +892,24 @@ impl ProgressiveDashboardSession {
         thread.packet_count += 1;
         thread.raw_bytes += u64::try_from(packet_size).unwrap();
         thread.decoded_bytes += u64::try_from(decoded_len).unwrap();
+        let storage = self.stream_config.storage;
+        let discard_normal = self.bookmarks_only && thread_id > 1;
+        let stream = self.streams.entry(thread_id).or_insert_with(|| {
+            if discard_normal {
+                StreamBuffer::new_discard_tail()
+            } else {
+                StreamBuffer::new(storage, true)
+            }
+        });
         if encoded {
-            decompress_lz4_into_stream(
-                self.streams.entry(thread_id).or_default(),
+            stream.append_lz4(
                 &packet[6..],
                 decoded_len,
                 packet_offset,
+                &mut self.lz4_scratch,
             )?;
         } else {
-            self.streams
-                .entry(thread_id)
-                .or_default()
-                .extend_from_slice(&packet[4..]);
+            stream.append_slice(&packet[4..], packet_offset)?;
         }
         if thread_id <= 1 {
             let registry_len = self.bootstrap_registry.len();
@@ -814,16 +949,16 @@ impl ProgressiveDashboardSession {
 
     fn decode_bootstrap_events(&mut self, thread_id: u16) -> Result<(), TraceError> {
         let stream = self.streams.get(&thread_id).expect("stream was inserted");
-        let mut cursor = *self.important_cursors.get(&thread_id).unwrap_or(&0);
+        let start_cursor = *self.important_cursors.get(&thread_id).unwrap_or(&0);
+        let mut cursor = start_cursor;
+        let unread = stream.unconsumed(start_cursor);
         let mut frame_markers = Vec::new();
         let mut cpu_specs = Vec::new();
-        while stream.len().saturating_sub(cursor) >= 4 {
+        while unread.len().saturating_sub(cursor - start_cursor) >= 4 {
+            let rel = cursor - start_cursor;
             let event_offset = cursor;
-            let uid = u16::from_le_bytes([stream[event_offset], stream[event_offset + 1]]);
-            let size = usize::from(u16::from_le_bytes([
-                stream[event_offset + 2],
-                stream[event_offset + 3],
-            ]));
+            let uid = u16::from_le_bytes([unread[rel], unread[rel + 1]]);
+            let size = usize::from(u16::from_le_bytes([unread[rel + 2], unread[rel + 3]]));
             let Some(event_end) = event_offset
                 .checked_add(4)
                 .and_then(|start| start.checked_add(size))
@@ -835,10 +970,11 @@ impl ProgressiveDashboardSession {
                     "important event end overflow",
                 ));
             };
-            if event_end > stream.len() {
+            let rel_end = rel + 4 + size;
+            if rel_end > unread.len() {
                 break;
             }
-            let data = &stream[event_offset + 4..event_end];
+            let data = &unread[rel + 4..rel_end];
             if uid == 0 {
                 let protocol = self
                     .header
@@ -899,6 +1035,30 @@ impl ProgressiveDashboardSession {
                         )?;
                         frame_markers.push(marker);
                     }
+                    ("Misc", "BookmarkSpec") if self.bookmarks_only => {
+                        let spec = decode_bookmark_spec(
+                            event,
+                            data,
+                            u64::try_from(event_offset + 4).unwrap(),
+                        )?;
+                        self.live_bookmark_specs.insert(spec.bookmark_point, spec);
+                    }
+                    ("Misc", "Bookmark") if self.bookmarks_only => {
+                        if self.live_bookmarks.len() >= MAX_LIVE_BOOKMARKS {
+                            self.live_bookmarks_dropped += 1;
+                        } else {
+                            let base = u64::try_from(event_offset + 4).unwrap();
+                            let point = read_pointer_field(event, data, "BookmarkPoint", base)?;
+                            let cycle = read_u64_field(event, data, "Cycle", base)?;
+                            let format_args = read_aux_bytes(event, data, "FormatArgs", base)?
+                                .map(|args| args.into_owned());
+                            self.live_bookmarks.push(LiveBookmarkRecord {
+                                cycle,
+                                point,
+                                format_args,
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -923,6 +1083,9 @@ impl ProgressiveDashboardSession {
             cursor = event_end;
         }
         self.important_cursors.insert(thread_id, cursor);
+        if let Some(stream) = self.streams.get_mut(&thread_id) {
+            stream.advance_cursor(cursor);
+        }
         if let CpuTimelineDecode::Eager(decoder) = &mut self.progressive_cpu_timeline {
             for spec in cpu_specs {
                 decoder.register_spec(spec.id, &spec.name);
@@ -940,6 +1103,9 @@ impl ProgressiveDashboardSession {
         let mut cursor = *self.normal_cursors.get(&thread_id).unwrap_or(&0);
         let result = self.decode_normal_frame_events_from(thread_id, &mut cursor);
         self.normal_cursors.insert(thread_id, cursor);
+        if let Some(stream) = self.streams.get_mut(&thread_id) {
+            stream.advance_cursor(cursor);
+        }
         result
     }
 
@@ -954,12 +1120,13 @@ impl ProgressiveDashboardSession {
                 let Some(stream) = self.streams.get(&thread_id) else {
                     return Ok(());
                 };
-                if cursor >= stream.len() {
+                let unread = stream.unconsumed(cursor);
+                if unread.is_empty() {
                     return Ok(());
                 }
                 // Layouts are resolved when declarations arrive; framing never
                 // scans field definitions in this per-event loop.
-                let mut reader = Reader::new(&stream[cursor..]);
+                let mut reader = Reader::new(unread);
                 let event = match parse_protocol5_normal_event(&mut reader, &self.normal_layouts) {
                     Ok(event) => event,
                     Err(_) => return Ok(()),
@@ -979,7 +1146,7 @@ impl ProgressiveDashboardSession {
                         (thread_id, sample_offset) < (sample.thread_id, sample.stream_offset)
                     });
                 let mut data = needs_inventory_sample
-                    .then(|| stream[cursor + event.data_start..cursor + event.data_end].to_vec());
+                    .then(|| unread[event.data_start..event.data_end].to_vec());
                 if event.has_aux {
                     loop {
                         let Ok(aux) =
@@ -991,9 +1158,7 @@ impl ProgressiveDashboardSession {
                         match aux.uid {
                             1 => {
                                 if let Some(data) = data.as_mut() {
-                                    let mut raw = stream
-                                        [cursor + aux.offset..cursor + aux.total_end]
-                                        .to_vec();
+                                    let mut raw = unread[aux.offset..aux.total_end].to_vec();
                                     raw[0] = 1;
                                     data.extend_from_slice(&raw);
                                 }
@@ -1017,31 +1182,28 @@ impl ProgressiveDashboardSession {
                             .and_then(|cycles| cycles.last().copied())
                     })
                     .flatten();
-                let main_data = &stream[cursor + event.data_start..cursor + event.data_end];
+                let main_data = &unread[event.data_start..event.data_end];
                 let scope_action = match (eager_timeline, event.uid) {
                     (true, 6 | 8) => decode_known_scope_cycle(event.uid, main_data)
                         .map(ProgressiveScopeAction::Push),
                     (true, 7 | 9) => Some(ProgressiveScopeAction::Pop),
                     _ => None,
                 };
-                let provider_event = match kind.filter(|kind| kind.needs_provider()) {
-                    Some(kind) => kind.decode(
-                        self.bootstrap_registry
-                            .get(&event.uid)
-                            .expect("live event is declared"),
-                        &stream[cursor + event.data_start..cursor + total_end],
-                        u64::try_from(cursor).unwrap(),
-                        thread_id,
-                    )?,
-                    None => None,
-                };
+                let provider_event =
+                    match kind.filter(|kind| kind.needs_provider(self.bookmarks_only)) {
+                        Some(kind) => kind.decode(
+                            self.bootstrap_registry
+                                .get(&event.uid)
+                                .expect("live event is declared"),
+                            &unread[event.data_start..total_end],
+                            u64::try_from(cursor).unwrap(),
+                            thread_id,
+                        )?,
+                        None => None,
+                    };
                 (
                     provider_event,
-                    needs_cpu_timeline.then_some((
-                        cursor + event.data_start,
-                        cursor + total_end,
-                        scope_cycle,
-                    )),
+                    needs_cpu_timeline.then_some((event.data_start, total_end, scope_cycle)),
                     data,
                     total_end,
                     event.uid,
@@ -1094,7 +1256,7 @@ impl ProgressiveDashboardSession {
             } else {
                 *self.inventory_known_observed.entry(uid).or_default() += 1;
             }
-            if let Some((data_start, data_end, scope_cycle)) = cpu_data {
+            if let Some((rel_start, rel_end, scope_cycle)) = cpu_data {
                 let event = self
                     .bootstrap_registry
                     .get(&uid)
@@ -1107,8 +1269,11 @@ impl ProgressiveDashboardSession {
                     .bootstrap_prologue
                     .as_ref()
                     .map(|prologue| prologue.cycle_frequency);
-                let data = &self.streams.get(&thread_id).expect("normal stream exists")
-                    [data_start..data_end];
+                let data = &self
+                    .streams
+                    .get(&thread_id)
+                    .expect("normal stream exists")
+                    .unconsumed(cursor)[rel_start..rel_end];
                 let CpuTimelineDecode::Eager(decoder) = &mut self.progressive_cpu_timeline else {
                     unreachable!("eager timeline was requested");
                 };
@@ -1278,6 +1443,24 @@ impl ProgressiveDashboardSession {
                     cpu_timestamp: open.cpu_timestamp,
                     duration_cycles: gpu_timestamp_bop - open.gpu_timestamp_top,
                 });
+            }
+            LiveEvent::BookmarkSpec(spec) => {
+                self.live_bookmark_specs.insert(spec.bookmark_point, spec);
+            }
+            LiveEvent::Bookmark {
+                cycle,
+                point,
+                format_args,
+            } => {
+                if self.live_bookmarks.len() >= MAX_LIVE_BOOKMARKS {
+                    self.live_bookmarks_dropped += 1;
+                } else {
+                    self.live_bookmarks.push(LiveBookmarkRecord {
+                        cycle,
+                        point,
+                        format_args,
+                    });
+                }
             }
         }
     }

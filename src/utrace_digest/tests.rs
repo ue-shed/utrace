@@ -182,6 +182,36 @@ fn unmatched_ends_and_unterminated_scopes_are_counted() {
     let thread = &aggregate.threads[0].1;
     assert_eq!(thread.unmatched_ends, 1);
     assert_eq!(thread.unterminated(), 2);
+    assert_eq!(totals(&aggregate, "A", None), (0, 0, 0));
+    assert_eq!(totals(&aggregate, "B", None), (0, 0, 0));
+}
+
+#[test]
+fn unterminated_scopes_add_no_self_time_and_children_promote_to_root() {
+    let aggregate = run(
+        aggregator(vec![0, 1_000]),
+        &[
+            Event::Begin(10, A), // never ends
+            Event::Begin(100, B),
+            Event::End(150),
+            Event::Begin(300, C),
+            Event::End(340),
+        ],
+    );
+    let thread = &aggregate.threads[0].1;
+    assert_eq!(thread.unterminated(), 1);
+    // Unclosed A adds zero calls, zero inclusive, zero self time.
+    assert_eq!(totals(&aggregate, "A", None), (0, 0, 0));
+    // Closed children B and C keep their exact time.
+    assert_eq!(totals(&aggregate, "B", None), (1, 50, 50));
+    assert_eq!(totals(&aggregate, "C", None), (1, 40, 40));
+    // In the call tree, B and C are promoted directly under ROOT_NODE.
+    let tree = thread.tree.as_ref().expect("game thread tree");
+    assert_eq!(tree.nodes.len(), 3); // root + B + C (A removed)
+    for node in &tree.nodes[1..] {
+        assert_eq!(node.parent, scopes::ROOT_NODE);
+        assert_eq!(node.depth, 1);
+    }
 }
 
 #[test]

@@ -268,10 +268,12 @@ pub(super) fn thread_timers(
             } else {
                 Vec::new()
             };
+            let unterminated = thread.unterminated();
             Some(ThreadTimers {
                 thread: label.name.clone(),
                 role: label.role,
                 name_source: label.source,
+                unterminated_scopes_dropped: (unterminated > 0).then_some(unterminated),
                 range,
                 regimes,
             })

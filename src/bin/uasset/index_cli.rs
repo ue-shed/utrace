@@ -338,6 +338,10 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<IndexCommand, String> {
                 options.build.detail.time_resolution_ns =
                     Some(microseconds(&take(&mut index)?, flag)?);
             }
+            "--max-decoded-bytes" if subcommand == Subcommand::Build => {
+                let limit = number::<u64>(&take(&mut index)?, flag)?;
+                options.build.max_decoded_bytes = (limit > 0).then_some(limit);
+            }
             "--source-check" => {
                 options.source_check = Some(match take(&mut index)?.as_str() {
                     "sampled" => SourceCheckMode::Sampled,
