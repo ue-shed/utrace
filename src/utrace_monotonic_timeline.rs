@@ -57,6 +57,8 @@ pub struct CpuMonotonicTimelineStats {
 pub struct CpuMonotonicTimelineIndex {
     info: CpuTimelineIndexInfo,
     stats: CpuMonotonicTimelineStats,
+    unterminated_scopes_dropped: u64,
+    thread_unterminated_dropped: FxHashMap<u16, u64>,
     specs: Vec<SpecCatalogRecord>,
     metadata: Vec<MetadataCatalogRecord>,
     strings: Vec<u8>,
@@ -72,6 +74,36 @@ impl CpuMonotonicTimelineIndex {
     #[must_use]
     pub fn stats(&self) -> &CpuMonotonicTimelineStats {
         &self.stats
+    }
+
+    #[must_use]
+    pub(crate) fn unterminated_scopes_dropped(&self) -> u64 {
+        self.unterminated_scopes_dropped
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) fn thread_unterminated_scopes_dropped(&self, thread_id: u16) -> u64 {
+        self.thread_unterminated_dropped
+            .get(&thread_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn for_each_thread_entry(
+        &self,
+        thread_id: u16,
+        mut visit: impl FnMut(u64, Option<CpuTimerRef>),
+    ) {
+        let Some(timeline) = self.threads.get(&thread_id) else {
+            return;
+        };
+        for page in &timeline.pages {
+            page.for_each_entry(|_idx, cycle, timer| {
+                visit(cycle, timer);
+                true
+            });
+        }
     }
 
     fn view(&self) -> TimelineView<'_> {
@@ -870,6 +902,9 @@ impl Page {
 struct ThreadTimeline<P = Page> {
     pages: Vec<P>,
     stack: Vec<OpenScope>,
+    /// `(page_index, entry_index)` parallel to `stack` so unclosed begins can
+    /// be stripped at `finish` without affecting closed scopes.
+    open_entry_locs: Vec<(usize, usize)>,
     completed_scope_count: u64,
 }
 
@@ -878,39 +913,183 @@ impl<P> Default for ThreadTimeline<P> {
         Self {
             pages: Vec::new(),
             stack: Vec::new(),
+            open_entry_locs: Vec::new(),
             completed_scope_count: 0,
         }
     }
 }
 
 impl ThreadTimeline {
-    fn page_for_append(&mut self, cycle: u64) -> &mut Page {
+    fn page_for_append(&mut self, cycle: u64, kept_windows: &[(u64, u64)]) -> &mut Page {
         if self.pages.last().is_none_or(Page::is_full) {
-            if let Some(page) = self.pages.last_mut() {
-                page.encode();
+            if self.pages.last().is_some() {
+                self.finalize_last_page(kept_windows);
             }
             self.pages.push(Page::new(cycle, &self.stack));
         }
         self.pages.last_mut().expect("timeline page was appended")
     }
 
-    fn append_begin(&mut self, cycle: u64, timer: CpuTimerRef) {
-        let page = self.page_for_append(cycle);
+    /// Encode the last page, or cull it when it falls strictly outside
+    /// `kept_windows` and cannot close any scope that overlapped an earlier
+    /// window. Only still-open `begin` entries on that page (if any) survive.
+    fn finalize_last_page(&mut self, kept_windows: &[(u64, u64)]) {
+        let Some(page_index) = self.pages.len().checked_sub(1) else {
+            return;
+        };
+        if kept_windows.is_empty() {
+            self.pages[page_index].encode();
+            return;
+        }
+        let page = &self.pages[page_index];
+        let overlaps_any = kept_windows
+            .iter()
+            .any(|&(start, end)| page.begin_cycle < end && page.end_cycle >= start);
+        if overlaps_any {
+            self.pages[page_index].encode();
+            return;
+        }
+        // Check whether any scope open at the start of this page could have
+        // overlapped an earlier window (so its End on this page must stay).
+        let may_close_window_scope = page.initial_stack.iter().any(|open| {
+            kept_windows
+                .iter()
+                .any(|&(_, end)| end <= page.begin_cycle && open.start_cycle < end)
+        });
+        if may_close_window_scope {
+            self.pages[page_index].encode();
+            return;
+        }
+        // Keep:
+        // 1. Any `End` that closed a scope from `initial_stack` (so earlier
+        //    kept `Begin`s stay balanced in `reduce_pages` / `retained_entries`).
+        // 2. Any `Begin` on this page that is still open on `self.stack` (so it
+        //    can reach into a future window).
+        let first_on_page = self
+            .open_entry_locs
+            .partition_point(|&(p, _)| p < page_index);
+        if page.initial_stack.is_empty() && first_on_page == self.open_entry_locs.len() {
+            // Every scope on this page began and ended inside this page: drop it.
+            self.pages.pop();
+            return;
+        }
+        let old_page = self.pages.pop().expect("page_index is valid");
+        let kept_locs = &mut self.open_entry_locs[first_on_page..];
+        let mut depth = old_page.initial_stack.len();
+        let mut min_depth = depth;
+        let mut rebuilt: Option<Page> = None;
+        let mut loc_i = 0_usize;
+        let mut new_entry_idx = 0_usize;
+        old_page.for_each_entry(|entry_index, entry_cycle, timer| {
+            match timer {
+                Some(timer) => {
+                    depth += 1;
+                    if loc_i < kept_locs.len() && kept_locs[loc_i].1 == entry_index {
+                        let target = rebuilt
+                            .get_or_insert_with(|| Page::new(entry_cycle, &old_page.initial_stack));
+                        target.append_begin(entry_cycle, timer);
+                        kept_locs[loc_i] = (page_index, new_entry_idx);
+                        new_entry_idx += 1;
+                        loc_i += 1;
+                    }
+                }
+                None => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth < min_depth {
+                            min_depth = depth;
+                            let target = rebuilt.get_or_insert_with(|| {
+                                Page::new(entry_cycle, &old_page.initial_stack)
+                            });
+                            target.append_end(entry_cycle);
+                            new_entry_idx += 1;
+                        }
+                    }
+                }
+            }
+            true
+        });
+        if let Some(mut rebuilt) = rebuilt {
+            rebuilt.encode();
+            self.pages.push(rebuilt);
+        }
+    }
+
+    fn append_begin(&mut self, cycle: u64, timer: CpuTimerRef, kept_windows: &[(u64, u64)]) {
+        let page = self.page_for_append(cycle, kept_windows);
+        let entry_index = page.entry_count();
         page.append_begin(cycle, timer);
+        let page_index = self.pages.len() - 1;
         self.stack.push(OpenScope {
             start_cycle: cycle,
             timer,
         });
+        self.open_entry_locs.push((page_index, entry_index));
     }
 
-    fn append_end(&mut self, cycle: u64) {
+    fn append_end(&mut self, cycle: u64, kept_windows: &[(u64, u64)]) {
         let Some(_) = self.stack.last() else {
             return;
         };
-        let page = self.page_for_append(cycle);
+        let page = self.page_for_append(cycle, kept_windows);
         page.append_end(cycle);
         self.stack.pop();
+        self.open_entry_locs.pop();
         self.completed_scope_count = self.completed_scope_count.saturating_add(1);
+    }
+
+    /// Remove begins that never received a matching end before this thread's
+    /// stream ended. Closed children remain at the depth they would have had
+    /// without the unclosed scope; traces with no unclosed scopes do no work.
+    fn strip_unclosed_scopes(&mut self) -> u64 {
+        let dropped = self.open_entry_locs.len() as u64;
+        if dropped == 0 {
+            return 0;
+        }
+        let locs = std::mem::take(&mut self.open_entry_locs);
+        self.stack.clear();
+        let old_pages = std::mem::take(&mut self.pages);
+        let mut new_pages = Vec::with_capacity(old_pages.len());
+        let mut loc_cursor = 0_usize;
+        for (page_index, mut page) in old_pages.into_iter().enumerate() {
+            // Unclosed scopes opened on earlier pages always form a prefix of
+            // this page's `initial_stack` because the stack is LIFO.
+            if loc_cursor > 0 {
+                let remove = loc_cursor.min(page.initial_stack.len());
+                page.initial_stack.drain(..remove);
+            }
+            let page_loc_start = loc_cursor;
+            while locs.get(loc_cursor).is_some_and(|&(p, _)| p == page_index) {
+                loc_cursor += 1;
+            }
+            if loc_cursor == page_loc_start {
+                new_pages.push(page);
+                continue;
+            }
+            let skip_entries = &locs[page_loc_start..loc_cursor];
+            let mut skip_i = 0_usize;
+            let mut rebuilt: Option<Page> = None;
+            page.for_each_entry(|entry_index, cycle, timer| {
+                if skip_entries
+                    .get(skip_i)
+                    .is_some_and(|&(_, idx)| idx == entry_index)
+                {
+                    skip_i += 1;
+                    return true;
+                }
+                let target = rebuilt.get_or_insert_with(|| Page::new(cycle, &page.initial_stack));
+                match timer {
+                    Some(timer) => target.append_begin(cycle, timer),
+                    None => target.append_end(cycle),
+                }
+                true
+            });
+            if let Some(rebuilt) = rebuilt {
+                new_pages.push(rebuilt);
+            }
+        }
+        self.pages = new_pages;
+        dropped
     }
 }
 
@@ -977,13 +1156,14 @@ impl<P: Borrow<Page>> ThreadTimeline<P> {
 pub(crate) enum CpuTimelineBuild {
     Ready(Box<CpuMonotonicTimelineBuilder>),
     #[cfg(feature = "utrace-parallel")]
-    Parallel,
+    Parallel(Vec<(u64, u64)>),
 }
 
 pub(crate) struct CpuMonotonicTimelineBuilder {
     begin_count: u64,
     begin_cycle: Option<u64>,
     end_cycle: Option<u64>,
+    kept_windows: Vec<(u64, u64)>,
     specs: FxHashMap<u32, SpecCatalogRecord>,
     metadata: FxHashMap<u32, MetadataCatalogRecord>,
     strings: Vec<u8>,
@@ -1047,10 +1227,15 @@ impl CpuMonotonicTimelineBuilder {
     }
 
     pub(crate) fn new() -> Self {
+        Self::with_kept_windows(Vec::new())
+    }
+
+    pub(crate) fn with_kept_windows(kept_windows: Vec<(u64, u64)>) -> Self {
         Self {
             begin_count: 0,
             begin_cycle: None,
             end_cycle: None,
+            kept_windows,
             specs: FxHashMap::default(),
             metadata: FxHashMap::default(),
             strings: Vec::new(),
@@ -1063,10 +1248,25 @@ impl CpuMonotonicTimelineBuilder {
         source: SourceIdentity,
         cycle_frequency: Option<u64>,
     ) -> CpuMonotonicTimelineIndex {
-        for timeline in self.threads.values_mut() {
+        let mut unterminated_scopes_dropped = 0_u64;
+        let mut thread_unterminated_dropped = FxHashMap::default();
+        for (&thread_id, timeline) in &mut self.threads {
+            let dropped = timeline.strip_unclosed_scopes();
+            if dropped > 0 {
+                unterminated_scopes_dropped = unterminated_scopes_dropped.saturating_add(dropped);
+                thread_unterminated_dropped.insert(thread_id, dropped);
+            }
+            if !self.kept_windows.is_empty() && !timeline.pages.is_empty() {
+                timeline.finalize_last_page(&self.kept_windows);
+            }
             for page in &mut timeline.pages {
                 page.encode();
             }
+        }
+        self.begin_count = self.begin_count.saturating_sub(unterminated_scopes_dropped);
+        if unterminated_scopes_dropped > 0 {
+            self.threads
+                .retain(|_, timeline| !timeline.pages.is_empty());
         }
         let mut specs = self.specs.into_values().collect::<Vec<_>>();
         specs.sort_unstable_by_key(|spec| spec.id);
@@ -1096,6 +1296,8 @@ impl CpuMonotonicTimelineBuilder {
                 end_cycle: self.end_cycle,
             },
             stats,
+            unterminated_scopes_dropped,
+            thread_unterminated_dropped,
             specs,
             metadata,
             strings: self.strings,
@@ -1139,14 +1341,17 @@ impl CpuMonotonicTimelineSink for CpuMonotonicTimelineBuilder {
         self.threads
             .entry(thread_id)
             .or_default()
-            .append_begin(cycle, timer);
+            .append_begin(cycle, timer, &self.kept_windows);
         self.begin_count = self.begin_count.saturating_add(1);
         self.begin_cycle = Some(self.begin_cycle.map_or(cycle, |begin| begin.min(cycle)));
         self.end_cycle = Some(self.end_cycle.map_or(cycle, |end| end.max(cycle)));
     }
 
     fn append_end(&mut self, thread_id: u16, cycle: u64) {
-        self.threads.entry(thread_id).or_default().append_end(cycle);
+        self.threads
+            .entry(thread_id)
+            .or_default()
+            .append_end(cycle, &self.kept_windows);
         self.end_cycle = Some(self.end_cycle.map_or(cycle, |end| end.max(cycle)));
     }
 }
@@ -1529,6 +1734,8 @@ mod tests {
         builder.append_end(2, 100);
         builder.append_begin(2, 200, CpuTimerRef::Spec(1));
         builder.append_begin(2, 210, CpuTimerRef::Spec(2));
+        builder.append_end(2, 400);
+        builder.append_end(2, 400);
         let index = builder.finish(SourceIdentity::from_bytes(b"trace"), Some(10));
         let stats = |start, end, search: Option<&str>| {
             let result = index
@@ -1685,19 +1892,20 @@ mod tests {
     }
 
     #[test]
-    fn timer_stats_mark_unterminated_source_scopes_as_incomplete() {
+    fn timer_stats_drop_unterminated_source_scopes() {
         let mut builder = CpuMonotonicTimelineBuilder::new();
         builder.register_spec(1, "open");
         builder.append_begin(2, 10, CpuTimerRef::Spec(1));
         builder.append_begin(3, 20, CpuTimerRef::Spec(1));
         builder.append_end(3, 30);
         let index = builder.finish(SourceIdentity::from_bytes(b"trace"), Some(10));
+        assert_eq!(index.unterminated_scopes_dropped(), 1);
         let result = index
             .aggregate_timers(&CpuTimerStatsQuery::default())
             .unwrap();
-        assert!(result.truncated);
-        assert!(result.index.truncated);
-        assert_eq!(result.timers[0].overlap_count, 2);
+        assert!(!result.truncated);
+        assert!(!result.index.truncated);
+        assert_eq!(result.timers[0].overlap_count, 1);
     }
 
     #[test]

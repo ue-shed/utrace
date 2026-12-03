@@ -4,19 +4,24 @@ use super::*;
 use crate::utrace::GpuTimelineMemoryIndex;
 use crate::utrace_progress::ProgressiveFrameTiming;
 
-/// Thread 1: an instance left open on a thread that goes idle is listed by
-/// ranged queries after the thread's last event, from rows and from pages.
+/// Thread 1: a long closed instance on a thread that is otherwise idle is
+/// listed by ranged queries in the middle, while an unclosed scope on another
+/// thread is dropped and adds no intervals.
 #[test]
 fn open_instance_after_the_threads_last_event_is_listed_from_postings() {
     let timeline = index_from_events(
         &[(1, "open")],
         &[
             (2, 10, Some(CpuTimerRef::Spec(1))),
+            (2, 60, None),
             (3, 20, Some(CpuTimerRef::Spec(1))),
             (3, 50, None),
+            // Never ends: dropped at finish.
+            (4, 10, Some(CpuTimerRef::Spec(1))),
         ],
         b"open-after-last-event",
     );
+    assert_eq!(timeline.unterminated_scopes_dropped(), 1);
     let paged = write(&timeline, Codec::Deflate);
     let rows = write_with(
         &timeline,

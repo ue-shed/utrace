@@ -130,7 +130,7 @@ impl CpuMetadataLookup for DispatchedCpuMetadata<'_> {
 /// dispatch origin, which dispatch would otherwise compute with its own pass,
 /// so the catalog costs no extra pass over the streams.
 pub(super) fn collect_cpu_metadata_catalog(
-    streams: &BTreeMap<u16, Vec<u8>>,
+    streams: &crate::utrace_streams::StreamMap,
     registry: &BTreeMap<u16, &EventTypeInfo>,
     metadata_event: &EventTypeInfo,
     specs: &BTreeMap<u32, CpuMetadataSpec>,
@@ -155,7 +155,7 @@ pub(super) fn collect_cpu_metadata_catalog(
 /// independently, in parallel when the feature allows; decoding stays serial
 /// so the bounded detail cache and definition order are deterministic.
 fn metadata_event_payloads<'a>(
-    streams: &'a BTreeMap<u16, Vec<u8>>,
+    streams: &'a crate::utrace_streams::StreamMap,
     registry: &BTreeMap<u16, &EventTypeInfo>,
     metadata_uid: u16,
     serials: Option<&mut SerialDispatchPreparation>,

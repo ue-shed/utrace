@@ -258,14 +258,93 @@ impl CallTree {
         self.children.insert((parent, key), node);
         (node, true)
     }
+
+    /// Re-parent any closed children of unclosed nodes directly to `ROOT_NODE`
+    /// so unclosed scopes never appear as ancestors in emitted call trees.
+    fn drop_unclosed_ancestors(&mut self, unclosed: &[u32]) {
+        if unclosed.is_empty() {
+            return;
+        }
+        let mut is_unclosed = vec![false; self.nodes.len()];
+        for &node in unclosed {
+            if let Some(slot) = is_unclosed.get_mut(node as usize) {
+                *slot = true;
+            }
+        }
+        // Only remove nodes that have no closed calls of their own; if a node
+        // was also entered and closed earlier, keep the node and its closed
+        // stats intact.
+        for (node, flag) in is_unclosed.iter_mut().enumerate().skip(1) {
+            if !*flag {
+                continue;
+            }
+            let base = node * self.segments;
+            let has_closed = self.stats[base..base + self.segments]
+                .iter()
+                .any(|s| !s.is_empty());
+            if has_closed {
+                *flag = false;
+            }
+        }
+        if !is_unclosed.iter().any(|&flag| flag) {
+            return;
+        }
+        // Nodes are created parent-before-child, so one forward pass computes
+        // every surviving node's new parent and depth.
+        let mut remapped = vec![ROOT_NODE; self.nodes.len()];
+        let mut new_tree = CallTree::new(self.segments);
+        new_tree.depth_folds = self.depth_folds;
+        new_tree.node_cap_folds = self.node_cap_folds;
+        for old_id in 1..self.nodes.len() {
+            let node = self.nodes[old_id];
+            let parent_new = remapped[node.parent as usize];
+            if is_unclosed[old_id] {
+                remapped[old_id] = parent_new;
+                continue;
+            }
+            let new_id = match node.label {
+                NodeLabel::Root => ROOT_NODE,
+                NodeLabel::Scope(name) => new_tree.enter(parent_new, name).0,
+                NodeLabel::DepthLimit => {
+                    let depth = new_tree.nodes[parent_new as usize].depth + 1;
+                    if let Some(&existing) = new_tree.children.get(&(parent_new, DEPTH_LIMIT_KEY)) {
+                        existing
+                    } else {
+                        let id = u32::try_from(new_tree.nodes.len()).unwrap();
+                        new_tree.nodes.push(TreeNode {
+                            parent: parent_new,
+                            label: NodeLabel::DepthLimit,
+                            depth,
+                        });
+                        new_tree
+                            .stats
+                            .extend(std::iter::repeat_n(ScopeTotals::default(), self.segments));
+                        new_tree.children.insert((parent_new, DEPTH_LIMIT_KEY), id);
+                        id
+                    }
+                }
+            };
+            remapped[old_id] = new_id;
+            let old_base = old_id * self.segments;
+            let new_base = new_id as usize * self.segments;
+            for seg in 0..self.segments {
+                new_tree.stats[new_base + seg].add(self.stats[old_base + seg]);
+            }
+        }
+        *self = new_tree;
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct OpenScope {
     local: u32,
     node: u32,
     owns_node: bool,
     start: u64,
+    /// Self time accrued while this scope is open, committed only when it ends.
+    self_cycles: [u64; super::MAX_REGIMES],
+    /// Probe-window self time `(window_index, cycles)`, committed only on end.
+    probe_self: Vec<(u32, u64)>,
 }
 
 /// Per-thread aggregate. `totals` is indexed `local * segments + segment`.
@@ -274,6 +353,7 @@ pub(super) struct ThreadAggregate {
     last_cycle: u64,
     stack: Vec<OpenScope>,
     overflow_depth: u32,
+    unterminated_dropped: u64,
     locals: FxHashMap<NameId, u32>,
     pub(super) local_names: Vec<NameId>,
     /// Per local name: open occurrences now, and the deepest self-nesting of
@@ -300,6 +380,7 @@ impl ThreadAggregate {
             last_cycle: 0,
             stack: Vec::new(),
             overflow_depth: 0,
+            unterminated_dropped: 0,
             locals: FxHashMap::default(),
             local_names: Vec::new(),
             nesting: Vec::new(),
@@ -318,7 +399,31 @@ impl ThreadAggregate {
     }
 
     pub(super) fn unterminated(&self) -> u64 {
-        self.stack.len() as u64 + u64::from(self.overflow_depth)
+        self.unterminated_dropped + self.stack.len() as u64 + u64::from(self.overflow_depth)
+    }
+
+    pub(super) fn set_unterminated_dropped(&mut self, dropped: u64) {
+        self.unterminated_dropped = dropped;
+    }
+
+    /// Discard scopes still open at end of thread stream without attributing
+    /// their self time, and re-parent any closed children in `CallTree`.
+    fn finish_unclosed(&mut self) {
+        let dropped = self.stack.len() as u64 + u64::from(self.overflow_depth);
+        if dropped == 0 {
+            return;
+        }
+        self.unterminated_dropped += dropped;
+        if let Some(tree) = self.tree.as_mut() {
+            let unclosed_nodes = self
+                .stack
+                .iter()
+                .filter_map(|open| (open.node != NO_NODE && open.owns_node).then_some(open.node))
+                .collect::<Vec<_>>();
+            tree.drop_unclosed_ancestors(&unclosed_nodes);
+        }
+        self.stack.clear();
+        self.overflow_depth = 0;
     }
 
     fn local_for(&mut self, name: NameId, segments: usize) -> usize {
@@ -335,43 +440,47 @@ impl ThreadAggregate {
         local
     }
 
-    /// Accrue self time for the gap since the previous event on this thread.
+    /// Accrue self time for the gap since the previous event on this thread
+    /// into the top open scope; committed to totals only when that scope ends.
     fn advance(&mut self, cycle: u64, segments: &Segments, probes: &[(u64, u64)]) {
         if cycle <= self.last_cycle {
             return;
         }
-        if let Some(top) = self.stack.last().copied() {
-            if !self.probe_totals.is_empty() {
-                // Events arrive in cycle order per thread, so windows that
-                // ended before the previous event never overlap again.
-                while probes
-                    .get(self.probe_cursor)
-                    .is_some_and(|window| window.1 <= self.last_cycle)
-                {
-                    self.probe_cursor += 1;
-                }
+        let prev_cycle = self.last_cycle;
+        let has_probes = !self.probe_totals.is_empty();
+        if has_probes {
+            // Events arrive in cycle order per thread, so windows that
+            // ended before the previous event never overlap again.
+            while probes
+                .get(self.probe_cursor)
+                .is_some_and(|window| window.1 <= prev_cycle)
+            {
+                self.probe_cursor += 1;
+            }
+        }
+        if let Some(top) = self.stack.last_mut() {
+            if has_probes {
                 for (window, &(start, end)) in probes.iter().enumerate().skip(self.probe_cursor) {
                     if start >= cycle {
                         break;
                     }
-                    let low = start.max(self.last_cycle);
+                    let low = start.max(prev_cycle);
                     let high = end.min(cycle);
                     if low < high {
-                        self.probe_totals[window]
-                            .entry(top.local)
-                            .or_default()
-                            .self_cycles += high - low;
+                        let window = u32::try_from(window).expect("probes bounded");
+                        let delta = high - low;
+                        if let Some(existing) =
+                            top.probe_self.iter_mut().find(|(w, _)| *w == window)
+                        {
+                            existing.1 += delta;
+                        } else {
+                            top.probe_self.push((window, delta));
+                        }
                     }
                 }
             }
-            let count = segments.count();
-            let totals = &mut self.totals;
-            let tree = &mut self.tree;
-            segments.for_each_overlap(self.last_cycle, cycle, |segment, cycles| {
-                totals[top.local as usize * count + segment].self_cycles += cycles;
-                if let (Some(tree), true) = (tree.as_mut(), top.node != NO_NODE) {
-                    tree.stats[top.node as usize * count + segment].self_cycles += cycles;
-                }
+            segments.for_each_overlap(prev_cycle, cycle, |segment, cycles| {
+                top.self_cycles[segment] += cycles;
             });
         }
         self.last_cycle = cycle;
@@ -392,17 +501,6 @@ impl ThreadAggregate {
         } else {
             nesting.deepest.max(nesting.open)
         };
-        if !self.probe_totals.is_empty() {
-            let local = u32::try_from(local).expect("bounded by names");
-            for (window, &(start, end)) in probes.iter().enumerate().skip(self.probe_cursor) {
-                if start > cycle {
-                    break;
-                }
-                if cycle < end {
-                    self.probe_totals[window].entry(local).or_default().calls += 1;
-                }
-            }
-        }
         let parent = self.stack.last().map_or(ROOT_NODE, |open| open.node);
         let (node, owns_node) = match self.tree.as_mut() {
             Some(tree) => tree.enter(parent, name),
@@ -413,6 +511,8 @@ impl ThreadAggregate {
             node,
             owns_node,
             start: cycle,
+            self_cycles: [0; super::MAX_REGIMES],
+            probe_self: Vec::new(),
         });
     }
 
@@ -434,6 +534,34 @@ impl ThreadAggregate {
         if outermost && nesting.deepest >= RECURSION_RECORD_MIN_DEPTH {
             let depth = nesting.deepest;
             self.record_recursion(open.local, depth, open.start, cycle, segments);
+        }
+        if !self.probe_totals.is_empty() {
+            let first = probes.partition_point(|&(_, end)| end <= open.start);
+            for (window, &(start, end)) in probes.iter().enumerate().skip(first) {
+                if start > open.start {
+                    break;
+                }
+                if open.start < end {
+                    self.probe_totals[window]
+                        .entry(open.local)
+                        .or_default()
+                        .calls += 1;
+                }
+            }
+            for (window, cycles) in open.probe_self {
+                self.probe_totals[window as usize]
+                    .entry(open.local)
+                    .or_default()
+                    .self_cycles += cycles;
+            }
+        }
+        for (segment, &cycles) in open.self_cycles[..count].iter().enumerate() {
+            if cycles > 0 {
+                self.totals[local * count + segment].self_cycles += cycles;
+                if let (Some(tree), true) = (self.tree.as_mut(), open.node != NO_NODE) {
+                    tree.stats[open.node as usize * count + segment].self_cycles += cycles;
+                }
+            }
         }
         if let Some(segment) = segments.index_of(open.start) {
             self.totals[local * count + segment].calls += 1;
@@ -667,6 +795,9 @@ impl ScopeAggregator {
     pub(super) fn finish(self) -> ScopeAggregate {
         let mut threads = self.threads.into_iter().collect::<Vec<_>>();
         threads.sort_by_key(|(thread_id, _)| *thread_id);
+        for (_, thread) in &mut threads {
+            thread.finish_unclosed();
+        }
         ScopeAggregate {
             names: self.names,
             segments: self.segments,
@@ -678,6 +809,66 @@ impl ScopeAggregator {
             last_cycle: self.last_cycle,
             unresolved_begins: self.catalog.unresolved_begins,
         }
+    }
+
+    pub(super) fn reaggregate_thread_with_events(
+        &mut self,
+        thread_id: u16,
+        dropped_unclosed: u64,
+        replay: impl FnOnce(&mut Self) -> Result<(), crate::utrace::TraceError>,
+    ) -> Result<(), crate::utrace::TraceError> {
+        let with_tree = self.tree_threads.contains(&thread_id);
+        self.threads.insert(
+            thread_id,
+            ThreadAggregate::new(with_tree, self.segments.count(), self.probes.len()),
+        );
+        replay(self)?;
+        if let Some(thread) = self.threads.get_mut(&thread_id) {
+            thread.finish_unclosed();
+            thread.set_unterminated_dropped(dropped_unclosed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn threads_with_unterminated(&self) -> Vec<u16> {
+        let mut out = self
+            .threads
+            .iter()
+            .filter_map(|(&thread_id, thread)| (thread.unterminated() > 0).then_some(thread_id))
+            .collect::<Vec<_>>();
+        out.sort_unstable();
+        out
+    }
+
+    pub(super) fn begin_thread_replay(&mut self, thread_id: u16, cycle: u64, timer: CpuTimerRef) {
+        let name = self.catalog.resolve(timer);
+        let (segments, probes) = (&self.segments, &self.probes);
+        let tree_threads = &self.tree_threads;
+        self.threads
+            .entry(thread_id)
+            .or_insert_with(|| {
+                ThreadAggregate::new(
+                    tree_threads.contains(&thread_id),
+                    segments.count(),
+                    probes.len(),
+                )
+            })
+            .begin(cycle, name, segments, probes);
+    }
+
+    pub(super) fn end_thread_replay(&mut self, thread_id: u16, cycle: u64) {
+        let (segments, probes) = (&self.segments, &self.probes);
+        let tree_threads = &self.tree_threads;
+        self.threads
+            .entry(thread_id)
+            .or_insert_with(|| {
+                ThreadAggregate::new(
+                    tree_threads.contains(&thread_id),
+                    segments.count(),
+                    probes.len(),
+                )
+            })
+            .end(cycle, segments, probes);
     }
 }
 

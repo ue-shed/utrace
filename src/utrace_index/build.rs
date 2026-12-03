@@ -141,6 +141,8 @@ pub struct BuildOptions {
     pub embed_scopes: bool,
     /// Lossy reduction of CPU scope detail; exact by default.
     pub detail: DetailReduction,
+    /// Optional cap on total decoded per-thread stream bytes (`None` = unlimited).
+    pub max_decoded_bytes: Option<u64>,
 }
 
 impl Default for BuildOptions {
@@ -155,6 +157,7 @@ impl Default for BuildOptions {
             windows: WindowSelection::All,
             embed_scopes: true,
             detail: DetailReduction::default(),
+            max_decoded_bytes: None,
         }
     }
 }
@@ -194,6 +197,8 @@ pub struct BuildReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elided_scope_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub unterminated_scopes_dropped: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_error: Option<String>,
     pub sizes: Vec<SectionSize>,
     pub decode_ms: f64,
@@ -223,19 +228,25 @@ pub(crate) struct Decoded {
     pub(crate) finish_ms: f64,
 }
 
-/// Decode a trace file once: stream it through a progressive session with
-/// the exact CPU timeline. Annotations and the digest are computed from the
-/// decoded streams on a second thread while the dashboard pass runs.
-pub(crate) fn decode_trace(path: &Path, embed_digest: bool) -> Result<Decoded, IndexError> {
-    let started = Instant::now();
-    let sample_hash = sample_hash(&FileSource::open(path)?)?;
-    #[cfg(feature = "utrace-parallel")]
-    let mut session =
-        ProgressiveDashboardSession::new_with_parallel_cpu_timeline(DashboardOptions::default());
-    #[cfg(not(feature = "utrace-parallel"))]
-    let mut session =
-        ProgressiveDashboardSession::new_with_eager_cpu_timeline(DashboardOptions::default());
-    let mut file = File::open(path)?;
+fn push_trace_file(
+    path: &Path,
+    session: &mut ProgressiveDashboardSession,
+) -> Result<(), IndexError> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(mmap) = crate::utrace_streams::map_file_readonly(&file) {
+            for chunk in mmap.chunks(READ_CHUNK_BYTES) {
+                session.push_chunk(chunk)?;
+            }
+            return Ok(());
+        }
+    }
+    let mut file = file;
     let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
     loop {
         let count = file.read(&mut buffer)?;
@@ -244,6 +255,52 @@ pub(crate) fn decode_trace(path: &Path, embed_digest: bool) -> Result<Decoded, I
         }
         session.push_chunk(&buffer[..count])?;
     }
+    Ok(())
+}
+
+fn native_stream_config(
+    max_decoded_bytes: Option<u64>,
+) -> crate::utrace_streams::StreamDecodeConfig {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::utrace_streams::StreamDecodeConfig::temp_files(max_decoded_bytes)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = max_decoded_bytes;
+        crate::utrace_streams::StreamDecodeConfig::memory()
+    }
+}
+
+/// Decode a trace file once: stream it through a progressive session with
+/// the exact CPU timeline. Annotations and the digest are computed from the
+/// decoded streams on a second thread while the dashboard pass runs.
+pub(crate) fn decode_trace(path: &Path, embed_digest: bool) -> Result<Decoded, IndexError> {
+    decode_trace_with_options(path, embed_digest, None, Vec::new())
+}
+
+pub(crate) fn decode_trace_with_options(
+    path: &Path,
+    embed_digest: bool,
+    max_decoded_bytes: Option<u64>,
+    kept_windows: Vec<(u64, u64)>,
+) -> Result<Decoded, IndexError> {
+    let started = Instant::now();
+    let sample_hash = sample_hash(&FileSource::open(path)?)?;
+    let stream_config = native_stream_config(max_decoded_bytes);
+    #[cfg(feature = "utrace-parallel")]
+    let mut session = ProgressiveDashboardSession::new_with_parallel_cpu_timeline_windows(
+        DashboardOptions::default(),
+        kept_windows,
+    )
+    .with_stream_config(stream_config);
+    #[cfg(not(feature = "utrace-parallel"))]
+    let mut session = ProgressiveDashboardSession::new_with_eager_cpu_timeline_windows(
+        DashboardOptions::default(),
+        kept_windows,
+    )
+    .with_stream_config(stream_config);
+    push_trace_file(path, &mut session)?;
     let decode_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let started = Instant::now();
     let (dashboard, inventory, timeline, gpu, (annotations, digest)) = session
@@ -296,6 +353,65 @@ pub(crate) fn decode_trace(path: &Path, embed_digest: bool) -> Result<Decoded, I
     })
 }
 
+fn is_bookmarks_only(options: &BuildOptions) -> bool {
+    !options.embed_dashboard
+        && !options.embed_digest
+        && !options.embed_scopes
+        && matches!(
+            &options.windows,
+            WindowSelection::Explicit(windows)
+                if !windows.is_empty() && windows.iter().all(|w| w.end_cycle <= 1)
+        )
+}
+
+fn build_bookmarks_only_index(
+    trace: &Path,
+    output: &Path,
+    options: BuildOptions,
+) -> Result<BuildReport, IndexError> {
+    let started = Instant::now();
+    let sample_hash = sample_hash(&FileSource::open(trace)?)?;
+    let stream_config = native_stream_config(options.max_decoded_bytes);
+    let mut session = ProgressiveDashboardSession::new_bookmarks_only(stream_config);
+    push_trace_file(trace, &mut session)?;
+    let decode_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let started = Instant::now();
+    let result = session.finish_bookmarks_only()?;
+    let timeline = crate::utrace_monotonic_timeline::CpuMonotonicTimelineBuilder::new()
+        .finish(result.source_identity, result.cycle_frequency);
+    let finish_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let source = SourceRecord {
+        name: trace
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        bytes: result.source_identity.source_bytes,
+        fingerprint: result.source_identity.fingerprint,
+        sample_hash,
+    };
+    let digest_err: Result<TraceDigest, String> = Err("not requested (--no-digest)".to_owned());
+    let input = WriteInput {
+        source: &source,
+        timeline: &timeline,
+        thread_names: result
+            .thread_info
+            .iter()
+            .map(|thread| (thread.thread_id, thread.name.as_str()))
+            .collect(),
+        frames: result.frame_timing.frames.as_slice(),
+        annotations: &result.annotations,
+        dashboard_interval_count: 0,
+        gpu: None,
+        digest: Some(&digest_err),
+        dashboard: None,
+        inventory: Some(&result.inventory),
+    };
+    let mut report = write_index_file(&input, options, output)?;
+    report.decode_ms = decode_ms;
+    report.finish_ms = finish_ms;
+    Ok(report)
+}
+
 /// Build `output` from the trace at `trace`. The index is written to a
 /// temporary file next to `output` and renamed into place.
 pub fn build_index(
@@ -308,7 +424,25 @@ pub fn build_index(
             "--auto-windows requires a digest; remove --no-digest".into(),
         ));
     }
-    let decoded = decode_trace(trace, options.embed_digest)?;
+    if is_bookmarks_only(&options) {
+        return build_bookmarks_only_index(trace, output, options);
+    }
+    let cull_windows = match &options.windows {
+        WindowSelection::Explicit(_) => {
+            let mut merged = kept_windows(&options, None)?;
+            merged
+                .drain(..)
+                .map(|range| (range.start_cycle, range.end_cycle))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let decoded = decode_trace_with_options(
+        trace,
+        options.embed_digest,
+        options.max_decoded_bytes,
+        cull_windows,
+    )?;
     let mut report = write_index_file(&decoded.write_input(), options, output)?;
     report.decode_ms = decoded.decode_ms;
     report.finish_ms = decoded.finish_ms;
@@ -1800,6 +1934,10 @@ pub(crate) fn write_index<W: Write>(
         elided_scope_count: manifest
             .scope_elision
             .map(|elision| elision.elided_scope_count),
+        unterminated_scopes_dropped: {
+            let dropped = input.timeline.unterminated_scopes_dropped();
+            (dropped > 0).then_some(dropped)
+        },
         digest_error,
         sizes,
         decode_ms: 0.0,

@@ -18,15 +18,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::utrace::SourceIdentity;
+use crate::utrace::{DashboardOptions, SourceIdentity};
 use crate::utrace_digest::{
     AnalysisRange, DIGEST_SCHEMA, DIGEST_SCHEMA_VERSION, DigestError, DigestOptions,
-    SelectedWindow, TraceDigest, digest,
+    DigestTransport, SelectedWindow, TraceDigest, digest_from_parts,
 };
 use crate::utrace_slice::{
     CpuSliceReport, PacketCompression, SliceError, SliceOptions, SliceReport, SliceWindow,
-    slice_trace,
+    slice_trace_from_decoded,
 };
+use crate::utrace_streams::StreamDecodeConfig;
 
 /// Schema identifier embedded in every manifest.
 pub const BUNDLE_SCHEMA: &str = "utrace-run-bundle";
@@ -116,6 +117,8 @@ pub struct BundleManifest {
     pub windows: Vec<SelectedWindow>,
     pub files: BundleFiles,
     pub slice: SliceSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unterminated_cpu_scopes_dropped: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -196,24 +199,122 @@ fn fingerprint(bytes: &[u8]) -> String {
 
 /// Digest `source`, slice the digest's windows, and describe both.
 pub fn build_bundle(source: &[u8], options: &BundleOptions) -> Result<RunBundle, BundleError> {
-    let digest = digest(source, &options.digest)?;
-    if digest.windows.is_empty() {
-        return Err(BundleError::NoWindows);
-    }
-    let slice = slice_trace(
-        source,
-        &SliceOptions {
-            windows: digest
-                .windows
-                .iter()
-                .map(|window| SliceWindow {
-                    start_cycle: window.start_cycle,
-                    end_cycle: window.end_cycle,
-                })
-                .collect(),
-            packet_compression: options.packet_compression,
-        },
-    )?;
+    build_bundle_with_config(source, options, StreamDecodeConfig::memory())
+}
+
+/// Digest `source`, slice the digest's windows, and describe both in a single
+/// transport decode pass with explicit stream storage and byte-limit settings.
+pub fn build_bundle_with_config(
+    source: &[u8],
+    options: &BundleOptions,
+    stream_config: StreamDecodeConfig,
+) -> Result<RunBundle, BundleError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let (digest, slice) = if stream_config.storage
+        == crate::utrace_streams::StreamStorage::TempFiles
+    {
+        let digest =
+            crate::utrace_digest::digest_with_config(source, &options.digest, stream_config)?;
+        if digest.windows.is_empty() {
+            return Err(BundleError::NoWindows);
+        }
+        let slice = crate::utrace_slice::slice_trace_with_config(
+            source,
+            &SliceOptions {
+                windows: digest
+                    .windows
+                    .iter()
+                    .map(|window| SliceWindow {
+                        start_cycle: window.start_cycle,
+                        end_cycle: window.end_cycle,
+                    })
+                    .collect(),
+                packet_compression: options.packet_compression,
+            },
+            stream_config,
+        )?;
+        (digest, slice)
+    } else {
+        let mut session = crate::utrace_session::DashboardSession::new(DashboardOptions::default())
+            .with_stream_config(stream_config);
+        for chunk in source.chunks(crate::utrace_session::MAX_PUSH_CHUNK_BYTES) {
+            session.push_chunk(chunk).map_err(DigestError::from)?;
+        }
+        let transport = session.finish_transport().map_err(DigestError::from)?;
+        let digest = digest_from_parts(
+            &DigestTransport {
+                header: &transport.header,
+                decoded: &transport.decoded,
+                frame_timing: &transport.frame_timing,
+                source_identity: transport.source_identity,
+            },
+            &options.digest,
+        )?;
+        if digest.windows.is_empty() {
+            return Err(BundleError::NoWindows);
+        }
+        let header_len = usize::try_from(transport.header.packet_stream_offset).unwrap();
+        let slice = slice_trace_from_decoded(
+            &source[..header_len],
+            source.len() as u64,
+            &transport.header,
+            &transport.decoded,
+            &SliceOptions {
+                windows: digest
+                    .windows
+                    .iter()
+                    .map(|window| SliceWindow {
+                        start_cycle: window.start_cycle,
+                        end_cycle: window.end_cycle,
+                    })
+                    .collect(),
+                packet_compression: options.packet_compression,
+            },
+        )?;
+        drop(transport);
+        (digest, slice)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (digest, slice) = {
+        let mut session = crate::utrace_session::DashboardSession::new(DashboardOptions::default())
+            .with_stream_config(stream_config);
+        for chunk in source.chunks(crate::utrace_session::MAX_PUSH_CHUNK_BYTES) {
+            session.push_chunk(chunk).map_err(DigestError::from)?;
+        }
+        let transport = session.finish_transport().map_err(DigestError::from)?;
+        let digest = digest_from_parts(
+            &DigestTransport {
+                header: &transport.header,
+                decoded: &transport.decoded,
+                frame_timing: &transport.frame_timing,
+                source_identity: transport.source_identity,
+            },
+            &options.digest,
+        )?;
+        if digest.windows.is_empty() {
+            return Err(BundleError::NoWindows);
+        }
+        let header_len = usize::try_from(transport.header.packet_stream_offset).unwrap();
+        let slice = slice_trace_from_decoded(
+            &source[..header_len],
+            source.len() as u64,
+            &transport.header,
+            &transport.decoded,
+            &SliceOptions {
+                windows: digest
+                    .windows
+                    .iter()
+                    .map(|window| SliceWindow {
+                        start_cycle: window.start_cycle,
+                        end_cycle: window.end_cycle,
+                    })
+                    .collect(),
+                packet_compression: options.packet_compression,
+            },
+        )?;
+        drop(transport);
+        (digest, slice)
+    };
     let mut digest_json = serde_json::to_vec(&digest)?;
     digest_json.push(b'\n');
 
@@ -267,6 +368,8 @@ pub fn build_bundle(source: &[u8], options: &BundleOptions) -> Result<RunBundle,
             fallback_event_types: report.fallback_event_types.clone(),
             not_preserved: report.not_preserved.clone(),
         },
+        unterminated_cpu_scopes_dropped: (digest.decode.unterminated_scopes > 0)
+            .then_some(digest.decode.unterminated_scopes),
     };
     Ok(RunBundle {
         manifest,

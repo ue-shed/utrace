@@ -48,12 +48,18 @@ const SERIAL_BITMAP_WORDS: usize = (SERIAL_RANGE / 64) as usize;
 pub struct TraceSerial(u32);
 
 impl TraceSerial {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw & SERIAL_MASK)
+    }
+
     #[must_use]
     pub fn raw(self) -> u32 {
         self.0 & SERIAL_MASK
     }
 
-    fn distance_from(self, origin: Self) -> u32 {
+    pub(crate) fn distance_from(self, origin: Self) -> u32 {
         self.raw().wrapping_sub(origin.raw()) & SERIAL_MASK
     }
 }
@@ -89,8 +95,8 @@ impl SerialPosition {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SerialDispatchHint {
-    origin: Option<TraceSerial>,
-    synced_events: usize,
+    pub(crate) origin: Option<TraceSerial>,
+    pub(crate) synced_events: usize,
 }
 
 /// Incrementally prepares the only capture-wide fact required before serial
@@ -393,8 +399,8 @@ pub fn dispatch_normal_events(
     Ok((out, summary))
 }
 
-pub(crate) fn dispatch_normal_events_with<'a>(
-    streams: &'a BTreeMap<u16, Vec<u8>>,
+pub(crate) fn dispatch_normal_events_with<'a, S: AsRef<[u8]>>(
+    streams: &'a BTreeMap<u16, S>,
     registry: &BTreeMap<u16, &EventTypeInfo>,
     sync_count: u64,
     visit: impl FnMut(DispatchedNormalEventView<'a>) -> Result<(), TraceError>,
@@ -402,8 +408,8 @@ pub(crate) fn dispatch_normal_events_with<'a>(
     dispatch_normal_events_with_hint(streams, registry, sync_count, None, visit)
 }
 
-pub(crate) fn dispatch_normal_events_with_hint<'a>(
-    streams: &'a BTreeMap<u16, Vec<u8>>,
+pub(crate) fn dispatch_normal_events_with_hint<'a, S: AsRef<[u8]>>(
+    streams: &'a BTreeMap<u16, S>,
     registry: &BTreeMap<u16, &EventTypeInfo>,
     sync_count: u64,
     preparation: Option<SerialDispatchHint>,
@@ -424,7 +430,7 @@ pub(crate) fn dispatch_normal_events_with_hint<'a>(
             continue;
         }
         thread_ids.push(*thread_id);
-        cursors.push(ThreadCursor::new(stream));
+        cursors.push(ThreadCursor::new(stream.as_ref()));
     }
     let mut pending = cursors
         .iter_mut()
@@ -603,8 +609,8 @@ fn owned_event_data(data: &[u8], event: Option<&EventTypeInfo>) -> Vec<u8> {
 /// bounded and substantially smaller than buffering millions of serials. The
 /// dispatch pass then reparses each thread while holding only one pending event
 /// per thread.
-fn serial_origin_from_streams(
-    streams: &BTreeMap<u16, Vec<u8>>,
+fn serial_origin_from_streams<S: AsRef<[u8]>>(
+    streams: &BTreeMap<u16, S>,
     layouts: &[Option<NormalEventLayout>],
 ) -> Result<Option<TraceSerial>, TraceError> {
     let word_count = usize::try_from(SERIAL_RANGE / 64).unwrap();
@@ -615,7 +621,7 @@ fn serial_origin_from_streams(
         if *thread_id <= 1 {
             continue;
         }
-        let mut cursor = ThreadCursor::new(stream);
+        let mut cursor = ThreadCursor::new(stream.as_ref());
         while let Some(event) = cursor.next_event(layouts)? {
             let Some(serial) = event.serial else {
                 continue;

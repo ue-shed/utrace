@@ -46,6 +46,8 @@ mod utrace_snapshot_cadence;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_stats_batch;
 #[cfg(feature = "utrace")]
+pub mod utrace_streams;
+#[cfg(feature = "utrace")]
 pub mod utrace_symbols;
 #[cfg(feature = "utrace")]
 pub(crate) mod utrace_tasks;
@@ -57,6 +59,8 @@ pub(crate) mod utrace_timeline;
 pub(crate) mod utrace_timer_stats;
 #[cfg(feature = "utrace")]
 pub mod utrace_trace_stats;
+#[cfg(all(feature = "utrace", not(target_arch = "wasm32")))]
+pub(crate) mod utrace_transport;
 #[cfg(all(feature = "utrace-wasm", target_arch = "wasm32"))]
 mod wasm;
 #[cfg(all(

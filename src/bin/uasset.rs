@@ -1563,6 +1563,62 @@ fn html_utrace(options: &UtraceHtmlOptions) -> u8 {
     }
 }
 
+enum InputBytes {
+    Owned(Vec<u8>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Mapped(memmap2::Mmap),
+}
+
+impl std::ops::Deref for InputBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Mapped(mmap) => mmap.as_ref(),
+        }
+    }
+}
+
+fn open_input(input: &Input) -> io::Result<InputBytes> {
+    match input {
+        Input::File(path) => {
+            #[cfg(all(feature = "utrace", not(target_arch = "wasm32")))]
+            {
+                let file = fs::File::open(path)?;
+                if file.metadata()?.len() == 0 {
+                    return Ok(InputBytes::Owned(Vec::new()));
+                }
+                if let Ok(mmap) = utrace_parser::utrace_streams::map_file_readonly(&file) {
+                    return Ok(InputBytes::Mapped(mmap));
+                }
+            }
+            fs::read(path).map(InputBytes::Owned)
+        }
+        Input::Stdin => {
+            let mut bytes = Vec::new();
+            io::stdin().lock().read_to_end(&mut bytes)?;
+            Ok(InputBytes::Owned(bytes))
+        }
+    }
+}
+
+#[cfg(feature = "utrace")]
+fn native_stream_config(
+    max_decoded_bytes: Option<u64>,
+) -> utrace_parser::utrace_streams::StreamDecodeConfig {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        utrace_parser::utrace_streams::StreamDecodeConfig::temp_files(max_decoded_bytes)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = max_decoded_bytes;
+        utrace_parser::utrace_streams::StreamDecodeConfig::memory()
+    }
+}
+
 fn read_input(input: &Input) -> io::Result<Vec<u8>> {
     match input {
         Input::File(path) => fs::read(path),
@@ -3052,6 +3108,7 @@ struct DigestCliOptions {
     input: Input,
     format: OutputFormat,
     digest: utrace_parser::utrace_digest::DigestOptions,
+    max_decoded_bytes: Option<u64>,
 }
 
 // The only float option, `tree_min_share`, is validated into 0..=1, never NaN.
@@ -3077,6 +3134,7 @@ Options:
   --rows top|complete     Rows per table: top n (default), or every scope with at least
                           10 us of self or inclusive time per second of span, plus one
                           complete table for all worker threads together (for diffs).
+  --max-decoded-bytes <n> Cap on total decoded stream bytes (0 = unlimited; default unlimited).
 ";
 
 fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String> {
@@ -3086,11 +3144,13 @@ fn parse_utrace_digest(arguments: Vec<OsString>) -> Result<DigestCommand, String
     ) {
         return Ok(DigestCommand::Help);
     }
-    let (input, format, digest) = parse_digest_arguments("digest", arguments, |_, _| Ok(false))?;
+    let (input, format, digest, max_decoded_bytes) =
+        parse_digest_arguments("digest", arguments, |_, _| Ok(false))?;
     Ok(DigestCommand::Run(DigestCliOptions {
         input,
         format,
         digest,
+        max_decoded_bytes,
     }))
 }
 
@@ -3109,6 +3169,7 @@ fn parse_digest_arguments(
         Input,
         OutputFormat,
         utrace_parser::utrace_digest::DigestOptions,
+        Option<u64>,
     ),
     String,
 > {
@@ -3116,6 +3177,7 @@ fn parse_digest_arguments(
     let mut format = OutputFormat::Text;
     let mut input = None;
     let mut digest = utrace_parser::utrace_digest::DigestOptions::default();
+    let mut max_decoded_bytes = None;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let text = argument
@@ -3183,6 +3245,11 @@ fn parse_digest_arguments(
                     .ok_or_else(|| format!("{flag} requires a number in 0..=1, got {raw:?}"))?;
                 continue;
             }
+            "--max-decoded-bytes" => {
+                let limit = parse_u64_arg(&value()?, flag)?;
+                max_decoded_bytes = (limit > 0).then_some(limit);
+                continue;
+            }
             "-h" | "--help" => return Err(format!("use `uasset utrace {command} --help`")),
             _ if text.starts_with('-') && text != "-" => {
                 return Err(format!("unknown {command} option {text:?}"));
@@ -3207,6 +3274,7 @@ fn parse_digest_arguments(
         input.ok_or_else(|| format!("{command} requires a file path or `-`"))?,
         format,
         digest,
+        max_decoded_bytes,
     ))
 }
 
@@ -3221,7 +3289,7 @@ fn os_text(value: &std::ffi::OsStr, flag: &str) -> Result<String, String> {
 fn digest_utrace(options: &DigestCliOptions) -> u8 {
     use utrace_parser::utrace_digest::DigestError;
     let input_name = options.input.display_name();
-    let bytes = match read_input(&options.input) {
+    let bytes = match open_input(&options.input) {
         Ok(bytes) => bytes,
         Err(error) => {
             write_utrace_error(
@@ -3231,7 +3299,12 @@ fn digest_utrace(options: &DigestCliOptions) -> u8 {
             return EXIT_IO;
         }
     };
-    let digest = match utrace_parser::utrace_digest::digest(&bytes, &options.digest) {
+    let stream_config = native_stream_config(options.max_decoded_bytes);
+    let digest = match utrace_parser::utrace_digest::digest_with_config(
+        &bytes,
+        &options.digest,
+        stream_config,
+    ) {
         Ok(digest) => digest,
         Err(DigestError::Trace(error)) => {
             let exit_code = exit_code_for_trace_error(&error);
@@ -4671,6 +4744,7 @@ struct SliceCommandOptions {
     /// Half-open `[start, end)` cycle windows, in command-line order.
     windows: Vec<(u64, u64)>,
     lz4_packets: bool,
+    max_decoded_bytes: Option<u64>,
 }
 
 fn parse_slice_window(value: &str) -> Result<(u64, u64), String> {
@@ -4704,6 +4778,7 @@ fn parse_utrace_slice(arguments: Vec<OsString>) -> Result<SliceCommandOptions, S
     let mut format = OutputFormat::Text;
     let mut windows = Vec::new();
     let mut lz4_packets = false;
+    let mut max_decoded_bytes = None;
     let value_after = |index: usize, message: &str| {
         arguments
             .get(index)
@@ -4755,6 +4830,19 @@ fn parse_utrace_slice(arguments: Vec<OsString>) -> Result<SliceCommandOptions, S
             Some(value) if value.starts_with("--format=") => {
                 format = parse_format(OsString::from(&value["--format=".len()..]).as_os_str())?;
             }
+            Some("--max-decoded-bytes") => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--max-decoded-bytes requires a byte count".to_owned())?;
+                let limit = parse_u64_arg(value, "--max-decoded-bytes")?;
+                max_decoded_bytes = (limit > 0).then_some(limit);
+            }
+            Some(value) if value.starts_with("--max-decoded-bytes=") => {
+                let raw = OsString::from(&value["--max-decoded-bytes=".len()..]);
+                let limit = parse_u64_arg(&raw, "--max-decoded-bytes")?;
+                max_decoded_bytes = (limit > 0).then_some(limit);
+            }
             Some(value) if value.starts_with('-') && value != "-" => {
                 return Err(format!("unknown slice option {value:?}"));
             }
@@ -4775,6 +4863,7 @@ fn parse_utrace_slice(arguments: Vec<OsString>) -> Result<SliceCommandOptions, S
         format,
         windows,
         lz4_packets,
+        max_decoded_bytes,
     })
 }
 
@@ -4793,7 +4882,7 @@ fn slice_utrace(options: &SliceCommandOptions) -> u8 {
     use utrace_parser::utrace_slice::{PacketCompression, SliceError, SliceOptions, SliceWindow};
 
     let input_name = options.input.display_name();
-    let bytes = match read_input(&options.input) {
+    let bytes = match open_input(&options.input) {
         Ok(bytes) => bytes,
         Err(error) => {
             write_utrace_error(
@@ -4818,7 +4907,12 @@ fn slice_utrace(options: &SliceCommandOptions) -> u8 {
             PacketCompression::None
         },
     };
-    let slice = match utrace_parser::utrace_slice::slice_trace(&bytes, &slice_options) {
+    let stream_config = native_stream_config(options.max_decoded_bytes);
+    let slice = match utrace_parser::utrace_slice::slice_trace_with_config(
+        &bytes,
+        &slice_options,
+        stream_config,
+    ) {
         Ok(slice) => slice,
         Err(SliceError::Trace(error)) => {
             let exit_code = exit_code_for_trace_error(&error);
@@ -4992,6 +5086,7 @@ struct BundleCliOptions {
     lz4_packets: bool,
     /// Also build the whole-capture index beside the bundle.
     index: bool,
+    max_decoded_bytes: Option<u64>,
 }
 
 // As for `DigestCliOptions`: the only float option is validated, never NaN.
@@ -5023,6 +5118,7 @@ Options:
   --index                 Also build index.utidx, the whole-capture index, and name it
                           in bundle.json, so the web view can open any frame by range
                           requests. Needs a capture file, not stdin.
+  --max-decoded-bytes <n> Cap on total decoded stream bytes (0 = unlimited; default unlimited).
 ";
 
 fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String> {
@@ -5035,7 +5131,7 @@ fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String
     let mut output = None;
     let mut lz4_packets = false;
     let mut index = false;
-    let (input, format, digest) =
+    let (input, format, digest, max_decoded_bytes) =
         parse_digest_arguments("bundle", arguments, |flag, value| match flag {
             "--index" => {
                 index = true;
@@ -5058,6 +5154,7 @@ fn parse_utrace_bundle(arguments: Vec<OsString>) -> Result<BundleCommand, String
         digest,
         lz4_packets,
         index,
+        max_decoded_bytes,
     }))
 }
 
@@ -5074,7 +5171,9 @@ struct UtraceBundleOutput<'a> {
 
 #[cfg(feature = "utrace")]
 fn bundle_utrace(options: &BundleCliOptions) -> u8 {
-    use utrace_parser::utrace_bundle::{BundleError, BundleOptions, build_bundle, write_bundle};
+    use utrace_parser::utrace_bundle::{
+        BundleError, BundleOptions, build_bundle_with_config, write_bundle,
+    };
     use utrace_parser::utrace_digest::DigestError;
     use utrace_parser::utrace_slice::{PacketCompression, SliceError};
 
@@ -5096,7 +5195,7 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
         }
         _ => None,
     };
-    let bytes = match read_input(&options.input) {
+    let bytes = match open_input(&options.input) {
         Ok(bytes) => bytes,
         Err(error) => {
             write_utrace_error(
@@ -5118,7 +5217,8 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
             Input::Stdin => "stdin".to_owned(),
         },
     };
-    let bundle = match build_bundle(&bytes, &bundle_options) {
+    let stream_config = native_stream_config(options.max_decoded_bytes);
+    let bundle = match build_bundle_with_config(&bytes, &bundle_options, stream_config) {
         Ok(bundle) => bundle,
         Err(
             BundleError::Digest(DigestError::Trace(error))
@@ -5149,7 +5249,7 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
     let mut bundle = bundle;
     let output_directory = options.output.to_string_lossy().into_owned();
     if let Some(source) = &index_source {
-        match write_bundle_index(source, &options.output) {
+        match write_bundle_index(source, &options.output, options.max_decoded_bytes) {
             Ok(index) => bundle.manifest.files.index = Some(index),
             Err(message) => {
                 write_utrace_error(
@@ -5200,6 +5300,7 @@ fn bundle_utrace(options: &BundleCliOptions) -> u8 {
 fn write_bundle_index(
     source: &std::path::Path,
     directory: &std::path::Path,
+    max_decoded_bytes: Option<u64>,
 ) -> Result<utrace_parser::utrace_bundle::IndexFile, String> {
     use utrace_parser::utrace_bundle::{INDEX_FILE, IndexFile, MANIFEST_FILE};
     use utrace_parser::utrace_index::{BuildOptions, FORMAT_VERSION, build_index};
@@ -5210,8 +5311,15 @@ fn write_bundle_index(
         _ => {}
     }
     let path = directory.join(INDEX_FILE);
-    let report = build_index(source, &path, BuildOptions::default())
-        .map_err(|error| format!("building {}: {error}", path.display()))?;
+    let report = build_index(
+        source,
+        &path,
+        BuildOptions {
+            max_decoded_bytes,
+            ..BuildOptions::default()
+        },
+    )
+    .map_err(|error| format!("building {}: {error}", path.display()))?;
     Ok(IndexFile {
         path: INDEX_FILE,
         bytes: report.index_bytes,
@@ -5516,6 +5624,7 @@ mod tests {
                     },
                     lz4_packets: true,
                     index: true,
+                    max_decoded_bytes: None,
                 }
             )))
         );
@@ -5532,6 +5641,7 @@ mod tests {
                     },
                     lz4_packets: false,
                     index: false,
+                    max_decoded_bytes: None,
                 }
             )))
         );
@@ -5616,6 +5726,7 @@ mod tests {
                 format: OutputFormat::Json,
                 windows: vec![(10, 20), (30, 40)],
                 lz4_packets: true,
+                max_decoded_bytes: None,
             }))
         );
         for (arguments, message) in [

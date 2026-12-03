@@ -75,6 +75,12 @@ pub(super) struct SerialRenumbering {
     visited: u32,
     bits: Vec<u64>,
     prefix: Vec<u32>,
+    /// Source serial per ordinal (populated only in streaming mode).
+    #[cfg(not(target_arch = "wasm32"))]
+    raw_serials: Vec<u32>,
+    /// Explicit `ordinal -> new_serial` map when frozen out of dispatch order.
+    #[cfg(not(target_arch = "wasm32"))]
+    remapped: Option<rustc_hash::FxHashMap<u32, u32>>,
 }
 
 impl SerialRenumbering {
@@ -83,6 +89,10 @@ impl SerialRenumbering {
             visited: 0,
             bits: Vec::new(),
             prefix: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            raw_serials: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            remapped: None,
         }
     }
 
@@ -90,6 +100,14 @@ impl SerialRenumbering {
     pub(super) fn next_ordinal(&mut self) -> u32 {
         let ordinal = self.visited;
         self.visited = self.visited.saturating_add(1);
+        ordinal
+    }
+
+    /// Record a synced event's raw 24-bit serial in streaming mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn next_ordinal_with_raw(&mut self, raw_serial: u32) -> u32 {
+        let ordinal = self.next_ordinal();
+        self.raw_serials.push(raw_serial);
         ordinal
     }
 
@@ -114,8 +132,44 @@ impl SerialRenumbering {
             .collect();
     }
 
+    /// Assign sequential new serials to kept synced events ordered by their
+    /// unwrapped distance from `origin`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn freeze_by_origin(&mut self, origin: Option<crate::utrace_dispatch::TraceSerial>) {
+        let mut kept = Vec::new();
+        for (word_index, &word) in self.bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros();
+                let ordinal = (word_index as u32) * 64 + bit;
+                let raw = self.raw_serials[ordinal as usize];
+                let dist = match origin {
+                    Some(origin) => {
+                        crate::utrace_dispatch::TraceSerial::from_raw(raw).distance_from(origin)
+                    }
+                    None => raw,
+                };
+                kept.push((dist, ordinal));
+                w &= w - 1;
+            }
+        }
+        kept.sort_unstable();
+        let mut remapped =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(kept.len(), Default::default());
+        for (new_serial, (_, ordinal)) in kept.into_iter().enumerate() {
+            remapped.insert(ordinal, u32::try_from(new_serial).unwrap());
+        }
+        self.raw_serials.clear();
+        self.raw_serials.shrink_to_fit();
+        self.remapped = Some(remapped);
+    }
+
     /// New serial for a kept event; `None` if it was never marked kept.
     pub(super) fn renumber(&self, ordinal: u32) -> Option<u32> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(remapped) = self.remapped.as_ref() {
+            return remapped.get(&ordinal).copied();
+        }
         let index = usize::try_from(ordinal / 64).unwrap();
         let word = *self.bits.get(index)?;
         let bit = 1_u64 << (ordinal % 64);

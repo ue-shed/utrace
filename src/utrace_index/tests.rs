@@ -322,7 +322,7 @@ fn explicit_windows_prune_catalogs_and_keep_balanced_queries() {
     let lean = open(&lean_bytes);
     let count = |index: &Index<'_>, kind| index.manifest().section(kind).unwrap().item_count;
     assert_eq!(count(&full, SectionKind::LogPoints), 2);
-    assert_eq!(count(&full, SectionKind::SpecCatalog), 6);
+    assert_eq!(count(&full, SectionKind::SpecCatalog), 5);
     assert_eq!(
         windowed.manifest().kept_windows,
         [CycleRange::new(10, 20), CycleRange::new(50_000, 51_001)]
@@ -334,7 +334,7 @@ fn explicit_windows_prune_catalogs_and_keep_balanced_queries() {
             .spec_names()
             .map(|(id, _)| id)
             .collect::<Vec<_>>(),
-        [1, 2, 4, 6]
+        [1, 2, 4]
     );
     assert_eq!(
         windowed
@@ -672,18 +672,18 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
         assert_eq!(outer.instances[0].duration_cycles, 100_000);
         assert_eq!(outer.instances[0].depth, 0);
         assert!(outer.instances[0].ancestors.is_empty());
-        let open_scope = index
-            .instances(&InstanceQuery {
-                scope: ScopeSelector::Name("open".into()),
-                range: None,
-                thread_id: Some(3),
-                limit: 5,
-                max_ancestors: 4,
-            })
-            .unwrap();
-        assert_eq!(open_scope.instance_count, 1);
-        assert!(!open_scope.instances[0].terminated);
-        assert_eq!(open_scope.instances[0].end_cycle, 100_030);
+        // Unclosed `open` scope was dropped; its child is promoted to root.
+        assert!(
+            index
+                .instances(&InstanceQuery {
+                    scope: ScopeSelector::Name("open".into()),
+                    range: None,
+                    thread_id: Some(3),
+                    limit: 5,
+                    max_ancestors: 4,
+                })
+                .is_err()
+        );
         let butterfly = index
             .butterfly(&ButterflyQuery {
                 scope: ScopeSelector::Name("outer".into()),
@@ -699,7 +699,8 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
         assert_eq!(butterfly.callees[0].count, 100);
         assert_eq!(butterfly.callees[0].inclusive_cycles, 200);
         assert_eq!(butterfly.self_cycles, 200);
-        // Child instances: the longest is the 10-cycle child inside `open`.
+        // Child instances: the longest is the 10-cycle child that ran inside
+        // the dropped `open` scope, now attributed at root with no ancestors.
         let children = index
             .instances(&InstanceQuery {
                 scope: ScopeSelector::Name("child".into()),
@@ -711,7 +712,7 @@ fn ranges_starting_inside_a_long_scope_match_memory() {
             .unwrap();
         assert_eq!(children.instance_count, children.scope.trace_instance_count);
         assert!(children.truncated);
-        assert_eq!(children.instances[0].ancestors, vec!["open".to_owned()]);
+        assert!(children.instances[0].ancestors.is_empty());
         assert_eq!(children.instances[0].duration_cycles, 10);
         assert_eq!(children.instances[1].ancestors, vec!["outer".to_owned()]);
     }
@@ -731,7 +732,7 @@ fn frequent_scopes_use_pages_and_agree_with_scope_rows() {
     let paged = write(&timeline, Codec::Deflate);
     let rows = open(&rows);
     let paged = open(&paged);
-    for scope in ["outer", "child", "load", "open"] {
+    for scope in ["outer", "child", "load"] {
         for range in [
             None,
             Some(CycleRange::new(40_000, 40_400)),
@@ -1844,7 +1845,7 @@ fn decoded_cache_evicts_the_least_recently_used_entry_by_weight() {
 }
 
 #[test]
-fn inactive_threads_read_no_pages_but_open_scopes_outlive_their_threads() {
+fn inactive_threads_read_no_pages_and_long_closed_scopes_span_middle() {
     let timeline = index_from_events(
         &[(1, "work")],
         &[
@@ -1853,11 +1854,15 @@ fn inactive_threads_read_no_pages_but_open_scopes_outlive_their_threads() {
             (2, 20, Some(CpuTimerRef::Spec(1))),
             (2, 20, None),
             (3, 5, Some(CpuTimerRef::Spec(1))),
+            (3, 110, None),
+            // Thread 5 opens a scope that never closes: dropped, adds no time.
+            (5, 5, Some(CpuTimerRef::Spec(1))),
             (4, 100, Some(CpuTimerRef::Spec(1))),
             (4, 110, None),
         ],
         b"inactive",
     );
+    assert_eq!(timeline.unterminated_scopes_dropped(), 1);
     let bytes = write(&timeline, Codec::Deflate);
     let index = open(&bytes);
     index.directory().unwrap();
@@ -2647,8 +2652,8 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
         (elision.min_cycles.get(), elision.elided_scope_count),
         (5, 7)
     );
-    // The manifest still describes the source; the trace start is quantized.
-    assert_eq!(manifest.begin_count, 11);
+    // The manifest still describes the source (minus the dropped unclosed Open scope).
+    assert_eq!(manifest.begin_count, 10);
     assert_eq!(manifest.begin_cycle, Some(0));
     assert_eq!(manifest.end_cycle, Some(204));
     assert_eq!(
@@ -2661,7 +2666,7 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
                 thread.completed_scope_count
             ))
             .collect::<Vec<_>>(),
-        vec![(2, 3, 2), (3, 1, 1)]
+        vec![(2, 2, 2), (3, 1, 1)]
     );
 
     let all = index
@@ -2684,7 +2689,6 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
             (2, "Outer", 0, 100),
             (3, "Meta", 8, 40),
             (2, "Long", 20, 60),
-            (2, "Open", 200, 205),
         ]
     );
     assert_eq!(all.intervals[1].rendered_name.as_deref(), Some("Meta 9"));
@@ -2728,7 +2732,7 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
     assert_eq!(row(&timers, "Short"), Some((1, 2, 1)));
     assert_eq!(row(&timers, "Leaf"), Some((3, 3, 3)));
     assert_eq!(row(&timers, "Tiny"), Some((2, 3, 3)));
-    assert_eq!(row(&timers, "Open"), Some((1, 5, 4)));
+    assert_eq!(row(&timers, "Open"), None);
     assert_eq!(timers.interval_count, stored.interval_count + 7);
     assert_eq!(
         serde_json::to_value(&timers).unwrap()["approximate"],
@@ -2748,7 +2752,6 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
         ("Leaf", 0, 3, 3),
         ("Tiny", 0, 2, 3),
         ("Meta", 1, 1, 1),
-        ("Open", 1, 0, 0),
     ] {
         let result = instances_of(&index, name);
         assert_eq!(result.instance_count, stored, "{name}");
@@ -2817,7 +2820,7 @@ fn lossy_builds_drop_short_scopes_quantize_cycles_and_keep_elided_totals() {
             max_nodes: 100,
         })
         .unwrap();
-    assert_eq!(tree.node_count, 3);
+    assert_eq!(tree.node_count, 2);
     let contains = index
         .instances(&InstanceQuery {
             scope: ScopeSelector::Contains("tin".into()),
@@ -2929,7 +2932,7 @@ fn lossy_builds_combine_with_windows_and_no_scopes() {
             })
             .unwrap()
             .interval_count,
-        4
+        3
     );
 
     // Quantization alone stores every scope and records no elision.

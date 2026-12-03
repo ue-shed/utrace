@@ -561,6 +561,7 @@ impl CpuMonotonicTimelineIndex {
                 ThreadTimeline {
                     pages: reduced.pages,
                     stack: reduced.open,
+                    open_entry_locs: Vec::new(),
                     completed_scope_count: reduced.completed_scope_count,
                 },
             );
@@ -576,6 +577,8 @@ impl CpuMonotonicTimelineIndex {
         Self {
             info,
             stats,
+            unterminated_scopes_dropped: self.unterminated_scopes_dropped,
+            thread_unterminated_dropped: self.thread_unterminated_dropped.clone(),
             specs: self.specs.clone(),
             metadata: self.metadata.clone(),
             strings: self.strings.clone(),
@@ -1372,6 +1375,7 @@ fn partial_threads(threads: Vec<PartialThread>) -> FxHashMap<u16, ThreadTimeline
                 ThreadTimeline {
                     pages: thread.pages,
                     stack: Vec::new(),
+                    open_entry_locs: Vec::new(),
                     completed_scope_count: 0,
                 },
             )
@@ -1732,12 +1736,10 @@ mod tests {
                 (20, Some(Spec(4))),
                 (60, None),
                 (100, None),
-                (200, Some(Spec(5))),
             ]
         );
-        assert_eq!((reduced.begin_count, reduced.completed_scope_count), (3, 2));
-        assert_eq!(reduced.open.len(), 1);
-        assert_eq!(reduced.open[0].start_cycle, 200);
+        assert_eq!((reduced.begin_count, reduced.completed_scope_count), (2, 2));
+        assert!(reduced.open.is_empty());
         let mut elided = reduced.elided.into_iter().collect::<Vec<_>>();
         elided.sort_unstable_by_key(|(timer, _)| *timer);
         assert_eq!(
@@ -1772,7 +1774,7 @@ mod tests {
             },
             &[],
         );
-        assert_eq!(quantized.begin_count, 7);
+        assert_eq!(quantized.begin_count, 6);
         assert!(quantized.elided.is_empty());
         assert!(
             all_entries(&quantized.pages)
@@ -1791,8 +1793,8 @@ mod tests {
 
         let memory = index.reduced(reduction, &[]);
         assert_eq!(memory.info().begin_cycle, Some(0));
-        assert_eq!(memory.info().total_interval_count, 7);
-        assert_eq!(memory.stats().begin_count, 3);
+        assert_eq!(memory.info().total_interval_count, 6);
+        assert_eq!(memory.stats().begin_count, 2);
         assert_eq!(memory.stats().completed_scope_count, 2);
         let mut intervals = Vec::new();
         for_each_interval_in_memory(&memory, |_, timer, begin, end, terminated| {
@@ -1800,11 +1802,7 @@ mod tests {
         });
         assert_eq!(
             intervals,
-            vec![
-                (Spec(4), 20, 60, true),
-                (Spec(1), 0, 100, true),
-                (Spec(5), 200, 204, false),
-            ]
+            vec![(Spec(4), 20, 60, true), (Spec(1), 0, 100, true),]
         );
     }
 
@@ -1893,9 +1891,9 @@ mod tests {
                         (3, totals(3, 3, 3)),
                         (6, totals(1, 2, 2)),
                     ],
-                    // Outer hides Short (not its nested Leaf), Long its
-                    // Leaf, the unterminated Open its Leaf; no root entry.
-                    hidden: vec![(1, 3), (4, 1), (5, 1)],
+                    // Outer hides Short (not its nested Leaf), Long its Leaf;
+                    // the unclosed Open was dropped so its Leaf is a root.
+                    hidden: vec![(1, 3), (4, 1)],
                 }
             );
         }
@@ -1996,6 +1994,9 @@ mod tests {
             expected.push(((base + 5) / 4 * 4, Some(Spec(3))));
             expected.push(((base + 17) / 4 * 4, None));
         }
+        let end = 10 + 6_000 * 20;
+        events.push((2, end, None));
+        expected.push((end / 4 * 4, None));
         let index = test_support::index_from_events(&[(1, "a"), (2, "b"), (3, "c")], &events, b"x");
         assert!(index.threads[&2].pages.len() > 2);
         let reduction = Reduction {

@@ -306,22 +306,16 @@ impl CpuThreadScan {
         }
     }
 
-    /// Resolve scopes still open at end of trace: an open scope overlaps every
-    /// window that ends after it began.
+    /// Drop scopes still open at end of trace: a begin with no matching end
+    /// before its thread's stream ends is never kept in the slice.
     pub(super) fn finish(
         &mut self,
-        windows: &WindowSet,
-        uses: &mut Vec<MetadataUse>,
+        _windows: &WindowSet,
+        _uses: &mut Vec<MetadataUse>,
         report: &mut CpuSliceReport,
     ) -> CpuThreadPlan {
-        for scope in std::mem::take(&mut self.stack) {
-            if windows.overlaps_open(scope.start_cycle) {
-                self.keep_scope(scope, uses, report);
-                report.open_scopes_kept += 1;
-            } else {
-                report.open_scopes_dropped += 1;
-            }
-        }
+        report.open_scopes_dropped += self.stack.len() as u64;
+        self.stack.clear();
         if self.has_coroutines {
             report.coroutine_threads_kept_whole += 1;
         }

@@ -1,6 +1,6 @@
 {
   "name": "@ue-shed/utrace-parser-wasm",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Browser and Node.js WebAssembly parser for Unreal Engine UTrace captures",
   "homepage": "https://github.com/ue-shed/utrace#readme",
   "bugs": {
